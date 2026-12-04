@@ -20,7 +20,7 @@ zeroize = "1.9"
 validator = { version = "0.21", features = ["derive"] }
 
 # Hot reload & concurrency
-notify = "8.2"
+notify = "9.0"
 parking_lot = "0.13"
 
 # Encryption
