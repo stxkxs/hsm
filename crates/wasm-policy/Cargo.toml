@@ -8,7 +8,7 @@ description = "WebAssembly policy engine for HSM transaction authorization"
 
 [dependencies]
 # WASM runtime
-wasmtime = "50"
+wasmtime = "51"
 
 # Serialization
 serde.workspace = true
