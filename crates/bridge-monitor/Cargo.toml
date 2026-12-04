@@ -35,7 +35,7 @@ chrono.workspace = true
 tracing = "0.1"
 
 # Metrics
-metrics = "0.24"
+metrics = "0.25"
 
 # BigDecimal for token amounts
 bigdecimal = { version = "0.4", features = ["serde"] }
