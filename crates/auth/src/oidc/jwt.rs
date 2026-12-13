@@ -158,9 +158,7 @@ impl JwtValidator {
         jwk: &serde_json::Value,
         alg: &str,
     ) -> Result<(), JwtValidationError> {
-        use rsa::pkcs1v15::VerifyingKey as RsaVerifyingKey;
-        use rsa::signature::Verifier;
-        use rsa::BigUint as RsaBigUint;
+        use rsa::sha2::{Sha256, Sha384, Sha512};
 
         // Extract n and e from the JWK
         let n_b64 = jwk.get("n").and_then(|v| v.as_str()).ok_or_else(|| {
@@ -177,38 +175,27 @@ impl JwtValidator {
             JwtValidationError::DecodingError(format!("Failed to decode 'e': {}", e))
         })?;
 
-        let n = RsaBigUint::from_bytes_be(&n_bytes);
-        let e = RsaBigUint::from_bytes_be(&e_bytes);
+        let n = boxed_uint_from_be(&n_bytes).map_err(|e| {
+            JwtValidationError::DecodingError(format!("Invalid RSA modulus: {}", e))
+        })?;
+        let e = boxed_uint_from_be(&e_bytes).map_err(|e| {
+            JwtValidationError::DecodingError(format!("Invalid RSA exponent: {}", e))
+        })?;
 
-        let public_key = rsa::RsaPublicKey::new(n, e).map_err(|e| {
+        let public_key = rsa::PublicKey::new(n, e).map_err(|e| {
             JwtValidationError::DecodingError(format!("Invalid RSA public key: {}", e))
         })?;
 
         match alg {
-            "RS256" => {
-                let verifying_key = RsaVerifyingKey::<sha2::Sha256>::new(public_key);
-                let sig = rsa::pkcs1v15::Signature::try_from(signature)
-                    .map_err(|_| JwtValidationError::InvalidSignature)?;
-                verifying_key
-                    .verify(message.as_bytes(), &sig)
-                    .map_err(|_| JwtValidationError::InvalidSignature)
-            }
-            "RS384" => {
-                let verifying_key = RsaVerifyingKey::<sha2::Sha384>::new(public_key);
-                let sig = rsa::pkcs1v15::Signature::try_from(signature)
-                    .map_err(|_| JwtValidationError::InvalidSignature)?;
-                verifying_key
-                    .verify(message.as_bytes(), &sig)
-                    .map_err(|_| JwtValidationError::InvalidSignature)
-            }
-            "RS512" => {
-                let verifying_key = RsaVerifyingKey::<sha2::Sha512>::new(public_key);
-                let sig = rsa::pkcs1v15::Signature::try_from(signature)
-                    .map_err(|_| JwtValidationError::InvalidSignature)?;
-                verifying_key
-                    .verify(message.as_bytes(), &sig)
-                    .map_err(|_| JwtValidationError::InvalidSignature)
-            }
+            "RS256" => public_key
+                .pkcs1v15_verify::<Sha256>(message.as_bytes(), signature)
+                .map_err(|_| JwtValidationError::InvalidSignature),
+            "RS384" => public_key
+                .pkcs1v15_verify::<Sha384>(message.as_bytes(), signature)
+                .map_err(|_| JwtValidationError::InvalidSignature),
+            "RS512" => public_key
+                .pkcs1v15_verify::<Sha512>(message.as_bytes(), signature)
+                .map_err(|_| JwtValidationError::InvalidSignature),
             _ => Err(JwtValidationError::InvalidFormat(format!(
                 "Unsupported RSA algorithm: {}",
                 alg
@@ -376,6 +363,13 @@ impl JwtValidator {
 
         Ok(())
     }
+}
+
+fn boxed_uint_from_be(bytes: &[u8]) -> Result<rsa::BoxedUint, String> {
+    let bits = u32::try_from(bytes.len().saturating_mul(8))
+        .unwrap_or(u32::MAX)
+        .max(8);
+    rsa::BoxedUint::from_be_slice(bytes, bits).map_err(|e| e.to_string())
 }
 
 /// Base64 URL decode

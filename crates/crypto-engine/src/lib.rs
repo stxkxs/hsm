@@ -24,7 +24,8 @@
 //! ## Side-Channel Resistance
 //! - Underlying cryptographic libraries use constant-time implementations
 //! - Ed25519 and ECDSA operations are designed to resist timing attacks
-//! - RSA operations use the `rsa` crate (Note: RUSTSEC-2023-0071 Marvin Attack applies)
+//! - RSA uses `rsa` 0.10 (RUSTSEC-2023-0071 Marvin mitigations). PKCS#1 v1.5
+//!   remains a legacy padding scheme; prefer PSS, or Ed25519/ECDSA for new keys.
 //!
 //! ## Input Validation
 //! - All key sizes are validated before use
@@ -38,12 +39,6 @@
 //! - Ed25519 verify: ~30,000 ops/sec
 //! - ECDSA-P256 sign: ~4,000 ops/sec
 //! - AES-256-GCM encrypt: ~100 MiB/sec
-//!
-//! # Known Security Advisories
-//!
-//! - RSA crate (v0.9.10): RUSTSEC-2023-0071 - Marvin Attack (timing side-channel)
-//!   - Mitigation: Prefer ECDSA or Ed25519 for new deployments
-//!   - No fix available in current version
 //!
 //! # Usage Examples
 //!
@@ -91,8 +86,7 @@ pub use fips::{FipsError, FipsMode, FipsStatus};
 /// - **Ed25519**: Recommended for new deployments. Provides excellent performance
 ///   and strong security guarantees with resistance to timing attacks.
 /// - **ECDSA**: Good balance of security and performance. Use P-256 or higher curves.
-/// - **RSA**: Legacy support only. Note RUSTSEC-2023-0071 (Marvin Attack) affects
-///   RSA operations. Prefer Ed25519 or ECDSA for new applications.
+/// - **RSA**: Legacy support only. Prefer Ed25519 or ECDSA for new applications.
 ///
 /// # Performance
 ///

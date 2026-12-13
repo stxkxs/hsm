@@ -5,7 +5,7 @@
 //! - **ECDSA**: NIST P-256 and P-384 curves (FIPS compliant)
 //! - **secp256k1**: Bitcoin/Ethereum curve (ECDSA and Schnorr)
 //! - **BLS**: BLS12-381 signatures with aggregation (Ethereum 2.0)
-//! - **RSA**: Legacy support (RUSTSEC-2023-0071 applies)
+//! - **RSA**: Legacy support (`rsa` 0.10 includes the RUSTSEC-2023-0071 mitigations)
 
 pub mod bls;
 pub mod ecdsa;

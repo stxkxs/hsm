@@ -1,12 +1,8 @@
 //! RSA digital signatures (legacy support).
 //!
 //! Provides RSA signing and verification with PKCS#1 v1.5 and PSS padding schemes.
-//!
-//! # Security Warning
-//!
-//! **RUSTSEC-2023-0071**: The RSA crate is vulnerable to the Marvin Attack, a timing
-//! side-channel that can leak private key information. For new deployments, prefer
-//! Ed25519 or ECDSA which have constant-time guarantees.
+//! `rsa` 0.10 includes the constant-time mitigations for RUSTSEC-2023-0071 (Marvin).
+//! PKCS#1 v1.5 remains a legacy padding scheme; prefer PSS, or Ed25519/ECDSA for new keys.
 //!
 //! # Deprecation Notice
 //!
@@ -21,14 +17,10 @@
 //! - **Key size**: Use 2048 bits minimum, 3072+ for long-term security
 
 use crate::{CryptoError, KeyMaterial, Result};
-use pkcs1::DecodeRsaPublicKey;
-use pkcs8::DecodePrivateKey;
-use rand_core::OsRng;
-use rsa::pkcs1v15::{SigningKey, VerifyingKey};
-use rsa::pss::{SigningKey as PssSigningKey, VerifyingKey as PssVerifyingKey};
-use rsa::signature::{RandomizedSigner, SignatureEncoding, Verifier};
-use rsa::{RsaPrivateKey, RsaPublicKey};
-use sha2::Sha256;
+use rsa::pkcs1::{DecodeRsaPublicKey, EncodeRsaPublicKey};
+use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use rsa::sha2::Sha256;
+use rsa::{PrivateKey, PublicKey};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Static flag to control deprecation warning frequency (warn once per session)
@@ -40,10 +32,7 @@ fn log_rsa_deprecation_warning(operation: &str) {
     if !RSA_DEPRECATION_WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             operation = operation,
-            advisory = "RUSTSEC-2023-0071",
-            "RSA usage is deprecated due to Marvin Attack vulnerability. \
-             Consider migrating to Ed25519 or ECDSA for new key generation. \
-             See: https://rustsec.org/advisories/RUSTSEC-2023-0071"
+            "RSA is a legacy algorithm. Prefer Ed25519 or ECDSA for new key generation."
         );
     }
 
@@ -58,9 +47,9 @@ fn log_rsa_deprecation_warning(operation: &str) {
 ///
 /// # Security
 ///
-/// - **Marvin Attack**: Timing side-channel vulnerability (RUSTSEC-2023-0071)
 /// - **Recommended alternative**: Ed25519 or ECDSA for new applications
 /// - **If RSA required**: Use PSS padding over PKCS#1 v1.5
+/// - `rsa` 0.10 includes the RUSTSEC-2023-0071 (Marvin) mitigations
 ///
 /// # Performance
 ///
@@ -109,15 +98,16 @@ impl RsaEngine {
     pub fn generate_keypair(bits: usize) -> Result<(KeyMaterial, Vec<u8>)> {
         log_rsa_deprecation_warning("generate_keypair");
 
-        let mut rng = OsRng;
-        let private_key =
-            RsaPrivateKey::new(&mut rng, bits).map_err(|e| CryptoError::Internal(e.to_string()))?;
+        let private_key = PrivateKey::new(&mut getrandom::SysRng, bits)
+            .map_err(|e| CryptoError::Internal(e.to_string()))?;
 
         let public_key = private_key.to_public_key();
 
-        let private_der = rsa::pkcs8::EncodePrivateKey::to_pkcs8_der(&private_key)
+        let private_der = private_key
+            .to_pkcs8_der()
             .map_err(|e| CryptoError::Internal(e.to_string()))?;
-        let public_der = rsa::pkcs1::EncodeRsaPublicKey::to_pkcs1_der(&public_key)
+        let public_der = public_key
+            .to_pkcs1_der()
             .map_err(|e| CryptoError::Internal(e.to_string()))?;
 
         Ok((
@@ -146,17 +136,15 @@ impl RsaEngine {
     /// PKCS#1 v1.5 padding is vulnerable to various attacks. Prefer PSS padding
     /// for new applications via `sign_pss_sha256`.
     ///
-    /// Additionally, RUSTSEC-2023-0071 affects this implementation.
     pub fn sign_pkcs1v15_sha256(key: &KeyMaterial, message: &[u8]) -> Result<Vec<u8>> {
         log_rsa_deprecation_warning("sign_pkcs1v15");
 
-        let private_key = RsaPrivateKey::from_pkcs8_der(key.as_bytes())
+        let private_key = PrivateKey::from_pkcs8_der(key.as_bytes())
             .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
 
-        let signing_key = SigningKey::<Sha256>::new(private_key);
-        let signature = signing_key.sign_with_rng(&mut OsRng, message);
-
-        Ok(signature.to_vec())
+        private_key
+            .pkcs1v15_sign::<Sha256>(message)
+            .map_err(|e| CryptoError::Internal(e.to_string()))
     }
 
     /// Verifies an RSA PKCS#1 v1.5 signature with SHA-256.
@@ -181,16 +169,11 @@ impl RsaEngine {
     ) -> Result<bool> {
         log_rsa_deprecation_warning("verify_pkcs1v15");
 
-        let public_key = RsaPublicKey::from_pkcs1_der(public_key)
+        let public_key = PublicKey::from_pkcs1_der(public_key)
             .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
 
-        let verifying_key = VerifyingKey::<Sha256>::new(public_key);
-
-        let sig = rsa::pkcs1v15::Signature::try_from(signature)
-            .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
-
-        verifying_key
-            .verify(message, &sig)
+        public_key
+            .pkcs1v15_verify::<Sha256>(message, signature)
             .map(|_| true)
             .map_err(|_| CryptoError::SignatureVerificationFailed)
     }
@@ -212,8 +195,8 @@ impl RsaEngine {
     ///
     /// # Security
     ///
-    /// PSS padding is more secure than PKCS#1 v1.5 and recommended for new applications.
-    /// However, RUSTSEC-2023-0071 still applies. Prefer Ed25519 if possible.
+    /// PSS padding is more secure than PKCS#1 v1.5 and recommended for new RSA applications.
+    /// Prefer Ed25519 if possible.
     ///
     /// # Performance
     ///
@@ -221,13 +204,12 @@ impl RsaEngine {
     pub fn sign_pss_sha256(key: &KeyMaterial, message: &[u8]) -> Result<Vec<u8>> {
         log_rsa_deprecation_warning("sign_pss");
 
-        let private_key = RsaPrivateKey::from_pkcs8_der(key.as_bytes())
+        let private_key = PrivateKey::from_pkcs8_der(key.as_bytes())
             .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
 
-        let signing_key = PssSigningKey::<Sha256>::new(private_key);
-        let signature = signing_key.sign_with_rng(&mut OsRng, message);
-
-        Ok(signature.to_vec())
+        private_key
+            .pss_sign::<Sha256>(message)
+            .map_err(|e| CryptoError::Internal(e.to_string()))
     }
 
     /// Verifies an RSA-PSS signature with SHA-256.
@@ -248,16 +230,11 @@ impl RsaEngine {
     pub fn verify_pss_sha256(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<bool> {
         log_rsa_deprecation_warning("verify_pss");
 
-        let public_key = RsaPublicKey::from_pkcs1_der(public_key)
+        let public_key = PublicKey::from_pkcs1_der(public_key)
             .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
 
-        let verifying_key = PssVerifyingKey::<Sha256>::new(public_key);
-
-        let sig = rsa::pss::Signature::try_from(signature)
-            .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
-
-        verifying_key
-            .verify(message, &sig)
+        public_key
+            .pss_verify::<Sha256>(message, signature)
             .map(|_| true)
             .map_err(|_| CryptoError::SignatureVerificationFailed)
     }

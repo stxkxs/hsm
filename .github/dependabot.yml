@@ -34,18 +34,17 @@ updates:
     # security fixes) still flow. The 1.0+ crates are grouped separately below.
     ignore:
       # ── RustCrypto trait wave ──────────────────────────────────────────────
-      # These need digest 0.11 / crypto-common 0.2 / cipher 0.5, but rsa 0.9.10 (the
-      # LATEST rsa, so this cannot be fixed by upgrading rsa) declares sha2 ^0.10.6,
-      # digest ^0.10.5, pkcs8 ^0.10.2; elliptic-curve 0.13.8 under k256/p256/p384
-      # declares sha2 ^0.10 / digest ^0.10.
+      # rsa 0.10 is taken: its call sites use rsa's re-exported sha2/pkcs1/pkcs8
+      # (digest 0.11 / pkcs8 0.11), so they do not share the workspace sha2 0.10
+      # `Digest` trait. The rest of this list still needs digest 0.11 /
+      # crypto-common 0.2 / cipher 0.5 together. elliptic-curve 0.13.8 under
+      # k256/p256/p384 declares sha2 ^0.10 / digest ^0.10.
       #
       # The problem is CALL-SITE TYPE COHERENCE, not tree purity — digest 0.11 is
-      # already in Cargo.lock transitively via alloy-primitives, harmlessly. What
-      # breaks is code like crypto-engine/src/asymmetric/rsa.rs importing
-      # pkcs8::DecodePrivateKey for a type from rsa 0.9, or key-manager/src/hd.rs
-      # calling Ripemd160::digest with sha2::Digest also in scope: bump one crate and
-      # the two `Digest` traits become distinct types at the same call site.
-      # They move together or not at all.
+      # already in Cargo.lock (rsa 0.10, alloy-primitives). What breaks is
+      # key-manager/src/hd.rs calling Ripemd160::digest with sha2::Digest also in
+      # scope: bump one crate and the two `Digest` traits become distinct types
+      # at the same call site. They move together or not at all.
       - dependency-name: "sha2"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "sha3"
@@ -72,8 +71,8 @@ updates:
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "pkcs8"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      # pkcs1 0.8 moves to der/spki 0.8; crypto-engine/src/asymmetric/rsa.rs calls
-      # pkcs1::DecodeRsaPublicKey on rsa 0.9's RsaPublicKey, which implements the 0.7 trait.
+      # pkcs1 0.8 moves to der/spki 0.8. RSA call sites use rsa 0.10's re-exported
+      # pkcs1 0.8; remaining workspace pkcs1 0.7 pins stay with the trait wave.
       - dependency-name: "pkcs1"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "k256"

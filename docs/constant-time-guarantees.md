@@ -184,30 +184,11 @@ The HSM relies on several external cryptographic libraries. Below we document th
 
 ---
 
-### RSA: `rsa` (v0.9)
+### RSA: `rsa` (v0.10)
 
-**Constant-time claims:** ❌ **NO** - **VULNERABLE**
+**Constant-time claims:** `rsa` 0.10 includes the RUSTSEC-2023-0071 (Marvin) mitigations: `crypto-bigint` modular exponentiation, PKCS#1 v1.5 implicit rejection, and blinding on the default decrypt/sign paths.
 
-**RUSTSEC-2023-0071: Marvin Attack**
-
-The `rsa` crate is vulnerable to the Marvin Attack, a timing side-channel that can leak private key information during RSA decryption with PKCS#1 v1.5 padding.
-
-**Vulnerability details:**
-- Padding verification has timing variations
-- Attacker can distinguish valid from invalid padding
-- Enables Bleichenbacher's million-message attack
-- Can recover plaintext or private key with enough queries
-
-**Mitigation:**
-- ⚠️  **DO NOT USE RSA** for new deployments
-- Prefer Ed25519 or ECDSA instead
-- If RSA is required, use RSA-PSS padding (less vulnerable than PKCS#1 v1.5)
-- Implement additional blinding or delay randomization (not currently implemented)
-
-**Status:**
-- No fix available in `rsa` crate v0.9
-- Upstream work in progress to implement constant-time RSA
-- Expected fix timeline: Unknown
+PKCS#1 v1.5 remains a legacy padding scheme. Prefer PSS when RSA is required, and Ed25519 or ECDSA for new keys.
 
 **References:**
 - [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html)
@@ -402,18 +383,9 @@ Automatically runs on every PR:
 
 ---
 
-### 3. RSA Marvin Attack (RUSTSEC-2023-0071)
+### 3. RSA as a legacy algorithm
 
-**Status:** ❌ **UNRESOLVED**
-
-**Impact:** RSA with PKCS#1 v1.5 padding is vulnerable to timing attacks.
-
-**Workaround:**
-- **Avoid RSA** - Use Ed25519 or ECDSA instead
-- If RSA required, use RSA-PSS (less vulnerable)
-- Deploy RSA only in contexts where timing attacks are not feasible
-
-**Long-term fix:** Awaiting constant-time RSA implementation in `rsa` crate.
+`rsa` 0.10 includes the RUSTSEC-2023-0071 (Marvin) mitigations. PKCS#1 v1.5 is still a legacy padding scheme; prefer PSS, or Ed25519/ECDSA for new keys.
 
 ---
 

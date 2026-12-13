@@ -513,7 +513,7 @@ Any modification to audit logs is detectable via hash chain verification.
 Cryptographic operations execute in constant time (no timing leaks).
 ```
 **Status**: ⚠️ **Partial** (requires Agent 2: FaCT, dudect verification)
-**Known Gap**: RSA Marvin Attack (RUSTSEC-2023-0071)
+**Known Gap**: PKCS#1 v1.5 remains a legacy RSA padding scheme; `rsa` 0.10 includes the RUSTSEC-2023-0071 (Marvin) mitigations.
 
 ---
 

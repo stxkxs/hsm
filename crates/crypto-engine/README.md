@@ -48,11 +48,7 @@ Benchmarks on Apple M-series (typical results):
 
 ### ⚠️ Known Issues
 
-**RSA Timing Side-Channel** (RUSTSEC-2023-0071)
-- Affects RSA crate v0.9.10
-- Marvin Attack: potential key recovery through timing analysis
-- **Recommendation**: Use Ed25519 or ECDSA for new deployments
-- Severity: Medium (CVSS 5.9)
+**RSA** is a legacy algorithm. `rsa` 0.10 includes the RUSTSEC-2023-0071 (Marvin) mitigations. Prefer Ed25519 or ECDSA for new keys; if RSA is required, prefer PSS over PKCS#1 v1.5.
 
 See [SECURITY.md](SECURITY.md) for detailed security documentation.
 
@@ -159,7 +155,7 @@ This module has been enhanced from Phase 1 with the following production-grade f
 Key cryptographic dependencies:
 - `ed25519-dalek` 2.2 - Ed25519 signatures
 - `p256`, `p384` 0.13 - ECDSA
-- `rsa` 0.9 - RSA (note security advisory)
+- `rsa` 0.10 - RSA (legacy; prefer Ed25519/ECDSA)
 - `aes-gcm` 0.10 - AES-GCM encryption
 - `sha2`, `sha3` 0.10 - Hashing
 - `zeroize` 1.7 - Memory safety
