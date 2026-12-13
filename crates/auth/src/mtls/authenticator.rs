@@ -258,13 +258,16 @@ impl MtlsAuthenticator {
         let key = PrivateKeyDer::from_pem_slice(server_key_pem)
             .map_err(|e| AuthError::TlsConfigError(format!("Failed to parse server key: {}", e)))?;
 
-        // Build server config
-        // Note: In rustls 0.22, the API for client cert verification has changed
-        // This is a simplified version that would need to be adapted for production
-        let config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| AuthError::TlsConfigError(format!("Failed to build TLS config: {}", e)))?;
+        // Both ring and aws-lc-rs are in the graph, so rustls cannot pick a
+        // process default. Pin aws-lc-rs (PQ-capable; rustls's default).
+        let config = ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|e| AuthError::TlsConfigError(format!("Failed to select TLS versions: {}", e)))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| AuthError::TlsConfigError(format!("Failed to build TLS config: {}", e)))?;
 
         Ok(config)
     }

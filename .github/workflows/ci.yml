@@ -79,7 +79,8 @@ jobs:
           --ignore RUSTSEC-2026-0579 \
           --ignore RUSTSEC-2026-0580 \
           --ignore RUSTSEC-2026-0581 \
-          --ignore RUSTSEC-2026-0582
+          --ignore RUSTSEC-2026-0582 \
+          --ignore RUSTSEC-2026-0620
         # Ignored advisories — only vulnerability/unsound-type entries that are not
         # applicable here (unmaintained/yanked notices are NOT denied, so need no ignore):
         # RUSTSEC-2021-0145: atty potential unaligned read (unsound) — via clap 2 -> dudect-bencher (dev-dep only).
@@ -87,6 +88,8 @@ jobs:
         #   No 0.5.x patch exists; see .cargo/audit.toml for the paths and what unblocks removal.
         # RUSTSEC-2026-0574 to RUSTSEC-2026-0582: heapless 0.7.17 (unsound) — via frost-core 3 -> postcard's
         #   default features; nothing in the graph calls the affected APIs. See .cargo/audit.toml.
+        # RUSTSEC-2026-0620: curve25519-dalek 4.1.3 AVX-512 backend. frost-ed25519 3.0.0 still
+        #   requires 4.x; the backend is nightly-only on 4.1.3 and this tree pins stable 1.97.
 
   msrv:
     runs-on: ubuntu-latest

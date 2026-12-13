@@ -10,14 +10,7 @@
 
 /** Supported key algorithms */
 export type KeyAlgorithm =
-  | 'ED25519'
-  | 'ECDSA_P256'
-  | 'ECDSA_P384'
-  | 'RSA2048'
-  | 'RSA3072'
-  | 'RSA4096'
-  | 'AES128'
-  | 'AES256';
+  'ED25519' | 'ECDSA_P256' | 'ECDSA_P384' | 'RSA2048' | 'RSA3072' | 'RSA4096' | 'AES128' | 'AES256';
 
 /** Key purpose/usage */
 export type KeyPurpose = 'SIGN' | 'ENCRYPT' | 'GENERAL';
