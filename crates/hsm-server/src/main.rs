@@ -477,22 +477,38 @@ fn build_tls_config(
                 .context("Failed to add CA certificate to root store")?;
         }
 
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-            .build()
-            .context("Failed to build client certificate verifier")?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .build()
+        .context("Failed to build client certificate verifier")?;
 
-        rustls::ServerConfig::builder()
+        rustls_server_builder()
+            .context("Failed to select TLS protocol versions")?
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
             .context("Failed to build mTLS config")?
     } else {
-        rustls::ServerConfig::builder()
+        rustls_server_builder()
+            .context("Failed to select TLS protocol versions")?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .context("Failed to build TLS config")?
     };
 
     Ok(config)
+}
+
+/// rustls 0.23.49 requires an explicit CryptoProvider when both `ring` and
+/// `aws-lc-rs` are in the graph. Production TLS and the handshake tests pin
+/// aws-lc-rs (PQ-capable; rustls's default), matching `ensure_crypto_provider`.
+fn rustls_server_builder(
+) -> Result<rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>, rustls::Error> {
+    rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
 }
 
 /// Resource limits applied to the production TLS listener.
@@ -876,10 +892,10 @@ mod tests {
 
     /// Install a rustls crypto provider for the process if one isn't already
     /// set. Both `ring` and `aws-lc-rs` are present transitively, so rustls
-    /// cannot auto-select; the tests pin `ring` explicitly. Idempotent: a
-    /// second call (already-installed) is ignored.
+    /// cannot auto-select; the tests pin aws-lc-rs (PQ-capable; rustls's
+    /// default). Idempotent: a second call (already-installed) is ignored.
     fn ensure_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     // --- Connection-cap (semaphore) wiring ------------------------------------
@@ -952,7 +968,8 @@ mod tests {
             certified.signing_key.serialize_der(),
         ));
 
-        let config = rustls::ServerConfig::builder()
+        let config = rustls_server_builder()
+            .expect("aws-lc-rs supports the rustls default protocol versions")
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der)
             .expect("build server config");
@@ -1090,19 +1107,19 @@ mod tests {
             }
 
             fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-                use rustls::SignatureScheme::*;
-                vec![
-                    ECDSA_NISTP256_SHA256,
-                    ED25519,
-                    RSA_PKCS1_SHA256,
-                    RSA_PSS_SHA256,
-                ]
+                rustls::crypto::aws_lc_rs::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
             }
         }
 
-        rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify))
-            .with_no_client_auth()
+        rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the rustls default protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth()
     }
 }
