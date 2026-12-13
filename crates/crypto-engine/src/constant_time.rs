@@ -21,7 +21,7 @@
 //!
 //! - "FaCT: A DSL for Timing-Sensitive Computation" (Cauligi et al., 2019)
 //! - "CT-Wasm: Type-Driven Secure Cryptography" (Watt et al., 2018)
-//! - RUSTSEC-2023-0071: Marvin Attack on RSA PKCS#1 v1.5
+//! - RUSTSEC-2023-0071: Marvin Attack on RSA PKCS#1 v1.5 (`rsa` 0.10 includes the mitigations)
 
 use subtle::ConstantTimeEq;
 

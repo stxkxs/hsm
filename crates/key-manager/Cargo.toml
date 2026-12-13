@@ -22,7 +22,7 @@ p256 = { version = "0.13", features = ["ecdsa"] }
 p384 = { version = "0.13", features = ["ecdsa"] }
 k256 = { version = "0.13", features = ["ecdsa"] }
 blst = "0.3"
-rsa = "0.9"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 
 # Security
 zeroize = { version = "1.9", features = ["derive"] }

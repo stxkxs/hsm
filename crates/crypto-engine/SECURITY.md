@@ -42,22 +42,9 @@ All inputs are validated at API boundaries:
 
 ## Known Security Issues
 
-### RSA Timing Side-Channel (RUSTSEC-2023-0071)
+### RSA as a legacy algorithm
 
-**Severity**: Medium (CVSS 5.9)
-
-**Description**: The RSA crate (v0.9.10) is vulnerable to the Marvin Attack, a timing side-channel that could allow key recovery through careful measurement of decryption timing.
-
-**Impact**:
-- Affects RSA PKCS#1 v1.5 and PSS signature verification
-- Requires precise timing measurements over many operations
-- Not exploitable in typical network scenarios
-
-**Mitigation**:
-- **Prefer ECDSA or Ed25519** for new deployments
-- RSA should only be used when required for compatibility
-- No fix available in current RSA crate version
-- Monitor https://rustsec.org/advisories/RUSTSEC-2023-0071 for updates
+`rsa` 0.10 includes the constant-time mitigations for RUSTSEC-2023-0071 (Marvin). PKCS#1 v1.5 remains a legacy padding scheme (Bleichenbacher-class oracles in the enclosing protocol); prefer PSS when RSA is required, and Ed25519 or ECDSA for new keys.
 
 ### Future Enhancements
 
@@ -101,8 +88,7 @@ Regular dependency audits are performed using `cargo audit`:
 cargo audit
 ```
 
-Current known issues:
-- `rsa 0.9.10`: RUSTSEC-2023-0071 (Marvin Attack)
+Current known issues are listed in [`.cargo/audit.toml`](../../.cargo/audit.toml).
 
 ## Reporting Security Issues
 

@@ -68,16 +68,15 @@ impl RsaBlindEngine {
     pub fn generate_keypair(
         bits: usize,
     ) -> Result<(RsaBlindPrivateKey, RsaBlindPublicKey), BlindError> {
-        use rand_core::OsRng;
-        use rsa::RsaPrivateKey;
+        use rsa::PrivateKey;
 
-        let private_key = RsaPrivateKey::new(&mut OsRng, bits)
+        let private_key = PrivateKey::new(&mut getrandom::SysRng, bits)
             .map_err(|e| BlindError::KeyError(e.to_string()))?;
 
         // Extract components from private key (n, e are public parts, d is private)
-        let n = private_key.n().to_bytes_be();
-        let e = private_key.e().to_bytes_be();
-        let d = private_key.d().to_bytes_be();
+        let n = boxed_uint_to_be_bytes(private_key.n().as_ref());
+        let e = boxed_uint_to_be_bytes(private_key.e());
+        let d = boxed_uint_to_be_bytes(private_key.d());
 
         Ok((
             RsaBlindPrivateKey {
@@ -338,6 +337,10 @@ pub struct RsaBlindPrivateKey {
     pub e: Vec<u8>,
     /// Private exponent d
     pub d: Vec<u8>,
+}
+
+fn boxed_uint_to_be_bytes(n: &rsa::BoxedUint) -> Vec<u8> {
+    n.to_be_bytes_trimmed_vartime().into_vec()
 }
 
 /// Computes the GCD of two BigUint values using Euclidean algorithm.

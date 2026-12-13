@@ -703,14 +703,14 @@ impl KeyManager for DefaultKeyManager {
                 // We'll store the raw bytes and derive the public key
                 use rsa::{
                     pkcs1::DecodeRsaPrivateKey, pkcs1::EncodeRsaPublicKey, traits::PublicKeyParts,
-                    RsaPrivateKey, RsaPublicKey,
+                    PrivateKey, PublicKey,
                 };
 
-                let private_key = RsaPrivateKey::from_pkcs1_der(&key_data)
+                let private_key = PrivateKey::from_pkcs1_der(&key_data)
                     .map_err(|e| Error::InvalidKeyData(format!("Invalid RSA key: {}", e)))?;
 
                 // Validate key size matches expected type
-                let key_bits = private_key.size() * 8;
+                let key_bits = private_key.n().bit_width() as usize;
                 let expected_bits = match spec.key_type {
                     KeyType::Rsa2048 => 2048,
                     KeyType::Rsa3072 => 3072,
@@ -725,7 +725,7 @@ impl KeyManager for DefaultKeyManager {
                     )));
                 }
 
-                let public_key = RsaPublicKey::from(&private_key);
+                let public_key = PublicKey::from(&private_key);
                 let public_bytes = public_key
                     .to_pkcs1_der()
                     .map_err(|e| {

@@ -140,7 +140,7 @@ This document defines the threat model for the HSM, specifying adversary capabil
 - **Cannot**: Break constant-time implementations
 
 **Attack Vectors**:
-- **RSA Marvin Attack** (RUSTSEC-2023-0071): Timing leak in padding check
+- **RSA PKCS#1 v1.5**: Legacy padding scheme; `rsa` 0.10 includes the RUSTSEC-2023-0071 mitigations
 - **ECDSA Nonce Bias**: Timing correlation with nonce bits
 - **Cache-Timing**: AES T-table cache timing
 
@@ -416,17 +416,16 @@ This document defines the threat model for the HSM, specifying adversary capabil
 
 ## Residual Risks
 
-### Risk 1: RSA Marvin Attack (RUSTSEC-2023-0071)
+### Risk 1: RSA PKCS#1 v1.5 as a legacy padding scheme
 
-**Threat**: Timing side-channel in RSA PKCS#1 v1.5 padding check
-**Impact**: Potential private key recovery via timing oracle
-**Likelihood**: LOW (requires local network, precise timing)
+**Threat**: Protocol-level Bleichenbacher-class oracles around PKCS#1 v1.5
+**Impact**: Padding oracles in the enclosing protocol, not the `rsa` 0.10 crate itself
+**Likelihood**: LOW when callers use PSS or do not expose raw decrypt errors
 **Mitigation**:
-- Agent 2: Rewrite in FaCT (constant-time)
-- **Short-term**: Prefer Ed25519/ECDSA over RSA
-- **Long-term**: Wait for `rsa` crate fix or use FaCT
+- `rsa` 0.10 includes the RUSTSEC-2023-0071 (Marvin) mitigations
+- Prefer Ed25519/ECDSA for new keys; prefer PSS when RSA is required
 
-**Status**: **ACCEPTED** (low impact, low likelihood, mitigation in progress)
+**Status**: **ACCEPTED** (legacy RSA interop)
 
 ---
 

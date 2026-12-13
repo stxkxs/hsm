@@ -1189,24 +1189,25 @@ impl CoseKey {
             CoseKey::Rsa { alg, n, e } => match alg {
                 // RS256 (-257): RSASSA-PKCS1-v1_5 + SHA-256
                 -257 => {
-                    use rsa::pkcs1v15::{
-                        Signature as RsaSignature, VerifyingKey as RsaVerifyingKey,
-                    };
-                    use rsa::signature::Verifier;
-                    use rsa::BigUint;
-
-                    let modulus = BigUint::from_bytes_be(n);
-                    let exponent = BigUint::from_bytes_be(e);
-                    let public_key = rsa::RsaPublicKey::new(modulus, exponent)
+                    let bits_n = u32::try_from(n.len().saturating_mul(8))
+                        .unwrap_or(u32::MAX)
+                        .max(8);
+                    let bits_e = u32::try_from(e.len().saturating_mul(8))
+                        .unwrap_or(u32::MAX)
+                        .max(8);
+                    let modulus = rsa::BoxedUint::from_be_slice(n, bits_n)
+                        .map_err(|_| AuthError::Internal("Invalid RSA modulus".to_string()))?;
+                    let exponent = rsa::BoxedUint::from_be_slice(e, bits_e)
+                        .map_err(|_| AuthError::Internal("Invalid RSA exponent".to_string()))?;
+                    let public_key = rsa::PublicKey::new(modulus, exponent)
                         .map_err(|_| AuthError::Internal("Invalid RSA public key".to_string()))?;
-                    let verifying_key = RsaVerifyingKey::<Sha256>::new(public_key);
-                    let sig = RsaSignature::try_from(signature)
-                        .map_err(|_| AuthError::Internal("Invalid RSA signature".to_string()))?;
-                    verifying_key.verify(message, &sig).map_err(|_| {
-                        AuthError::Unauthorized(
-                            "WebAuthn signature verification failed".to_string(),
-                        )
-                    })
+                    public_key
+                        .pkcs1v15_verify::<rsa::sha2::Sha256>(message, signature)
+                        .map_err(|_| {
+                            AuthError::Unauthorized(
+                                "WebAuthn signature verification failed".to_string(),
+                            )
+                        })
                 }
                 other => Err(AuthError::Internal(format!(
                     "Unsupported COSE RSA algorithm: {}",

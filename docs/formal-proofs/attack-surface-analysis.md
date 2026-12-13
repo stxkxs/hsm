@@ -336,7 +336,7 @@ Load Key from Storage → Decrypt → Use in Crypto Op → Zeroize → Drop
 |-------|---------|---------|------|------------|
 | **ed25519-dalek** | 2.1 | Ed25519 signatures | LOW | Well-audited, pure Rust |
 | **p256** | 0.13 | ECDSA P-256 | LOW | RustCrypto, constant-time |
-| **rsa** | 0.9.10 | RSA operations | **MEDIUM** | RUSTSEC-2023-0071 (Marvin Attack) |
+| **rsa** | 0.10 | RSA operations | LOW | Marvin mitigations in 0.10; PKCS#1 v1.5 is legacy |
 | **aes-gcm** | 0.10 | AES-GCM encryption | LOW | RustCrypto, hardware AES-NI |
 | **rustls** | 0.22 | TLS 1.3 | LOW | Memory-safe TLS, no OpenSSL |
 | **tokio** | 1.35 | Async runtime | LOW | Widely used, audited |
@@ -517,7 +517,7 @@ Config File → Parse → Validate → Apply
 ### High Priority
 
 1. **Implement FaCT Constant-Time Code** (Agent 2)
-   - Mitigates RSA Marvin Attack (RUSTSEC-2023-0071)
+   - RSA PKCS#1 v1.5 is a legacy padding scheme; `rsa` 0.10 includes the Marvin mitigations
    - Eliminates timing side-channels
 
 2. **Add TEE Support** (Agent 3)

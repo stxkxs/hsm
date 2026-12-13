@@ -700,12 +700,6 @@ cargo fuzz run fuzz_ed25519_sign
 
 ### Known Vulnerabilities
 
-**RUSTSEC-2023-0071: RSA Marvin Attack** (Medium Severity)
-- **Affected**: RSA encryption/decryption operations
-- **Issue**: Potential key recovery through timing sidechannels in PKCS#1 v1.5 decryption
-- **Mitigation**: No upstream fix available. Recommend using OAEP padding instead of PKCS#1 v1.5 when possible
-- **Reference**: https://rustsec.org/advisories/RUSTSEC-2023-0071
-
 **RUSTSEC-2024-0398: Shamir Secret Sharing Coefficient Bias**
 - **Affected**: Backup and recovery using Shamir's Secret Sharing
 - **Issue**: Potential bias in polynomial coefficients during secret splitting
