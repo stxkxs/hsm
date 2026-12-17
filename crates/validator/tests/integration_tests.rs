@@ -99,12 +99,37 @@ fn block_header_different_root(slot: u64) -> BeaconBlockHeader {
     }
 }
 
+/// Open the on-disk slashing DB in `dir`, waiting out the file lock of a handle
+/// that was just dropped.
+///
+/// sled 0.34 writes log buffers from a background thread pool, and those tasks
+/// hold a reference to the database (and with it the exclusive file lock) past
+/// `flush()` and past the drop of the last handle. A reopen in the same process
+/// right after a drop can therefore see `WouldBlock` on the lock. A restart in
+/// production is a new process, where the OS releases the lock on exit, so this
+/// wait belongs to the in-process restart tests only.
+fn open_slashing_db(dir: &std::path::Path) -> SlashingProtectionDb {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match SlashingProtectionDb::open(dir) {
+            Ok(db) => return db,
+            Err(ValidatorError::Database(msg))
+                if msg.contains("could not acquire lock")
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("failed to open slashing DB at {dir:?}: {e:?}"),
+        }
+    }
+}
+
 /// Create an `EthereumValidator` backed by an on-disk slashing DB in `dir`.
 fn eth_validator_at(
     dir: &std::path::Path,
     secret_key: &[u8],
 ) -> (EthereumValidator, Arc<SlashingProtectionDb>) {
-    let db = Arc::new(SlashingProtectionDb::open(dir).unwrap());
+    let db = Arc::new(open_slashing_db(dir));
     let validator = EthereumValidator::new(secret_key, db.clone(), test_fork_info()).unwrap();
     (validator, db)
 }
@@ -932,11 +957,11 @@ fn test_slashing_db_list_validators() {
         assert_eq!(validators.len(), 1);
         db.flush().unwrap();
     }
-    // db is dropped, releasing the sled lock
+    // db is dropped; sled releases its file lock once its background writes finish
 
     // Phase 2: re-open and confirm the validator is still there
     {
-        let db2 = SlashingProtectionDb::open(&db_path).unwrap();
+        let db2 = open_slashing_db(&db_path);
         let validators = db2.list_validators().unwrap();
         assert!(
             !validators.is_empty(),
