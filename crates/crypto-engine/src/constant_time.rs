@@ -1,21 +1,12 @@
-//! Constant-time cryptographic operations.
+//! Comparing, selecting and wiping secret bytes.
 //!
-//! This module provides guaranteed constant-time implementations of timing-critical
-//! operations to prevent timing side-channel attacks. All operations in this module
-//! are designed to execute in time independent of secret data.
-//!
-//! # Security Guarantees
-//!
-//! - **Constant-time comparisons**: All equality checks use `subtle::ConstantTimeEq`
-//! - **No secret-dependent branches**: Control flow is independent of secret values
-//! - **No secret-dependent memory access**: Array indexing is independent of secrets
+//! Comparison and selection are built on the `subtle` crate, so that their timing does not depend
+//! on the bytes. Lengths are public: slices of different lengths are refused straight away.
 //!
 //! # Verification
 //!
-//! Constant-time guarantees are verified using:
-//! - `dudect` statistical timing tests (see `tests/timing_tests.rs`)
-//! - Valgrind cache-grind analysis (see `scripts/cache_analysis.sh`)
-//! - Manual code review for data-dependent branches
+//! `tests/timing_tests.rs` times these functions and fails if the bytes or the condition show in
+//! the timings. `docs/constant-time-guarantees.md` lists what is tested and what is not.
 //!
 //! # References
 //!
@@ -23,7 +14,7 @@
 //! - "CT-Wasm: Type-Driven Secure Cryptography" (Watt et al., 2018)
 //! - RUSTSEC-2023-0071: Marvin Attack on RSA PKCS#1 v1.5 (`rsa` 0.10 includes the mitigations)
 
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 
 /// Compares two byte slices in constant time.
 ///
@@ -57,9 +48,9 @@ use subtle::ConstantTimeEq;
 /// let c = b"different_value_456789012345678";
 /// assert!(!ct_compare(a, c));
 /// ```
-#[inline(never)] // Prevent inlining to avoid speculation
+#[inline(never)] // Keeps the optimiser from tailoring the code to a caller
 pub fn ct_compare(a: &[u8], b: &[u8]) -> bool {
-    // Length comparison is not secret-dependent in typical use
+    // Lengths are public
     if a.len() != b.len() {
         return false;
     }
@@ -70,8 +61,8 @@ pub fn ct_compare(a: &[u8], b: &[u8]) -> bool {
 
 /// Verifies an authentication tag in constant time.
 ///
-/// This is specifically designed for AES-GCM and other AEAD schemes where
-/// tag verification must not leak information about which byte differs.
+/// For AEAD schemes, where tag verification must not leak which byte differs. AES-GCM decryption
+/// does not call this function: the `aes-gcm` crate compares its own tags.
 ///
 /// # Arguments
 ///
@@ -85,8 +76,6 @@ pub fn ct_compare(a: &[u8], b: &[u8]) -> bool {
 /// # Security
 ///
 /// - Timing independent of tag content or position of mismatch
-/// - Prevents tag oracle attacks
-/// - Uses constant-time comparison internally
 ///
 /// # Examples
 ///
@@ -100,21 +89,19 @@ pub fn ct_compare(a: &[u8], b: &[u8]) -> bool {
 /// let tampered = &[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xFF];
 /// assert!(!ct_verify_tag(expected, tampered));
 /// ```
-#[inline(never)] // Prevent inlining to avoid speculation
+#[inline(never)] // Keeps the optimiser from tailoring the code to a caller
 pub fn ct_verify_tag(expected_tag: &[u8], received_tag: &[u8]) -> bool {
     ct_compare(expected_tag, received_tag)
 }
 
-/// Verifies an ECDSA or Ed25519 signature in constant time.
+/// Compares the bytes of two signatures in constant time.
 ///
-/// While the underlying signature verification algorithm may have variable timing,
-/// the final equality check of the signature bytes is performed in constant time
-/// to prevent leaking information about which signature component differs.
+/// This does not verify a signature: that takes the message and the public key.
 ///
 /// # Arguments
 ///
 /// * `expected_sig` - The expected signature bytes
-/// * `received_sig` - The received signature bytes to verify
+/// * `received_sig` - The received signature bytes to compare
 ///
 /// # Returns
 ///
@@ -122,16 +109,8 @@ pub fn ct_verify_tag(expected_tag: &[u8], received_tag: &[u8]) -> bool {
 ///
 /// # Security
 ///
-/// - Final comparison is constant-time
-/// - Prevents leaking information about signature structure
-/// - Complements constant-time signature verification in underlying libraries
-///
-/// # Note
-///
-/// This function should be used in conjunction with the cryptographic signature
-/// verification, not as a replacement. Most signature schemes do their own
-/// constant-time verification internally.
-#[inline(never)] // Prevent inlining to avoid speculation
+/// - Timing independent of signature content or position of mismatch
+#[inline(never)] // Keeps the optimiser from tailoring the code to a caller
 pub fn ct_verify_signature(expected_sig: &[u8], received_sig: &[u8]) -> bool {
     ct_compare(expected_sig, received_sig)
 }
@@ -159,7 +138,7 @@ pub fn ct_verify_signature(expected_sig: &[u8], received_sig: &[u8]) -> bool {
 ///
 /// - Time independent of condition value
 /// - Time independent of position of differences between a and b
-/// - Prevents conditional branch prediction attacks
+/// - No branch on the condition: `subtle::Choice` hides from the optimiser that it is a boolean
 ///
 /// # Examples
 ///
@@ -175,20 +154,15 @@ pub fn ct_verify_signature(expected_sig: &[u8], received_sig: &[u8]) -> bool {
 /// let selected_false = ct_select(false, a, b);
 /// assert_eq!(selected_false, b);
 /// ```
-#[inline(never)] // Prevent inlining to avoid speculation
+#[inline(never)] // Keeps the optimiser from tailoring the code to a caller
 pub fn ct_select(condition: bool, a: &[u8], b: &[u8]) -> Vec<u8> {
     assert_eq!(a.len(), b.len(), "ct_select requires equal-length inputs");
 
-    let mask = if condition { 0xFF } else { 0x00 };
-    let mut result = Vec::with_capacity(a.len());
-
-    for i in 0..a.len() {
-        // Constant-time selection using bitwise operations
-        // result[i] = (a[i] & mask) | (b[i] & !mask)
-        result.push((a[i] & mask) | (b[i] & !mask));
-    }
-
-    result
+    let choose_a = Choice::from(u8::from(condition));
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| u8::conditional_select(b, a, choose_a))
+        .collect()
 }
 
 /// Zeroes a byte slice in a way that won't be optimized away by the compiler.

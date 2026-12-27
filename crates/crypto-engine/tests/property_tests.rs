@@ -331,4 +331,14 @@ proptest! {
         // Different data should not be equal
         prop_assert!(!constant_time::ct_compare(&data1, &data2));
     }
+
+    #[test]
+    fn prop_ct_select_picks_by_condition(
+        pairs in prop::collection::vec(any::<(u8, u8)>(), 0..256),
+        condition in any::<bool>()
+    ) {
+        let (a, b): (Vec<u8>, Vec<u8>) = pairs.into_iter().unzip();
+        let selected = constant_time::ct_select(condition, &a, &b);
+        prop_assert_eq!(selected, if condition { a } else { b });
+    }
 }

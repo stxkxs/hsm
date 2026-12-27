@@ -109,8 +109,6 @@ updates:
       # workspace plus a TLS-backend review, not a version bump.
       - dependency-name: "reqwest"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      - dependency-name: "dudect-bencher" # 0.7 breaks the rand 0.8 API in timing_tests.rs
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "starknet-types-core" # starknet-crypto 0.8 (latest) still requires 0.2.x
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
