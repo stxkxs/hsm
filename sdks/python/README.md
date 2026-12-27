@@ -120,10 +120,10 @@ await client.generate_key(
 ```python
 sig = await client.sign("key-id", b"message")
 ok = await client.verify("key-id", b"message", sig.signature)
-
-enc = await client.encrypt("key-id", b"secret", aad="context")
-dec = await client.decrypt("key-id", enc.ciphertext, enc.nonce, tag=enc.tag, aad="context")
 ```
+
+The client also has `encrypt` and `decrypt`, but the server's REST API does not implement them:
+it answers 501, and the call raises `ServerError`.
 
 Binary payloads are base64-encoded for you. `bytes` are always encoded; a `str` that is
 already valid base64 is passed through unchanged, otherwise it is UTF-8 encoded first.

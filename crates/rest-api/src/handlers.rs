@@ -19,10 +19,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use hsm_audit::EventType;
 use hsm_auth::{ClientIdentity, Permission};
-use hsm_crypto_engine::{
-    asymmetric::{ecdsa, ed25519, rsa},
-    KeyMaterial,
-};
+use hsm_crypto_engine::asymmetric::{ecdsa, ed25519, rsa};
 use hsm_key_manager::{KeyFilter, KeyId, KeySpec, KeyState, KeyType, KeyUsagePolicy};
 use hsm_webhooks::delivery::WebhookDeliverer;
 use hsm_webhooks::{
@@ -1019,11 +1016,14 @@ async fn audit_failure_ignore_ok(
 }
 
 /// Encrypt data
+///
+/// Note: Encryption requires symmetric key storage, which is not yet implemented
+/// in the REST API. Use the gRPC API for encryption operations.
 pub async fn encrypt_data(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
     Path(key_id): Path<String>,
-    Json(request): Json<EncryptRequest>,
+    Json(_request): Json<EncryptRequest>,
 ) -> Result<Json<EncryptResponse>> {
     tracing::info!(
         client = %identity.common_name,
@@ -1031,11 +1031,10 @@ pub async fn encrypt_data(
         "Encrypting data"
     );
 
-    // Authorization: RBAC Encrypt + namespace isolation + per-key ACL.
+    // Authorize before doing anything, even though the operation itself is not
+    // yet implemented (fail-closed: an unauthorized caller gets 403, not 501).
     require_rbac(&state, &identity, Permission::Encrypt)?;
-    let namespace = resolve_namespace(&state, &identity, None)?;
-
-    // Parse and ACL-check the target key id.
+    let _namespace = resolve_namespace(&state, &identity, None)?;
     let key_id_parsed = KeyId::from_string(&key_id)
         .map_err(|_| ApiError::BadRequest("Invalid key ID format".to_string()))?;
     require_acl(
@@ -1045,73 +1044,10 @@ pub async fn encrypt_data(
         Permission::Encrypt,
     )?;
 
-    // Decode the plaintext
-    let plaintext = BASE64
-        .decode(&request.plaintext)
-        .map_err(|e| ApiError::BadRequest(format!("Invalid base64 plaintext: {}", e)))?;
-
-    // For asymmetric keys, encryption is typically done with the public key
-    // For symmetric keys (AES), we would use the key directly
-    // Currently, we only support asymmetric keys in the key manager
-
-    // Use AES-GCM for encryption (generate ephemeral key for demo)
-    use hsm_crypto_engine::symmetric::aes_gcm::AesGcmEngine;
-
-    // Generate a random 256-bit key
-    let mut key_bytes = vec![0u8; 32];
-    getrandom::fill(&mut key_bytes)
-        .map_err(|e| ApiError::Internal(format!("Key generation failed: {}", e)))?;
-    let key = KeyMaterial::from_bytes(key_bytes);
-
-    // Get AAD if provided
-    let aad = request
-        .aad
-        .as_ref()
-        .map(|a| BASE64.decode(a))
-        .transpose()
-        .map_err(|e| ApiError::BadRequest(format!("Invalid base64 AAD: {}", e)))?;
-
-    // Encrypt (returns nonce || ciphertext || tag combined)
-    let ciphertext_with_nonce = match AesGcmEngine::encrypt_aes256(&key, &plaintext, aad.as_deref())
-    {
-        Ok(c) => c,
-        Err(e) => {
-            audit_failure(
-                &state,
-                EventType::Encrypt,
-                "encrypt",
-                &namespace,
-                &identity.common_name,
-                Some(key_id_parsed.to_string()),
-                &e.to_string(),
-            )
-            .await;
-            return Err(ApiError::Internal(format!("Encryption failed: {}", e)));
-        }
-    };
-
-    // Extract nonce (first 12 bytes) and ciphertext+tag (rest)
-    let nonce = &ciphertext_with_nonce[..12];
-    let ciphertext_and_tag = &ciphertext_with_nonce[12..];
-
-    // Audit fail-closed before returning ciphertext.
-    audit_success(
-        &state,
-        EventType::Encrypt,
-        "encrypt",
-        &namespace,
-        &identity.common_name,
-        Some(key_id_parsed.to_string()),
-    )
-    .await?;
-
-    metrics::counter!("rest_api.crypto.encrypt").increment(1);
-
-    Ok(Json(EncryptResponse {
-        ciphertext: BASE64.encode(ciphertext_and_tag),
-        nonce: BASE64.encode(nonce),
-        tag: None, // Tag is included in ciphertext for AES-GCM
-    }))
+    Err(ApiError::NotImplemented(
+        "Encryption is not yet available via REST API. Use the gRPC API for encryption operations."
+            .to_string(),
+    ))
 }
 
 /// Decrypt data

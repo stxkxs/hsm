@@ -247,7 +247,11 @@ export class HsmClient implements KeyManagerClient {
     return this.post(`/keys/${encodeURIComponent(keyId)}/verify`, body);
   }
 
-  /** Encrypt data with a key */
+  /**
+   * Encrypt data with a key
+   *
+   * The REST API does not implement this: the call rejects with a ServerError (501).
+   */
   async encrypt(keyId: string, request: EncryptRequest): Promise<EncryptResponse> {
     const body = {
       plaintext: normalizeToBase64(request.plaintext),
@@ -256,7 +260,11 @@ export class HsmClient implements KeyManagerClient {
     return this.post(`/keys/${encodeURIComponent(keyId)}/encrypt`, body);
   }
 
-  /** Decrypt data with a key */
+  /**
+   * Decrypt data with a key
+   *
+   * The REST API does not implement this: the call rejects with a ServerError (501).
+   */
   async decrypt(keyId: string, request: DecryptRequest): Promise<DecryptResponse> {
     return this.post(`/keys/${encodeURIComponent(keyId)}/decrypt`, request);
   }

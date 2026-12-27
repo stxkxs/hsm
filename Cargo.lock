@@ -4057,7 +4057,6 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.23.1",
- "getrandom 0.4.4",
  "hex",
  "hsm-audit",
  "hsm-auth",

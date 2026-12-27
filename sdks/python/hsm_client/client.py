@@ -398,7 +398,10 @@ class HsmClient:
         plaintext: bytes | str,
         aad: str | None = None,
     ) -> EncryptResponse:
-        """Encrypt data with a key."""
+        """Encrypt data with a key.
+
+        The REST API does not implement this: the call raises ServerError (501).
+        """
         body: dict[str, Any] = {
             "plaintext": normalize_to_base64(plaintext),
         }
@@ -415,7 +418,10 @@ class HsmClient:
         tag: str | None = None,
         aad: str | None = None,
     ) -> DecryptResponse:
-        """Decrypt data with a key."""
+        """Decrypt data with a key.
+
+        The REST API does not implement this: the call raises ServerError (501).
+        """
         body: dict[str, Any] = {
             "ciphertext": ciphertext,
             "nonce": nonce,
