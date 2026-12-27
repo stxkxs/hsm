@@ -125,11 +125,11 @@ All tests pass successfully.
 
 ## Dependencies
 
-- `config` (0.14) - Configuration loading and merging
+- `config` (0.15) - Configuration loading and merging
 - `serde` (1.0) - Serialization/deserialization
-- `serde_yaml` (0.9) - YAML format support
-- `toml` (0.8) - TOML format support
-- `thiserror` (1.0) - Error handling
+- `serde-saphyr` (3.1) - Type-for-type check of YAML strings
+- `toml` (1) - TOML format support
+- `thiserror` (2.0) - Error handling
 
 ## Implementation Statistics
 

@@ -527,7 +527,7 @@ pub trait BackupManager {
 **Dependencies**:
 - `serde` for serialization
 - `config` crate for configuration management
-- `toml` or `serde_yaml`
+- `toml` and `serde-saphyr`
 
 **Configuration Structure**:
 ```yaml
