@@ -50,7 +50,7 @@ tokio = { version = "1.53", features = ["full"] }
 tokio-rustls = "0.26"
 bs58 = "0.5"
 ed25519-dalek = "2.2"
-hmac = "0.12"
+hmac = "0.13"
 rand = "0.8"
 hex = "0.4"
 
