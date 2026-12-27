@@ -253,7 +253,7 @@ impl AsyncAuditLogger {
             .clone()
             .sequence(sequence)
             .prev_hash(hash_chain.last_hash())
-            .timestamp(chrono::Utc::now())
+            .timestamp(hsm_time::Timestamp::now())
             .build()
             .map_err(AsyncAuditError::EventBuild)?;
 

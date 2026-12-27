@@ -336,7 +336,7 @@ pub struct WebhookEvent {
     /// Event type
     pub event_type: WebhookEventType,
     /// Timestamp
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: hsm_time::Timestamp,
     /// Namespace
     pub namespace: String,
     /// Event data
@@ -349,7 +349,7 @@ impl WebhookEvent {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             event_type,
-            timestamp: chrono::Utc::now(),
+            timestamp: hsm_time::Timestamp::now(),
             namespace: namespace.to_string(),
             data,
         }

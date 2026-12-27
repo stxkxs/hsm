@@ -1,5 +1,5 @@
 use super::key::{KeyId, KeyState, KeyType};
-use chrono::{DateTime, Utc};
+use hsm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -10,8 +10,8 @@ pub struct KeyMetadata {
     pub key_type: KeyType,
     pub state: KeyState,
     pub namespace: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
     pub version: u32,
     pub previous_version: Option<KeyId>,
     pub operation_count: u64,
@@ -27,7 +27,7 @@ impl KeyMetadata {
             state: key.state,
             namespace: key.namespace.clone(),
             created_at: key.created_at,
-            updated_at: Utc::now(),
+            updated_at: Timestamp::now(),
             version: key.version,
             previous_version: key.previous_version,
             operation_count: key.operation_count,

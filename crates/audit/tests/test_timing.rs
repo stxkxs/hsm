@@ -1,5 +1,5 @@
-use chrono::Utc;
 use hsm_audit::{AuditEvent, EventType, OperationResult, TamperDetector};
+use hsm_time::Timestamp;
 
 #[test]
 fn test_timing_breakdown() {
@@ -19,7 +19,7 @@ fn test_timing_breakdown() {
             .namespace("test")
             .client_id("client_1")
             .result(OperationResult::Success)
-            .timestamp(Utc::now())
+            .timestamp(Timestamp::now())
             .prev_hash(&prev_hash)
             .build()
             .unwrap();

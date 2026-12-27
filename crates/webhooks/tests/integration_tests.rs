@@ -452,7 +452,7 @@ fn test_sign_with_timestamp() {
 fn test_verify_fresh_signature() {
     let signer = WebhookSigner::new("fresh_secret_key_abc");
     let payload = b"fresh payload";
-    let now = chrono::Utc::now().timestamp();
+    let now = hsm_time::Timestamp::now().unix_seconds();
 
     let signature = signer.sign_with_timestamp(payload, now);
 
@@ -464,7 +464,7 @@ fn test_verify_fresh_signature() {
 fn test_verify_fresh_rejects_old_signature() {
     let signer = WebhookSigner::new("fresh_secret_key_abc");
     let payload = b"old payload";
-    let now = chrono::Utc::now().timestamp();
+    let now = hsm_time::Timestamp::now().unix_seconds();
     let old_timestamp = now - 600; // 10 minutes ago
 
     let signature = signer.sign_with_timestamp(payload, old_timestamp);
@@ -477,7 +477,7 @@ fn test_verify_fresh_rejects_old_signature() {
 fn test_verify_fresh_rejects_future_signature() {
     let signer = WebhookSigner::new("fresh_secret_key_abc");
     let payload = b"future payload";
-    let future_timestamp = chrono::Utc::now().timestamp() + 600;
+    let future_timestamp = hsm_time::Timestamp::now().unix_seconds() + 600;
 
     let signature = signer.sign_with_timestamp(payload, future_timestamp);
 
@@ -863,7 +863,7 @@ fn test_delivery_result_serialization() {
         status: DeliveryStatus::Success,
         http_status: Some(200),
         attempt: 1,
-        timestamp: chrono::Utc::now(),
+        timestamp: hsm_time::Timestamp::now(),
         duration_ms: 120,
         error: None,
     };

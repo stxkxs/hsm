@@ -220,7 +220,7 @@ impl PolicyStore {
             .get_mut(id)
             .ok_or_else(|| PolicyError::NotFound(id.to_string()))?;
         policy.metadata.enabled = true;
-        policy.metadata.updated_at = chrono::Utc::now();
+        policy.metadata.updated_at = hsm_time::Timestamp::now();
 
         // Persist if storage is configured
         if let Some(ref path) = self.storage_path {
@@ -237,7 +237,7 @@ impl PolicyStore {
             .get_mut(id)
             .ok_or_else(|| PolicyError::NotFound(id.to_string()))?;
         policy.metadata.enabled = false;
-        policy.metadata.updated_at = chrono::Utc::now();
+        policy.metadata.updated_at = hsm_time::Timestamp::now();
 
         // Persist if storage is configured
         if let Some(ref path) = self.storage_path {

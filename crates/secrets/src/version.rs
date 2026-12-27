@@ -1,6 +1,6 @@
 //! Version management for secrets.
 
-use chrono::{DateTime, Duration, Utc};
+use hsm_time::{Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
@@ -16,13 +16,13 @@ pub struct SecretVersion {
     /// The encrypted secret data.
     pub data: EncryptedSecretData,
     /// Creation timestamp.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Who created this version.
     pub created_by: Option<String>,
     /// Whether this version has been destroyed.
     pub destroyed: bool,
     /// Destruction timestamp.
-    pub destroyed_at: Option<DateTime<Utc>>,
+    pub destroyed_at: Option<Timestamp>,
 }
 
 impl SecretVersion {
@@ -37,7 +37,7 @@ impl SecretVersion {
             secret_id,
             version,
             data,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             created_by,
             destroyed: false,
             destroyed_at: None,
@@ -48,7 +48,7 @@ impl SecretVersion {
     pub fn destroy(&mut self) {
         if !self.destroyed {
             self.destroyed = true;
-            self.destroyed_at = Some(Utc::now());
+            self.destroyed_at = Some(Timestamp::now());
         }
     }
 
@@ -192,7 +192,7 @@ impl VersionManager {
     /// Determine which versions should be cleaned up.
     pub fn versions_to_cleanup(&self, versions: &[SecretVersion]) -> Vec<u32> {
         let mut to_cleanup = Vec::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Sort by version descending (newest first)
         let mut sorted: Vec<_> = versions.iter().collect();
@@ -209,7 +209,7 @@ impl VersionManager {
                     // This version exceeds the max count
                     // Check minimum retention before marking for cleanup
                     match self.policy.min_retention {
-                        Some(min_ret) => now.signed_duration_since(version.created_at) > min_ret,
+                        Some(min_ret) => now - version.created_at > min_ret,
                         None => true,
                     }
                 }
@@ -238,7 +238,7 @@ impl VersionManager {
 
         // Check minimum retention
         if let Some(min_ret) = self.policy.min_retention {
-            let age = Utc::now().signed_duration_since(version.created_at);
+            let age = Timestamp::now() - version.created_at;
             if age <= min_ret {
                 return false;
             }
@@ -257,7 +257,7 @@ mod tests {
             secret_id: secret_id.clone(),
             version,
             data: EncryptedSecretData::unencrypted_placeholder(),
-            created_at: Utc::now() - Duration::days(age_days),
+            created_at: Timestamp::now() - Duration::days(age_days),
             created_by: None,
             destroyed: false,
             destroyed_at: None,

@@ -111,10 +111,10 @@ pub struct PolicyMetadata {
     pub author: Option<String>,
 
     /// Creation timestamp.
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: hsm_time::Timestamp,
 
     /// Last update timestamp.
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: hsm_time::Timestamp,
 
     /// Whether the policy is enabled.
     #[serde(default = "default_enabled")]
@@ -168,7 +168,7 @@ impl PolicyMetadata {
         bytecode_hash: impl Into<String>,
         bytecode_size: usize,
     ) -> Self {
-        let now = chrono::Utc::now();
+        let now = hsm_time::Timestamp::now();
         Self {
             id,
             name: name.into(),

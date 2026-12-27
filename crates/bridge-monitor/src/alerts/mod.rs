@@ -40,7 +40,7 @@ impl Alert {
             message: message.to_string(),
             severity,
             source: source.to_string(),
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: hsm_time::Timestamp::now().unix_seconds(),
             metadata: serde_json::Value::Null,
             acknowledged: false,
         }
@@ -207,7 +207,7 @@ impl AlertChannel for PagerDutyChannel {
                 "summary": alert.message,
                 "source": alert.source,
                 "severity": self.pagerduty_severity(alert.severity),
-                "timestamp": chrono::DateTime::from_timestamp(alert.timestamp, 0)
+                "timestamp": hsm_time::Timestamp::from_unix_seconds(alert.timestamp)
                     .map(|dt| dt.to_rfc3339())
                     .unwrap_or_default(),
                 "custom_details": alert.metadata

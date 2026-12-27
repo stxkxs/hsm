@@ -590,7 +590,7 @@ mod tests {
                 metadata: SealedKeyMetadata {
                     algorithm: "MOCK".to_string(),
                     version: 1,
-                    sealed_at: chrono::Utc::now().timestamp(),
+                    sealed_at: hsm_time::Timestamp::now().unix_seconds(),
                     backend_type: BackendType::Software,
                     additional: HashMap::new(),
                 },

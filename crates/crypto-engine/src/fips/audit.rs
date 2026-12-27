@@ -3,7 +3,7 @@
 //! Implements audit logging required by FIPS 140-3.
 //! Records security-relevant events for compliance and forensics.
 
-use chrono::{DateTime, Utc};
+use hsm_time::Timestamp;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -225,7 +225,7 @@ pub struct FipsAuditEvent {
     /// Unique event ID
     pub id: u64,
     /// Event timestamp
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Event type
     pub event_type: FipsAuditEventType,
     /// Algorithm used (if applicable)
@@ -247,7 +247,7 @@ impl FipsAuditEvent {
     pub fn new(event_type: FipsAuditEventType) -> Self {
         Self {
             id: 0, // Set by logger
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type,
             algorithm: None,
             key_id: None,

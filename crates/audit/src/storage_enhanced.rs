@@ -413,7 +413,7 @@ impl EnhancedAuditStorage {
 mod tests {
     use super::*;
     use crate::event::{EventType, OperationResult};
-    use chrono::Utc;
+    use hsm_time::Timestamp;
     use tempfile::TempDir;
 
     fn create_test_event(seq: u64) -> AuditEvent {
@@ -424,7 +424,7 @@ mod tests {
             .namespace("test")
             .client_id("client_1")
             .result(OperationResult::Success)
-            .timestamp(Utc::now())
+            .timestamp(Timestamp::now())
             .build()
             .unwrap()
     }

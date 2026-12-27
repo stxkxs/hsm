@@ -77,9 +77,9 @@ struct ValidatorData {
     /// Minimum slot seen
     min_slot: Option<Slot>,
     /// Created timestamp
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: hsm_time::Timestamp,
     /// Last updated timestamp
-    updated_at: chrono::DateTime<chrono::Utc>,
+    updated_at: hsm_time::Timestamp,
 }
 
 /// Internal representation of an attestation record.
@@ -88,7 +88,7 @@ struct AttestationData {
     source_epoch: Epoch,
     target_epoch: Epoch,
     signing_root: [u8; 32],
-    signed_at: chrono::DateTime<chrono::Utc>,
+    signed_at: hsm_time::Timestamp,
 }
 
 /// Internal representation of a block record.
@@ -96,7 +96,7 @@ struct AttestationData {
 struct BlockData {
     slot: Slot,
     signing_root: [u8; 32],
-    signed_at: chrono::DateTime<chrono::Utc>,
+    signed_at: hsm_time::Timestamp,
 }
 
 impl SlashingProtectionDb {
@@ -186,7 +186,7 @@ impl SlashingProtectionDb {
             });
         }
 
-        let now = chrono::Utc::now();
+        let now = hsm_time::Timestamp::now();
         let data = ValidatorData {
             public_key: public_key.to_vec(),
             status: ValidatorStatus::Active,
@@ -506,7 +506,7 @@ impl SlashingProtectionDb {
         }
 
         // All checks passed - record the attestation
-        let now = chrono::Utc::now();
+        let now = hsm_time::Timestamp::now();
         let attestation_data = AttestationData {
             source_epoch,
             target_epoch,
@@ -675,7 +675,7 @@ impl SlashingProtectionDb {
         }
 
         // All checks passed - record the block
-        let now = chrono::Utc::now();
+        let now = hsm_time::Timestamp::now();
         let block_data = BlockData {
             slot,
             signing_root: *signing_root.as_bytes(),
@@ -775,7 +775,7 @@ impl SlashingProtectionDb {
 
         let mut data = self.get_validator_data(public_key)?;
         data.min_source_epoch = Some(epoch);
-        data.updated_at = chrono::Utc::now();
+        data.updated_at = hsm_time::Timestamp::now();
         self.update_validator_data(&data)?;
 
         Ok(())
@@ -788,7 +788,7 @@ impl SlashingProtectionDb {
 
         let mut data = self.get_validator_data(public_key)?;
         data.min_target_epoch = Some(epoch);
-        data.updated_at = chrono::Utc::now();
+        data.updated_at = hsm_time::Timestamp::now();
         self.update_validator_data(&data)?;
 
         Ok(())
@@ -801,7 +801,7 @@ impl SlashingProtectionDb {
 
         let mut data = self.get_validator_data(public_key)?;
         data.min_slot = Some(slot);
-        data.updated_at = chrono::Utc::now();
+        data.updated_at = hsm_time::Timestamp::now();
         self.update_validator_data(&data)?;
 
         Ok(())

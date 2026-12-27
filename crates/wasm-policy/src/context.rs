@@ -318,7 +318,7 @@ impl EnvironmentContext {
     /// Create a new environment context with current timestamp.
     pub fn new(request_id: impl Into<String>) -> Self {
         Self {
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: hsm_time::Timestamp::now().unix_seconds(),
             request_id: request_id.into(),
             source_ip: None,
             user_agent: None,

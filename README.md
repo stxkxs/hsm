@@ -225,7 +225,7 @@ hsm_audit_integrity_violations_total
 
 ## Architecture
 
-The HSM is built as a modular monolith with 23 independent crates organized into functional groups:
+The HSM is built as a modular monolith with 24 independent crates organized into functional groups:
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -263,6 +263,7 @@ The HSM is built as a modular monolith with 23 independent crates organized into
 | **storage** | Encrypted persistence | `EncryptedFileStorage` |
 | **backup** | Backup & recovery | `BackupManager`, `ShamirSecretSharing` |
 | **config** | Configuration management | `HsmConfig` |
+| **time** | Timestamps and durations with fixed encodings | `Timestamp`, `Duration` |
 
 **Blockchain & Web3:**
 | Module | Purpose | Key Types |
@@ -605,7 +606,8 @@ hsm/
 │   ├── secrets/            # Secret management
 │   ├── kmip-server/        # KMIP protocol support
 │   ├── cluster/            # Raft-based high availability
-│   └── bridge-monitor/     # Cross-chain bridge monitoring
+│   ├── bridge-monitor/     # Cross-chain bridge monitoring
+│   └── time/               # Timestamps and durations
 ├── docs/
 │   ├── architecture/       # Design documents
 │   └── phases/             # Implementation plans

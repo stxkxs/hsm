@@ -6,8 +6,8 @@ use super::{SessionId, TemplateId};
 use crate::error::{AuthError, Result};
 use crate::mtls::ClientIdentity;
 use crate::rbac::Permission;
-use chrono::{Duration, Utc};
 use dashmap::DashMap;
+use hsm_time::{Duration, Timestamp};
 use std::sync::Arc;
 
 /// Session manager for tracking active client sessions with lock-free concurrency.
@@ -324,10 +324,8 @@ impl SessionManager {
         }
 
         // Calculate maximum allowed TTL (cannot exceed parent's remaining time)
-        let parent_remaining = parent
-            .expires_at
-            .signed_duration_since(Utc::now())
-            .num_seconds()
+        let parent_remaining = (parent.expires_at - Timestamp::now())
+            .whole_seconds()
             .max(0);
         let effective_ttl = ttl_seconds.min(parent_remaining);
 
@@ -347,7 +345,7 @@ impl SessionManager {
         }
 
         // Create the delegated session
-        let now = Utc::now();
+        let now = Timestamp::now();
         let expires_at = now + Duration::seconds(effective_ttl);
         let id = Session::generate_session_id();
         let token = SessionToken::new();

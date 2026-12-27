@@ -523,7 +523,7 @@ impl PolicyEnforcer {
 
         pending.approvals.push(Approval {
             approver_id: approver_id.to_string(),
-            approved_at: chrono::Utc::now().timestamp(),
+            approved_at: hsm_time::Timestamp::now().unix_seconds(),
             ip_address,
             comment,
         });
@@ -605,7 +605,7 @@ mod tests {
             source_event: source,
             destination_event: None,
             status: CorrelationStatus::Pending,
-            created_at: chrono::Utc::now().timestamp(),
+            created_at: hsm_time::Timestamp::now().unix_seconds(),
             completed_at: None,
             latency_secs: None,
         }

@@ -3,7 +3,7 @@
 
 use crate::mtls::ClientIdentity;
 use crate::rbac::Permission;
-use chrono::{DateTime, Utc};
+use hsm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -74,7 +74,7 @@ pub struct AuditEvent {
     pub severity: AuditSeverity,
 
     /// Timestamp
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 
     /// Client identity (if available)
     pub identity: Option<ClientIdentity>,
@@ -104,7 +104,7 @@ impl AuditEvent {
         Self {
             event_type,
             severity,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             identity: None,
             namespace: None,
             permission: None,

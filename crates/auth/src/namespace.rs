@@ -1,7 +1,7 @@
 use crate::error::{AuthError, Result};
 use crate::mtls::ClientIdentity;
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use hsm_time::Timestamp;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ struct NamespaceAcl {
 struct NamespaceMetadata {
     acl: NamespaceAcl,
     /// When the namespace was created.
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 /// Namespace access control manager
@@ -58,7 +58,7 @@ impl NamespaceManager {
                 allowed_clients: HashSet::new(),
                 is_restricted: false,
             },
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
 
         self.namespaces.insert(namespace.to_string(), metadata);
@@ -67,7 +67,7 @@ impl NamespaceManager {
     }
 
     /// Get the creation time of a namespace, if it exists.
-    pub fn created_at(&self, namespace: &str) -> Option<DateTime<Utc>> {
+    pub fn created_at(&self, namespace: &str) -> Option<Timestamp> {
         self.namespaces.get(namespace).map(|m| m.created_at)
     }
 
@@ -99,7 +99,7 @@ impl NamespaceManager {
 
             let metadata = NamespaceMetadata {
                 acl,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
             };
 
             self.namespaces.insert(namespace.to_string(), metadata);

@@ -441,7 +441,7 @@ impl HardwareBackend for NitroEnclaveBackend {
         let metadata = SealedKeyMetadata {
             algorithm: "AES-256-GCM + AWS-KMS".to_string(),
             version: 1,
-            sealed_at: chrono::Utc::now().timestamp(),
+            sealed_at: hsm_time::Timestamp::now().unix_seconds(),
             backend_type: BackendType::AwsNitro,
             additional: {
                 let mut map = HashMap::new();
@@ -501,7 +501,7 @@ impl HardwareBackend for NitroEnclaveBackend {
             signature: vec![0; 64],  // Placeholder: real NSM signature
             public_key: vec![0; 32], // Placeholder: AWS Nitro public key
             measurements,
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: hsm_time::Timestamp::now().unix_seconds(),
             nonce: nonce.map(|n| n.to_vec()),
         })
     }

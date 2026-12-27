@@ -1,8 +1,8 @@
 //! Secret storage backend implementations.
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
 use getrandom;
+use hsm_time::{Duration, Timestamp};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -276,7 +276,7 @@ impl SecretStore for InMemorySecretStore {
             return Err(SecretError::AlreadyExists(path.0.clone()));
         }
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let secret = Secret {
             id: SecretId::new(),
             path: path.clone(),
@@ -339,7 +339,7 @@ impl SecretStore for InMemorySecretStore {
             .ok_or_else(|| SecretError::NotFound(path.0.clone()))?;
 
         secret.current_version += 1;
-        secret.updated_at = Utc::now();
+        secret.updated_at = Timestamp::now();
 
         let new_version = secret.current_version;
         let secret_clone = secret.clone();
@@ -421,7 +421,7 @@ impl SecretStore for InMemorySecretStore {
             .get_mut(path)
             .ok_or_else(|| SecretError::NotFound(path.0.clone()))?;
         secret.metadata = metadata;
-        secret.updated_at = Utc::now();
+        secret.updated_at = Timestamp::now();
         Ok(())
     }
 
@@ -564,7 +564,7 @@ impl SecretStore for EncryptedSecretStore {
         // Encrypt the secret data
         let encrypted = self.encrypt_data(&data)?;
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let secret = Secret {
             id: SecretId::new(),
             path: path.clone(),
@@ -636,7 +636,7 @@ impl SecretStore for EncryptedSecretStore {
         let encrypted = self.encrypt_data(&data)?;
 
         secret.current_version += 1;
-        secret.updated_at = Utc::now();
+        secret.updated_at = Timestamp::now();
 
         let new_version = secret.current_version;
         let secret_clone = secret.clone();
@@ -718,7 +718,7 @@ impl SecretStore for EncryptedSecretStore {
             .get_mut(path)
             .ok_or_else(|| SecretError::NotFound(path.0.clone()))?;
         secret.metadata = metadata;
-        secret.updated_at = Utc::now();
+        secret.updated_at = Timestamp::now();
         Ok(())
     }
 

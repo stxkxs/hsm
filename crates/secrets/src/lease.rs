@@ -3,7 +3,7 @@
 //! Leases provide temporary access to secrets with automatic expiration
 //! and revocation capabilities.
 
-use chrono::{DateTime, Duration, Utc};
+use hsm_time::{Duration, Timestamp};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -25,9 +25,9 @@ pub struct Lease {
     /// Client identity.
     pub client_id: String,
     /// When the lease was created.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// When the lease expires.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     /// Whether the lease has been revoked.
     pub revoked: bool,
     /// Whether the lease is renewable.
@@ -39,17 +39,17 @@ pub struct Lease {
 impl Lease {
     /// Check if this lease is currently valid.
     pub fn is_valid(&self) -> bool {
-        !self.revoked && Utc::now() < self.expires_at
+        !self.revoked && Timestamp::now() < self.expires_at
     }
 
     /// Get the remaining time until expiration.
     pub fn remaining_time(&self) -> Duration {
         if self.revoked {
-            Duration::zero()
+            Duration::ZERO
         } else {
-            let remaining = self.expires_at.signed_duration_since(Utc::now());
-            if remaining < Duration::zero() {
-                Duration::zero()
+            let remaining = self.expires_at - Timestamp::now();
+            if remaining < Duration::ZERO {
+                Duration::ZERO
             } else {
                 remaining
             }
@@ -58,7 +58,7 @@ impl Lease {
 
     /// Get the remaining time in seconds.
     pub fn remaining_seconds(&self) -> i64 {
-        self.remaining_time().num_seconds()
+        self.remaining_time().whole_seconds()
     }
 }
 
@@ -149,7 +149,7 @@ pub enum LeaseEvent {
     /// A lease has been revoked.
     Revoked(LeaseId),
     /// A lease has been renewed.
-    Renewed(LeaseId, DateTime<Utc>),
+    Renewed(LeaseId, Timestamp),
 }
 
 /// Manages active leases.
@@ -191,7 +191,7 @@ impl LeaseManager {
         client_id: String,
         ttl: Option<Duration>,
     ) -> Lease {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let ttl = ttl.unwrap_or(self.config.default_ttl);
         let ttl = std::cmp::min(ttl, self.config.max_ttl);
 
@@ -221,13 +221,13 @@ impl LeaseManager {
         let event_tx = self.event_tx.clone();
 
         tokio::spawn(async move {
-            // Convert chrono Duration to std Duration
+            // A negative TTL has already run out
             let sleep_duration = ttl.to_std().unwrap_or(std::time::Duration::from_secs(0));
             tokio::time::sleep(sleep_duration).await;
 
             let mut leases_guard = leases.write();
             if let Some(lease) = leases_guard.get_mut(&lease_id) {
-                if !lease.revoked && Utc::now() >= lease.expires_at {
+                if !lease.revoked && Timestamp::now() >= lease.expires_at {
                     lease.revoked = true;
                     let _ = event_tx.try_send(LeaseEvent::Expired(lease_id));
                 }
@@ -251,7 +251,7 @@ impl LeaseManager {
             return Err(LeaseError::NotRenewable);
         }
 
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Check if already expired
         if now >= lease.expires_at {
@@ -273,8 +273,8 @@ impl LeaseManager {
             .try_send(LeaseEvent::Renewed(lease_id.clone(), lease.expires_at));
 
         // Schedule new expiration check
-        let remaining = lease.expires_at.signed_duration_since(now);
-        if remaining > Duration::zero() {
+        let remaining = lease.expires_at - now;
+        if remaining > Duration::ZERO {
             // Clone lease_id for the scheduled task
             let lease_id_clone = lease_id.clone();
             let leases_clone = self.leases.clone();
@@ -288,7 +288,7 @@ impl LeaseManager {
 
                 let mut leases_guard = leases_clone.write();
                 if let Some(lease) = leases_guard.get_mut(&lease_id_clone) {
-                    if !lease.revoked && Utc::now() >= lease.expires_at {
+                    if !lease.revoked && Timestamp::now() >= lease.expires_at {
                         lease.revoked = true;
                         let _ = event_tx.try_send(LeaseEvent::Expired(lease_id_clone));
                     }
@@ -340,7 +340,7 @@ impl LeaseManager {
         if lease.revoked {
             return Err(LeaseError::Revoked);
         }
-        if Utc::now() >= lease.expires_at {
+        if Timestamp::now() >= lease.expires_at {
             return Err(LeaseError::Expired);
         }
 
@@ -380,7 +380,7 @@ impl LeaseManager {
     /// Remove expired and revoked leases from memory.
     pub fn cleanup_expired(&self) -> usize {
         let mut leases = self.leases.write();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let to_remove: Vec<LeaseId> = leases
             .iter()
@@ -444,8 +444,8 @@ mod tests {
             secret_id: SecretId::new(),
             version: 1,
             client_id: "test-client".to_string(),
-            created_at: Utc::now(),
-            expires_at: Utc::now() + Duration::hours(1),
+            created_at: Timestamp::now(),
+            expires_at: Timestamp::now() + Duration::hours(1),
             revoked: false,
             renewable: true,
             max_ttl: Some(Duration::hours(24)),
@@ -462,8 +462,8 @@ mod tests {
             secret_id: SecretId::new(),
             version: 1,
             client_id: "test-client".to_string(),
-            created_at: Utc::now() - Duration::hours(2),
-            expires_at: Utc::now() - Duration::hours(1),
+            created_at: Timestamp::now() - Duration::hours(2),
+            expires_at: Timestamp::now() - Duration::hours(1),
             revoked: false,
             renewable: true,
             max_ttl: Some(Duration::hours(24)),
@@ -480,8 +480,8 @@ mod tests {
             secret_id: SecretId::new(),
             version: 1,
             client_id: "test-client".to_string(),
-            created_at: Utc::now(),
-            expires_at: Utc::now() + Duration::hours(1),
+            created_at: Timestamp::now(),
+            expires_at: Timestamp::now() + Duration::hours(1),
             revoked: true,
             renewable: true,
             max_ttl: Some(Duration::hours(24)),

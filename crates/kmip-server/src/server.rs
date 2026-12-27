@@ -382,7 +382,7 @@ fn build_response(major: i32, minor: i32, batch_items: Vec<Ttlv>) -> Ttlv {
                     Ttlv::integer(Tag::PROTOCOL_VERSION_MINOR, minor),
                 ],
             ),
-            Ttlv::datetime(Tag::TIMESTAMP, chrono::Utc::now().timestamp()),
+            Ttlv::datetime(Tag::TIMESTAMP, hsm_time::Timestamp::now().unix_seconds()),
             Ttlv::integer(Tag::BATCH_COUNT, batch_items.len() as i32),
         ],
     );
@@ -405,7 +405,7 @@ fn build_error_response(reason: ResultReason, message: &str) -> Ttlv {
                     Ttlv::integer(Tag::PROTOCOL_VERSION_MINOR, 4),
                 ],
             ),
-            Ttlv::datetime(Tag::TIMESTAMP, chrono::Utc::now().timestamp()),
+            Ttlv::datetime(Tag::TIMESTAMP, hsm_time::Timestamp::now().unix_seconds()),
             Ttlv::integer(Tag::BATCH_COUNT, 1),
         ],
     );

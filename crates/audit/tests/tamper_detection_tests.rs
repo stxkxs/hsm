@@ -1,7 +1,7 @@
 //! Comprehensive tamper detection tests
 
-use chrono::{Duration, Utc};
 use hsm_audit::{AuditEvent, EventType, OperationResult, TamperDetector, Violation};
+use hsm_time::{Duration, Timestamp};
 
 fn create_test_event(seq: u64, prev_hash: &str) -> AuditEvent {
     AuditEvent::builder()
@@ -11,7 +11,7 @@ fn create_test_event(seq: u64, prev_hash: &str) -> AuditEvent {
         .namespace("test")
         .client_id("client_1")
         .result(OperationResult::Success)
-        .timestamp(Utc::now())
+        .timestamp(Timestamp::now())
         .prev_hash(prev_hash)
         .build()
         .unwrap()

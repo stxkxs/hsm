@@ -1,8 +1,8 @@
 //! Webhook HTTP delivery
 
 use crate::{signature::WebhookSigner, WebhookEvent};
-use chrono::Utc;
 use dashmap::DashMap;
+use hsm_time::Timestamp;
 use rand::Rng;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,7 @@ pub struct DeliveryResult {
     /// Attempt number
     pub attempt: u32,
     /// Timestamp
-    pub timestamp: chrono::DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Duration
     pub duration_ms: u64,
     /// Error message (if failed)
@@ -130,7 +130,7 @@ impl WebhookDeliverer {
     fn is_circuit_open(&self, url: &str) -> bool {
         if let Some(state) = self.circuit_breaker.get(url) {
             if state.is_open {
-                let now = Utc::now().timestamp();
+                let now = Timestamp::now().unix_seconds();
                 // Allow retry if cooldown period has elapsed
                 if now - state.last_failure_time < CIRCUIT_BREAKER_COOLDOWN_SECS {
                     return true;
@@ -153,7 +153,7 @@ impl WebhookDeliverer {
             .entry(url.to_string())
             .or_insert_with(CircuitState::new);
         state.consecutive_failures += 1;
-        state.last_failure_time = Utc::now().timestamp();
+        state.last_failure_time = Timestamp::now().unix_seconds();
         if state.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
             state.is_open = true;
         }
@@ -169,7 +169,7 @@ impl WebhookDeliverer {
     ) -> Result<DeliveryResult, DeliveryError> {
         let start = std::time::Instant::now();
         let payload = serde_json::to_vec(event).expect("Event serialization");
-        let timestamp = Utc::now().timestamp();
+        let timestamp = Timestamp::now().unix_seconds();
 
         // Sign the payload
         let signature = signer.sign_with_timestamp(&payload, timestamp);
@@ -205,7 +205,7 @@ impl WebhookDeliverer {
                 status: DeliveryStatus::Success,
                 http_status: Some(http_status),
                 attempt: 1,
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 duration_ms,
                 error: None,
             })
@@ -236,7 +236,7 @@ impl WebhookDeliverer {
                 status: DeliveryStatus::Failed,
                 http_status: None,
                 attempt: 0,
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 duration_ms: 0,
                 error: Some(format!("Circuit breaker open for URL: {}", url)),
             };
@@ -264,7 +264,7 @@ impl WebhookDeliverer {
                             status: DeliveryStatus::Failed,
                             http_status: None,
                             attempt,
-                            timestamp: Utc::now(),
+                            timestamp: Timestamp::now(),
                             duration_ms: 0,
                             error: Some(e.to_string()),
                         };
@@ -278,7 +278,7 @@ impl WebhookDeliverer {
                             status: DeliveryStatus::Failed,
                             http_status: None,
                             attempt,
-                            timestamp: Utc::now(),
+                            timestamp: Timestamp::now(),
                             duration_ms: 0,
                             error: Some(format!("Circuit breaker open for URL: {}", url)),
                         };
@@ -322,7 +322,7 @@ mod tests {
             status: DeliveryStatus::Success,
             http_status: Some(200),
             attempt: 1,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             duration_ms: 150,
             error: None,
         };

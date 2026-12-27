@@ -39,7 +39,7 @@ serde = { version = "1.0", features = ["derive"] }
 postcard = { workspace = true }
 
 # Time handling
-chrono = { version = "0.4", features = ["serde"] }
+hsm-time = { path = "../time" }
 
 # UUID for key IDs
 uuid = { version = "1.24", features = ["v4", "serde"] }

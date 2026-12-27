@@ -141,7 +141,7 @@ pub use version::{EncryptedSecretData, SecretVersion, VersionManager, VersionPol
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use chrono::Duration;
+    use hsm_time::Duration;
     use std::sync::Arc;
 
     /// Test complete secret lifecycle: create, read, update, version access, delete
@@ -348,7 +348,7 @@ mod integration_tests {
         let manager = VersionManager::new(policy);
 
         // Create versions with varying ages
-        let now = chrono::Utc::now();
+        let now = hsm_time::Timestamp::now();
         let versions: Vec<SecretVersion> = (1..=5)
             .map(|v| SecretVersion {
                 secret_id: secret_id.clone(),

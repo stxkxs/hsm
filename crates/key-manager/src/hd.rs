@@ -35,13 +35,13 @@
 use crate::error::{Error, Result};
 use crate::key::{HdKeyInfo, Key, KeyId, KeyState, KeyType, KeyUsagePolicy};
 use crate::store::KeyStore;
-use chrono::Utc;
 use hsm_blockchain::bip::{
     bip32::{ChildNumber, DerivationPath, ExtendedPrivateKey},
     bip39::{Language, Mnemonic, MnemonicType},
     bip44::CoinType,
 };
 use hsm_crypto_engine::KeyMaterial;
+use hsm_time::Timestamp;
 use std::sync::Arc;
 
 /// Mnemonic strength (word count)
@@ -162,7 +162,7 @@ impl HdKeyManager {
             public_material: Some(public_bytes.to_vec()),
             state: KeyState::Active,
             namespace: namespace.to_string(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             policy: KeyUsagePolicy {
                 can_sign: false, // Master key should not be used directly for signing
                 can_encrypt: false,
@@ -238,7 +238,7 @@ impl HdKeyManager {
             public_material: Some(public_bytes.to_vec()),
             state: KeyState::Active,
             namespace: namespace.to_string(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             policy: KeyUsagePolicy {
                 can_sign: false,
                 can_encrypt: false,
@@ -378,7 +378,7 @@ impl HdKeyManager {
             public_material: Some(child_public_bytes.to_vec()),
             state: KeyState::Active,
             namespace: namespace.to_string(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             policy: KeyUsagePolicy {
                 can_sign: true, // Derived keys can sign
                 can_encrypt: false,

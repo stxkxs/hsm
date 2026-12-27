@@ -1,7 +1,7 @@
 //! JWKS caching for JWT validation
 
-use chrono::{DateTime, Duration, Utc};
 use dashmap::DashMap;
+use hsm_time::{Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
@@ -31,7 +31,7 @@ struct CachedJwks {
     /// The JWKS
     jwks: Jwks,
     /// Expiration
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 }
 
 /// JWKS cache for efficient key lookups
@@ -87,7 +87,7 @@ impl JwksCache {
     pub async fn get_jwks(&self, uri: &str) -> Result<Jwks, JwksCacheError> {
         // Check cache first
         if let Some(cached) = self.cache.get(uri) {
-            if Utc::now() < cached.expires_at {
+            if Timestamp::now() < cached.expires_at {
                 return Ok(cached.jwks.clone());
             }
         }
@@ -128,7 +128,7 @@ impl JwksCache {
 
         // Double-check cache (another thread might have refreshed)
         if let Some(cached) = self.cache.get(uri) {
-            if Utc::now() < cached.expires_at - self.min_ttl {
+            if Timestamp::now() < cached.expires_at - self.min_ttl {
                 return Ok(cached.jwks.clone());
             }
         }
@@ -153,7 +153,7 @@ impl JwksCache {
             .map_err(|e: reqwest::Error| JwksCacheError::Parse(e.to_string()))?;
 
         // Cache the result
-        let now = Utc::now();
+        let now = Timestamp::now();
         self.cache.insert(
             uri.to_string(),
             CachedJwks {
@@ -179,7 +179,7 @@ impl JwksCache {
     /// Get cache statistics
     pub fn stats(&self) -> CacheStats {
         let total = self.cache.len();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let expired = self.cache.iter().filter(|e| e.expires_at < now).count();
 
         CacheStats {
@@ -191,7 +191,7 @@ impl JwksCache {
 
     /// Cleanup expired entries
     pub fn cleanup(&self) {
-        let now = Utc::now();
+        let now = Timestamp::now();
         self.cache.retain(|_, v| v.expires_at > now);
     }
 }
@@ -238,7 +238,7 @@ mod tests {
             "test".to_string(),
             CachedJwks {
                 jwks: Jwks { keys: vec![] },
-                expires_at: Utc::now() + Duration::hours(1),
+                expires_at: Timestamp::now() + Duration::hours(1),
             },
         );
 

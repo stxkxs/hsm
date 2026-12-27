@@ -32,7 +32,7 @@ pub struct LogEntry {
     /// Log message.
     pub message: String,
     /// Timestamp.
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: hsm_time::Timestamp,
 }
 
 /// Log level for policy logs.
@@ -102,7 +102,7 @@ impl HostFunctions {
             logs.push(LogEntry {
                 level,
                 message: message.to_string(),
-                timestamp: chrono::Utc::now(),
+                timestamp: hsm_time::Timestamp::now(),
             });
 
             match level {

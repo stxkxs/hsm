@@ -1752,10 +1752,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -3651,10 +3649,10 @@ name = "hsm-audit"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
- "chrono",
  "criterion",
  "hex",
  "hmac 0.12.1",
+ "hsm-time",
  "parking_lot 0.13.0",
  "postcard",
  "serde",
@@ -3672,7 +3670,6 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
- "chrono",
  "ciborium",
  "criterion",
  "dashmap",
@@ -3681,6 +3678,7 @@ dependencies = [
  "governor",
  "hex",
  "hmac 0.12.1",
+ "hsm-time",
  "lru",
  "metrics",
  "p256",
@@ -3775,10 +3773,10 @@ dependencies = [
  "async-channel",
  "async-trait",
  "bigdecimal",
- "chrono",
  "dashmap",
  "governor",
  "hex",
+ "hsm-time",
  "metrics",
  "parking_lot 0.13.0",
  "reqwest",
@@ -3798,10 +3796,10 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "async-trait",
- "chrono",
  "dashmap",
  "getrandom 0.4.4",
  "hkdf",
+ "hsm-time",
  "parking_lot 0.13.0",
  "postcard",
  "prost",
@@ -3827,9 +3825,9 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "argon2",
- "chrono",
  "config",
  "criterion",
+ "hsm-time",
  "notify",
  "parking_lot 0.13.0",
  "rand 0.8.8",
@@ -3854,7 +3852,6 @@ dependencies = [
  "argon2",
  "blst",
  "cbc",
- "chrono",
  "criterion",
  "curve25519-dalek",
  "dudect-bencher",
@@ -3865,6 +3862,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac 0.12.1",
+ "hsm-time",
  "k256 0.13.4",
  "metrics",
  "ml-dsa",
@@ -3941,9 +3939,9 @@ dependencies = [
  "aws-nitro-enclaves-cose",
  "aws-sdk-kms",
  "base64 0.23.1",
- "chrono",
  "criterion",
  "futures",
+ "hsm-time",
  "parking_lot 0.13.0",
  "postcard",
  "proptest",
@@ -3974,7 +3972,6 @@ dependencies = [
  "async-trait",
  "bip32",
  "blst",
- "chrono",
  "criterion",
  "dashmap",
  "ed25519-dalek",
@@ -3982,6 +3979,7 @@ dependencies = [
  "hsm-crypto-engine",
  "hsm-hardware-backend",
  "hsm-storage",
+ "hsm-time",
  "k256 0.13.4",
  "lru",
  "p256",
@@ -4010,7 +4008,7 @@ dependencies = [
  "async-trait",
  "bitflags 2.13.2",
  "bytes",
- "chrono",
+ "hsm-time",
  "rustls",
  "rustls-pki-types",
  "thiserror 2.0.21",
@@ -4061,13 +4059,13 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.23.1",
- "chrono",
  "getrandom 0.4.4",
  "hex",
  "hsm-audit",
  "hsm-auth",
  "hsm-crypto-engine",
  "hsm-key-manager",
+ "hsm-time",
  "hsm-webhooks",
  "http",
  "http-body-util",
@@ -4092,9 +4090,9 @@ name = "hsm-secrets"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "getrandom 0.4.4",
  "hsm-crypto-engine",
+ "hsm-time",
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
@@ -4148,12 +4146,12 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "async-trait",
- "chrono",
  "criterion",
  "dashmap",
  "futures",
  "hmac 0.12.1",
  "hsm-hardware-backend",
+ "hsm-time",
  "lru",
  "parking_lot 0.13.0",
  "postcard",
@@ -4174,16 +4172,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "hsm-time"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+]
+
+[[package]]
 name = "hsm-validator"
 version = "0.1.0"
 dependencies = [
  "blst",
  "bytes",
- "chrono",
  "criterion",
  "dashmap",
  "getrandom 0.4.4",
  "hex",
+ "hsm-time",
  "k256 0.13.4",
  "parking_lot 0.13.0",
  "proptest",
@@ -4228,9 +4237,9 @@ dependencies = [
 name = "hsm-wasm-policy"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "dashmap",
  "hex",
+ "hsm-time",
  "lru",
  "parking_lot 0.13.0",
  "serde",
@@ -4248,10 +4257,10 @@ dependencies = [
 name = "hsm-webhooks"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "dashmap",
  "hex",
  "hmac 0.12.1",
+ "hsm-time",
  "rand 0.8.8",
  "reqwest",
  "serde",
@@ -4281,10 +4290,10 @@ dependencies = [
  "ark-snark",
  "ark-std 0.6.0",
  "blake2",
- "chrono",
  "criterion",
  "hex",
  "hsm-audit",
+ "hsm-time",
  "parking_lot 0.13.0",
  "proptest",
  "rand 0.8.8",

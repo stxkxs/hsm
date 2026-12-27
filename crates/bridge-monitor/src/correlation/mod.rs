@@ -218,7 +218,7 @@ impl EventCorrelator {
 
     /// Create correlated event
     fn create_correlated(&self, source: BridgeEvent, dest: BridgeEvent) -> CorrelatedEvent {
-        let now = chrono::Utc::now().timestamp();
+        let now = hsm_time::Timestamp::now().unix_seconds();
         let latency = (now - source.timestamp).max(0) as u64;
 
         let status = if source.amount == dest.amount {

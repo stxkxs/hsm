@@ -35,7 +35,7 @@ tokio = { version = "1.53", features = ["sync", "time", "fs", "rt"] }
 tracing = "0.1"
 
 # Utilities
-chrono = "0.4"
+hsm-time = { path = "../time" }
 
 [dev-dependencies]
 serde-saphyr = { version = "3.1", default-features = false, features = ["serialize"] }

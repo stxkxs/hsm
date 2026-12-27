@@ -25,6 +25,7 @@ members = [
     "crates/wasm-policy",
     "crates/cluster",
     "crates/bridge-monitor",
+    "crates/time",
 ]
 
 # sdks/rust is a standalone client library, deliberately NOT a workspace member —
@@ -93,9 +94,6 @@ postcard = { version = "1.1", features = ["alloc"] }
 # Error handling
 thiserror = "2.0"
 anyhow = "1.0"
-
-# Time
-chrono = { version = "0.4", features = ["serde"] }
 
 # UUID
 uuid = { version = "1.24", features = ["v4", "serde"] }

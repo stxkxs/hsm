@@ -49,7 +49,7 @@
 //! ```rust
 //! use hsm_audit::HashChain;
 //! use hsm_audit::event::{AuditEvent, EventType, OperationResult};
-//! use chrono::Utc;
+//! use hsm_time::Timestamp;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! // Create a new hash chain
@@ -63,7 +63,7 @@
 //!     .namespace("default")
 //!     .client_id("client_1")
 //!     .result(OperationResult::Success)
-//!     .timestamp(Utc::now())
+//!     .timestamp(Timestamp::now())
 //!     .build()?;
 //!
 //! let hash1 = chain.append(event1)?;
@@ -75,7 +75,7 @@
 //!     .namespace("default")
 //!     .client_id("client_1")
 //!     .result(OperationResult::Success)
-//!     .timestamp(Utc::now())
+//!     .timestamp(Timestamp::now())
 //!     .build()?;
 //!
 //! let hash2 = chain.append(event2)?;
@@ -98,7 +98,7 @@
 //! ```rust
 //! # use hsm_audit::{HashChain, HashChainError};
 //! # use hsm_audit::event::{AuditEvent, EventType, OperationResult};
-//! # use chrono::Utc;
+//! # use hsm_time::Timestamp;
 //! # fn main() -> Result<(), HashChainError> {
 //! # let chain = HashChain::new();
 //! # for i in 1..=5 {
@@ -109,7 +109,7 @@
 //! #         .namespace("default")
 //! #         .client_id("client")
 //! #         .result(OperationResult::Success)
-//! #         .timestamp(Utc::now())
+//! #         .timestamp(Timestamp::now())
 //! #         .build()
 //! #         .unwrap();
 //! #     chain.append(event)?;
@@ -181,7 +181,7 @@ pub enum HashChainError {
 /// ```rust
 /// use hsm_audit::HashChain;
 /// use hsm_audit::event::{AuditEvent, EventType, OperationResult};
-/// use chrono::Utc;
+/// use hsm_time::Timestamp;
 ///
 /// let chain = HashChain::new();
 /// assert_eq!(chain.current_sequence(), 0);
@@ -253,7 +253,7 @@ impl HashChain {
     /// ```rust
     /// use hsm_audit::{HashChain, HashChainError};
     /// use hsm_audit::event::{AuditEvent, EventType, OperationResult};
-    /// use chrono::Utc;
+    /// use hsm_time::Timestamp;
     ///
     /// # fn main() -> Result<(), HashChainError> {
     /// let chain = HashChain::new();
@@ -265,7 +265,7 @@ impl HashChain {
     ///     .namespace("default")
     ///     .client_id("client_1")
     ///     .result(OperationResult::Success)
-    ///     .timestamp(Utc::now())
+    ///     .timestamp(Timestamp::now())
     ///     .build()
     ///     .unwrap();
     ///
@@ -324,7 +324,7 @@ impl HashChain {
     /// ```rust
     /// # use hsm_audit::{HashChain, HashChainError};
     /// # use hsm_audit::event::{AuditEvent, EventType, OperationResult};
-    /// # use chrono::Utc;
+    /// # use hsm_time::Timestamp;
     /// # fn main() -> Result<(), HashChainError> {
     /// # let chain = HashChain::new();
     /// # for i in 1..=10 {
@@ -335,7 +335,7 @@ impl HashChain {
     /// #         .namespace("default")
     /// #         .client_id("client")
     /// #         .result(OperationResult::Success)
-    /// #         .timestamp(Utc::now())
+    /// #         .timestamp(Timestamp::now())
     /// #         .build()
     /// #         .unwrap();
     /// #     chain.append(event)?;
@@ -455,7 +455,7 @@ impl Default for HashChain {
 mod tests {
     use super::*;
     use crate::event::{EventType, OperationResult};
-    use chrono::Utc;
+    use hsm_time::Timestamp;
 
     fn create_test_event(seq: u64) -> AuditEvent {
         AuditEvent::builder()
@@ -465,7 +465,7 @@ mod tests {
             .namespace("test")
             .client_id("client_1")
             .result(OperationResult::Success)
-            .timestamp(Utc::now())
+            .timestamp(Timestamp::now())
             .build()
             .unwrap()
     }

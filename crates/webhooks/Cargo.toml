@@ -23,7 +23,7 @@ sha2.workspace = true
 hex.workspace = true
 
 # Time
-chrono.workspace = true
+hsm-time = { path = "../time" }
 
 # UUID
 uuid.workspace = true
