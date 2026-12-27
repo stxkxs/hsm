@@ -1,6 +1,9 @@
 package hsm
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -70,6 +73,90 @@ func TestCircuitBreakerState(t *testing.T) {
 	})
 
 	assert.Equal(t, "closed", client.CircuitState())
+}
+
+// clientFor returns a client that does not retry, connected to a test server.
+// The server answers for key-1 with its metadata, and for any other key with
+// status. A status of 0 leaves the request unanswered.
+func clientFor(t *testing.T, status int) *Client {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/keys/key-1":
+			_, _ = w.Write([]byte(`{"key_id":"key-1"}`))
+		case status == 0:
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(status)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return NewClient(ClientConfig{BaseURL: server.URL, Retry: &RetryConfig{}})
+}
+
+func TestCircuitOpensAfterServerErrors(t *testing.T) {
+	for _, status := range []int{408, 500, 502, 503, 504} {
+		client := clientFor(t, status)
+		for i := 0; i < 5; i++ {
+			_, err := client.GetKey(context.Background(), "bad")
+			assert.Error(t, err)
+		}
+		assert.Equal(t, "open", client.CircuitState(), "status %d", status)
+	}
+}
+
+func TestCircuitStaysClosedAfterOtherErrorAnswers(t *testing.T) {
+	for _, status := range []int{400, 401, 403, 404, 409, 429, 501} {
+		client := clientFor(t, status)
+		for i := 0; i < 5; i++ {
+			_, err := client.GetKey(context.Background(), "bad")
+			assert.Error(t, err)
+		}
+		assert.Equal(t, "closed", client.CircuitState(), "status %d", status)
+		assert.True(t, client.Keys.Exists(context.Background(), "key-1"), "status %d", status)
+	}
+}
+
+func TestCircuitOpensAfterTimeouts(t *testing.T) {
+	client := clientFor(t, 0)
+	client.httpClient.Timeout = 10 * time.Millisecond
+	for i := 0; i < 5; i++ {
+		_, err := client.GetKey(context.Background(), "bad")
+		assert.ErrorContains(t, err, "Client.Timeout exceeded")
+	}
+	assert.Equal(t, "open", client.CircuitState())
+}
+
+func TestCircuitOpensAfterDeadlines(t *testing.T) {
+	client := clientFor(t, 0)
+	for i := 0; i < 5; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		_, err := client.GetKey(ctx, "bad")
+		cancel()
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	}
+	assert.Equal(t, "open", client.CircuitState())
+}
+
+func TestCircuitStaysClosedAfterCancelledCalls(t *testing.T) {
+	client := clientFor(t, 0)
+	for i := 0; i < 5; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(10*time.Millisecond, cancel)
+		_, err := client.GetKey(ctx, "bad")
+		assert.ErrorIs(t, err, context.Canceled)
+	}
+	assert.Equal(t, "closed", client.CircuitState())
+}
+
+func TestHalfOpenCircuitClosesOnErrorAnswers(t *testing.T) {
+	breaker := NewCircuitBreaker(1, 0, 2)
+	breaker.RecordFailure()
+	assert.True(t, breaker.CanRequest())
+	assert.Equal(t, "half-open", breaker.State())
+	breaker.recordStatus(404)
+	breaker.recordStatus(404)
+	assert.Equal(t, "closed", breaker.State())
 }
 
 func TestOperationCount(t *testing.T) {

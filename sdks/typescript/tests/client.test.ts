@@ -2,10 +2,21 @@
  * HSM Client Tests
  */
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CircuitBreaker } from '../src/auth';
 import { createClient, HsmClient } from '../src/client';
 import { fromBase64, isBase64, toBase64 } from '../src/crypto';
 import { AuthenticationError, NetworkError, NotFoundError, RateLimitError } from '../src/errors';
+
+/** Client of a server that knows key-1 and answers for any other key with `status`. */
+function clientFor(status: number): HsmClient {
+  vi.stubGlobal('fetch', async (url: string) =>
+    url.endsWith('/keys/key-1')
+      ? Response.json({ key_id: 'key-1', algorithm: 'ED25519', namespace: 'default' })
+      : Response.json({ message: 'no' }, { status })
+  );
+  return createClient({ baseUrl: 'https://hsm.example.com', retry: { maxRetries: 0 } });
+}
 
 describe('HsmClient', () => {
   let client: HsmClient;
@@ -16,6 +27,10 @@ describe('HsmClient', () => {
       sessionId: 'test-session',
       sessionToken: 'test-token',
     });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   describe('createClient', () => {
@@ -63,6 +78,56 @@ describe('HsmClient', () => {
     it('should reset circuit breaker', () => {
       client.resetCircuitBreaker();
       expect(client.getCircuitState()).toBe('closed');
+    });
+
+    it.each([408, 500, 502, 503, 504])('should open after five %i answers', async (status) => {
+      client = clientFor(status);
+      for (let i = 0; i < 5; i++) {
+        await expect(client.keys.get('bad')).rejects.toMatchObject({ statusCode: status });
+      }
+      expect(client.getCircuitState()).toBe('open');
+      await expect(client.keys.get('key-1')).rejects.toMatchObject({ code: 'CIRCUIT_OPEN' });
+    });
+
+    it.each([400, 401, 403, 404, 409, 429, 501])(
+      'should stay closed after five %i answers',
+      async (status) => {
+        client = clientFor(status);
+        for (let i = 0; i < 5; i++) {
+          await expect(client.keys.get('bad')).rejects.toMatchObject({ statusCode: status });
+        }
+        expect(client.getCircuitState()).toBe('closed');
+        expect((await client.keys.get('key-1')).key_id).toBe('key-1');
+      }
+    );
+
+    it('should open after five network errors', async () => {
+      vi.stubGlobal('fetch', async () => {
+        throw new TypeError('fetch failed');
+      });
+      client = createClient({ baseUrl: 'https://hsm.example.com', retry: { maxRetries: 0 } });
+      for (let i = 0; i < 5; i++) {
+        await expect(client.keys.get('key-1')).rejects.toBeInstanceOf(NetworkError);
+      }
+      expect(client.getCircuitState()).toBe('open');
+    });
+
+    it('should find a key after five missing ones', async () => {
+      client = clientFor(404);
+      for (let i = 0; i < 5; i++) {
+        expect(await client.keys.exists('missing')).toBe(false);
+      }
+      expect(await client.keys.exists('key-1')).toBe(true);
+    });
+
+    it('should close from half-open on error answers', () => {
+      const breaker = new CircuitBreaker({ failureThreshold: 1, recoveryTimeout: 0 });
+      breaker.recordFailure();
+      expect(breaker.canRequest()).toBe(true);
+      expect(breaker.getState()).toBe('half-open');
+      breaker.recordStatus(404);
+      breaker.recordStatus(404);
+      expect(breaker.getState()).toBe('closed');
     });
   });
 

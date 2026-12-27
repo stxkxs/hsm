@@ -143,6 +143,74 @@ async fn circuit_opens_after_repeated_failures_and_short_circuits() {
     assert_eq!(client.circuit_state(), CircuitState::Closed);
 }
 
+/// Calls `GET /keys/bad` five times on a server that answers it with `status`
+/// and knows `key-1`, and returns the client.
+async fn client_after_five(server: &MockServer, status: u16) -> std::sync::Arc<HsmClient> {
+    Mock::given(method("GET"))
+        .and(path("/keys/bad"))
+        .respond_with(ResponseTemplate::new(status))
+        .expect(5)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/keys/key-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "key_id": "key-1",
+            "algorithm": "ED25519",
+            "purpose": "SIGN",
+            "namespace": "default",
+            "created_at": "2026-07-31T00:00:00Z",
+            "active": true
+        })))
+        .mount(server)
+        .await;
+
+    let client = HsmClient::new(config(server.uri(), 0));
+    for _ in 0..5 {
+        let err = client.get_key("bad").await.expect_err("an error answer");
+        assert_eq!(err.status_code(), Some(status));
+    }
+    client
+}
+
+#[tokio::test]
+async fn timeouts_and_server_errors_open_the_circuit() {
+    for status in [408, 500, 502, 503, 504] {
+        let server = MockServer::start().await;
+        let client = client_after_five(&server, status).await;
+        assert_eq!(
+            client.circuit_state(),
+            CircuitState::Open,
+            "status {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn network_errors_open_the_circuit() {
+    // Nothing listens on port 1.
+    let client = HsmClient::new(config("http://127.0.0.1:1".to_string(), 0));
+    for _ in 0..5 {
+        let err = client.get_key("key-1").await.expect_err("no server");
+        assert!(matches!(err, HsmError::Network { .. }), "got {err:?}");
+    }
+    assert_eq!(client.circuit_state(), CircuitState::Open);
+}
+
+#[tokio::test]
+async fn other_error_answers_leave_the_circuit_closed() {
+    for status in [400, 401, 403, 404, 409, 429, 501] {
+        let server = MockServer::start().await;
+        let client = client_after_five(&server, status).await;
+        assert_eq!(
+            client.circuit_state(),
+            CircuitState::Closed,
+            "status {status}"
+        );
+        assert!(client.keys().exists("key-1").await, "status {status}");
+    }
+}
+
 #[tokio::test]
 async fn key_id_is_percent_encoded_into_the_path() {
     let server = MockServer::start().await;
