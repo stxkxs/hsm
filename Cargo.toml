@@ -69,7 +69,7 @@ p384 = "0.13"
 # WebAuthn -257, PKCS#11, and the public signing API still need it.
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 aes-gcm = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 
 # TLS
 rustls = "0.23"
