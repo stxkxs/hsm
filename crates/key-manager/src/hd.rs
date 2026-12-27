@@ -277,6 +277,11 @@ impl HdKeyManager {
         // Get master key
         let master_key = self.store.get(namespace, master_key_id)?;
 
+        // Verify key can be used
+        if !master_key.can_use() {
+            return Err(Error::KeyNotUsable(*master_key_id));
+        }
+
         // Verify parent is a master HD key
         if master_key.key_type != KeyType::HdMaster {
             return Err(Error::InvalidKeyData(
@@ -786,6 +791,33 @@ mod tests {
             "HD derivation must be deterministic for identical mnemonic + path"
         );
         assert_eq!(k1.public_material, k2.public_material);
+    }
+
+    #[test]
+    fn test_unusable_master_key_derives_nothing() {
+        let store = create_test_store();
+        let hd_manager = HdKeyManager::new(store.clone());
+        let master = hd_manager
+            .generate_master_key("test", MnemonicStrength::Words12, None)
+            .expect("master key")
+            .key_id;
+        let derive = || hd_manager.derive_key(&master, "test", "m/44'/0'/0'/0/0");
+        derive().expect("an active master key derives");
+
+        store
+            .update("test", &master, |key| {
+                key.policy.expires_at = Some(Timestamp::now() - hsm_time::Duration::seconds(1));
+            })
+            .expect("expire the master key");
+        assert!(matches!(derive(), Err(Error::KeyNotUsable(id)) if id == master));
+
+        store
+            .update("test", &master, |key| {
+                key.policy.expires_at = None;
+                key.state = KeyState::Deactivated;
+            })
+            .expect("deactivate the master key");
+        assert!(matches!(derive(), Err(Error::KeyNotUsable(id)) if id == master));
     }
 
     /// Known-answer test for the BIP-32 key fingerprint.

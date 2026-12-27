@@ -72,6 +72,7 @@ message KeyUsagePolicy {
   repeated KeyUsage allowed_usages = 1;
   bool exportable = 2;
   int64 max_uses = 3;
+  // Seconds since the UNIX epoch, in the future. 0 means that the key does not expire.
   int64 expiry_time = 4;
   repeated string allowed_namespaces = 5;
 }

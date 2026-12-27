@@ -36,6 +36,7 @@ async-trait = "0.1"
 hsm-crypto-engine = { path = "../crypto-engine" }
 hsm-key-manager = { path = "../key-manager" }
 hsm-auth = { path = "../auth" }
+hsm-time = { path = "../time" }
 
 [build-dependencies]
 tonic-prost-build = "0.14"

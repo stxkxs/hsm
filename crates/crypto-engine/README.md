@@ -42,7 +42,7 @@ Benchmarks on Apple M-series (typical results):
 
 - **Memory Safety**: Automatic zeroization of sensitive data via `zeroize` crate
 - **Cryptographic RNG**: All randomness from OS entropy (`OsRng`, `getrandom`)
-- **Constant-Time**: Underlying libraries use constant-time implementations
+- **Constant-Time**: Timing tests cover the comparison and selection helpers and AES-GCM tag rejection; the rest relies on the libraries ([details](../../docs/constant-time-guarantees.md))
 - **Input Validation**: All inputs validated with specific error messages
 - **No Secret Leakage**: Keys never appear in error messages or logs
 
@@ -134,7 +134,7 @@ This module has been enhanced from Phase 1 with the following production-grade f
 ### Security
 - ✅ Enhanced input validation with specific error types
 - ✅ Memory zeroization audit completed
-- ✅ Constant-time operations verified
+- ✅ Timing tests for the constant-time helpers
 - ✅ Secure RNG usage audited (all using OsRng)
 - ✅ Dependency security audit completed
 

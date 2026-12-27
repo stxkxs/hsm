@@ -13,12 +13,6 @@ ignore = [
     # Mitigation: Additional randomness sources for critical splits
     "RUSTSEC-2024-0398",
 
-    # ansi_term / atty - unmaintained, pulled in via clap 2 -> dudect-bencher (dev-dep only,
-    # crypto-engine constant-time tests). Not in production binary. No upstream fix planned.
-    "RUSTSEC-2021-0139",  # ansi_term is unmaintained
-    "RUSTSEC-2024-0375",  # atty is unmaintained
-    "RUSTSEC-2021-0145",  # atty potential unaligned read on Windows
-
     # instant - unmaintained, pulled in via parking_lot 0.11 -> sled (storage/cluster/validator).
     # Sled maintainers have not refreshed parking_lot. Affects only sled-backed components.
     "RUSTSEC-2024-0384",

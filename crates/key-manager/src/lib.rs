@@ -534,6 +534,11 @@ impl KeyManager for DefaultKeyManager {
         // Get existing key
         let old_key = self.store.get(namespace, key_id)?;
 
+        // The new key takes over the policy, so it would be expired from the start.
+        if old_key.is_expired() {
+            return Err(Error::KeyNotUsable(*key_id));
+        }
+
         // Create new key spec with same properties
         let spec = KeySpec {
             key_type: old_key.key_type,
