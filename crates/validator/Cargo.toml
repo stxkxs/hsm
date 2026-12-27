@@ -23,7 +23,7 @@ thiserror.workspace = true
 tracing = "0.1"
 
 # Time handling
-chrono = { version = "0.4", features = ["serde"] }
+hsm-time = { path = "../time" }
 
 # Cryptographic primitives
 blst = "0.3"

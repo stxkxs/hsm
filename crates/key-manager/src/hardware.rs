@@ -64,10 +64,10 @@ use crate::{
     KeyManager,
 };
 use async_trait::async_trait;
-use chrono::Utc;
 use hsm_crypto_engine::{CryptoEngine, DefaultCryptoEngine};
 use hsm_hardware_backend::HardwareBackend;
 use hsm_storage::HardwareStorageBackend;
+use hsm_time::Timestamp;
 use std::sync::Arc;
 
 /// Hardware-backed key manager
@@ -176,7 +176,7 @@ impl HardwareKeyManager {
             public_material: public_material.clone(),
             state: KeyState::Active,
             namespace: spec.namespace.clone(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             policy: spec.policy,
             version: 1,
             previous_version: None,

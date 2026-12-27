@@ -275,7 +275,7 @@ impl JwtValidator {
 
     /// Validate claims
     fn validate_claims(&self, claims: &OidcClaims) -> Result<(), JwtValidationError> {
-        let now = chrono::Utc::now().timestamp();
+        let now = hsm_time::Timestamp::now().unix_seconds();
         let clock_skew = self.config.clock_skew_seconds as i64;
 
         // Check expiration.
@@ -416,8 +416,8 @@ mod tests {
             sub: "user-123".to_string(),
             iss: Some("https://issuer.example.com".to_string()),
             aud: Some(serde_json::Value::String("client-id".to_string())),
-            exp: Some(chrono::Utc::now().timestamp() + 3600),
-            iat: Some(chrono::Utc::now().timestamp()),
+            exp: Some(hsm_time::Timestamp::now().unix_seconds() + 3600),
+            iat: Some(hsm_time::Timestamp::now().unix_seconds()),
             nbf: None,
             jti: None,
             name: None,

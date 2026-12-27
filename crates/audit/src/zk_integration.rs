@@ -88,7 +88,7 @@ impl ZkAuditLogger for AuditLogger {
         Ok(ZkProofResponse {
             sequence: event.sequence,
             event_type: format!("{:?}", event.event_type),
-            timestamp: event.timestamp.timestamp(),
+            timestamp: event.timestamp.unix_seconds(),
             proof_data: vec![0u8; 256], // Placeholder
             proof_size: 256,
         })

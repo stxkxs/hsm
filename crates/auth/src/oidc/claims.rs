@@ -63,7 +63,7 @@ impl OidcClaims {
     /// Check if token is expired
     pub fn is_expired(&self) -> bool {
         if let Some(exp) = self.exp {
-            let now = chrono::Utc::now().timestamp();
+            let now = hsm_time::Timestamp::now().unix_seconds();
             now > exp
         } else {
             false // No exp claim means not expired
@@ -72,7 +72,7 @@ impl OidcClaims {
 
     /// Check if token is valid (not expired, not before nbf)
     pub fn is_valid(&self) -> bool {
-        let now = chrono::Utc::now().timestamp();
+        let now = hsm_time::Timestamp::now().unix_seconds();
 
         // Check expiration
         if let Some(exp) = self.exp {
@@ -265,8 +265,8 @@ mod tests {
             sub: "user123".to_string(),
             iss: Some("https://example.com".to_string()),
             aud: Some(serde_json::Value::String("client-id".to_string())),
-            exp: Some(chrono::Utc::now().timestamp() + 3600),
-            iat: Some(chrono::Utc::now().timestamp()),
+            exp: Some(hsm_time::Timestamp::now().unix_seconds() + 3600),
+            iat: Some(hsm_time::Timestamp::now().unix_seconds()),
             nbf: None,
             jti: Some("jwt-id-123".to_string()),
             name: Some("John Doe".to_string()),
@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn test_expired_claims() {
         let mut claims = create_test_claims();
-        claims.exp = Some(chrono::Utc::now().timestamp() - 100);
+        claims.exp = Some(hsm_time::Timestamp::now().unix_seconds() - 100);
         assert!(!claims.is_valid());
         assert!(claims.is_expired());
     }

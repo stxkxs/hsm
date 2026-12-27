@@ -183,9 +183,9 @@
 //! # }
 //! ```
 
-use chrono::Utc;
 use hsm_crypto_engine::{CryptoEngine, DefaultCryptoEngine};
 use hsm_storage::StorageBackend;
+use hsm_time::Timestamp;
 use std::sync::{Arc, Mutex};
 
 pub mod error;
@@ -466,7 +466,7 @@ impl KeyManager for DefaultKeyManager {
             public_material,
             state: KeyState::Active,
             namespace: spec.namespace.clone(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             policy: spec.policy,
             version: 1,
             previous_version: None,
@@ -750,7 +750,7 @@ impl KeyManager for DefaultKeyManager {
             public_material,
             state: KeyState::Active,
             namespace: spec.namespace.clone(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             policy: spec.policy,
             version: 1,
             previous_version: None,
@@ -983,6 +983,62 @@ mod tests {
         let loaded = manager.hydrate().expect("hydrate");
         assert_eq!(loaded, 0, "a deleted key must not be recovered on restart");
         assert!(manager.get_key(&key_id, "prod").is_err());
+    }
+
+    /// `hydrate` reads back what `persist_key` wrote, possibly long before, so
+    /// the encoding of a stored key is fixed. The key bytes are placeholders.
+    #[test]
+    fn test_stored_key_encoding_is_fixed() {
+        let fields = [
+            ("id", "1000000000000040008000000000000002"),
+            ("key_type", "08"),
+            (
+                "private_material",
+                concat!(
+                    "0120",
+                    "1111111111111111111111111111111111111111111111111111111111111111"
+                ),
+            ),
+            (
+                "public_material",
+                concat!(
+                    "0120",
+                    "2222222222222222222222222222222222222222222222222222222222222222"
+                ),
+            ),
+            ("state", "01"),
+            ("namespace", "0470726f64"),
+            (
+                "created_at",
+                "18323032362d30312d31355431303a33303a34352e3132305a",
+            ),
+            ("policy.can_*", "01010000"),
+            ("policy.max_operations", "01e807"),
+            (
+                "policy.expires_at",
+                "011e323032372d30312d31355431303a33303a34352e3132333435363738395a",
+            ),
+            ("version", "02"),
+            ("previous_version", "011000000000000040008000000000000001"),
+            ("operation_count", "03"),
+            ("hd_info", "00"),
+        ];
+        let stored: Vec<u8> = fields
+            .iter()
+            .flat_map(|(_, hex)| (0..hex.len()).step_by(2).map(|i| &hex[i..i + 2]))
+            .map(|byte| u8::from_str_radix(byte, 16).expect("hex"))
+            .collect();
+
+        let key: Key = postcard::from_bytes(&stored).expect("decode");
+
+        assert_eq!(key.key_type, KeyType::Ed25519);
+        assert_eq!(key.state, KeyState::Active);
+        assert_eq!(key.created_at.to_string(), "2026-01-15T10:30:45.120Z");
+        assert_eq!(
+            key.policy.expires_at.expect("expiry").to_string(),
+            "2027-01-15T10:30:45.123456789Z"
+        );
+        assert_eq!(postcard::to_allocvec(&key).expect("encode"), stored);
     }
 
     proptest::proptest! {

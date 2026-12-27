@@ -3,7 +3,7 @@ use crate::event::{AuditEvent, AuditEventBuilder, EventType};
 use crate::hash_chain::{HashChain, HashChainError};
 use crate::merkle_tree::MerkleTree;
 use crate::storage::{AuditStorage, StorageConfig, StorageError};
-use chrono::Utc;
+use hsm_time::Timestamp;
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
 use thiserror::Error;
@@ -137,7 +137,7 @@ impl AuditLogger {
         let event = builder
             .sequence(sequence)
             .prev_hash(self.hash_chain.last_hash())
-            .timestamp(Utc::now())
+            .timestamp(Timestamp::now())
             .build()
             .map_err(AuditError::EventBuild)?;
 

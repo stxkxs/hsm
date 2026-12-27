@@ -110,8 +110,8 @@ mod tests {
     #[test]
     fn test_config_serialization_roundtrip() {
         let original = HsmConfig::default();
-        let yaml = serde_yaml::to_string(&original).expect("Failed to serialize");
-        let deserialized: HsmConfig = serde_yaml::from_str(&yaml).expect("Failed to deserialize");
+        let yaml = serde_saphyr::to_string(&original).expect("Failed to serialize");
+        let deserialized: HsmConfig = serde_saphyr::from_str(&yaml).expect("Failed to deserialize");
         assert_eq!(original, deserialized);
     }
 }

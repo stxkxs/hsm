@@ -17,9 +17,9 @@
 
 use ark_bn254::Fr;
 use ark_std::rand::{rngs::StdRng, SeedableRng};
-use chrono::Utc;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use hsm_audit::EventType;
+use hsm_time::Timestamp;
 use hsm_zk_proofs::{
     event_proof::EventProofRequest,
     lasso::{LookupArgument, LookupTable},
@@ -33,7 +33,7 @@ fn create_test_event(sequence: u64) -> hsm_audit::AuditEvent {
     use hsm_audit::OperationResult;
 
     hsm_audit::AuditEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         sequence,
         event_type: EventType::Sign,
         operation: format!("operation_{}", sequence),

@@ -22,7 +22,7 @@ pub struct AddressEntry {
     /// Whether this entry is enabled
     pub enabled: bool,
     /// Expiration timestamp (optional)
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<hsm_time::Timestamp>,
 }
 
 impl AddressEntry {
@@ -43,7 +43,7 @@ impl AddressEntry {
     }
 
     /// Set expiration
-    pub fn expires_at(mut self, expires: chrono::DateTime<chrono::Utc>) -> Self {
+    pub fn expires_at(mut self, expires: hsm_time::Timestamp) -> Self {
         self.expires_at = Some(expires);
         self
     }
@@ -54,7 +54,7 @@ impl AddressEntry {
             return false;
         }
         if let Some(expires) = self.expires_at {
-            if chrono::Utc::now() > expires {
+            if hsm_time::Timestamp::now() > expires {
                 return false;
             }
         }
@@ -300,12 +300,12 @@ mod tests {
 
     #[test]
     fn test_address_entry_expiration() {
-        let expired =
-            AddressEntry::new("0x1234").expires_at(chrono::Utc::now() - chrono::Duration::hours(1));
+        let expired = AddressEntry::new("0x1234")
+            .expires_at(hsm_time::Timestamp::now() - hsm_time::Duration::hours(1));
         assert!(!expired.is_valid());
 
-        let valid =
-            AddressEntry::new("0x5678").expires_at(chrono::Utc::now() + chrono::Duration::hours(1));
+        let valid = AddressEntry::new("0x5678")
+            .expires_at(hsm_time::Timestamp::now() + hsm_time::Duration::hours(1));
         assert!(valid.is_valid());
     }
 

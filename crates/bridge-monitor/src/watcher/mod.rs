@@ -100,7 +100,7 @@ impl BridgeEvent {
             to_address: to_address.to_string(),
             nonce: None,
             message_hash: None,
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: hsm_time::Timestamp::now().unix_seconds(),
             log_index: 0,
             extra_data: serde_json::Value::Null,
         }

@@ -381,7 +381,7 @@ impl HardwareBackend for SevBackend {
                 "SEV-SEAL".to_string()
             },
             version: 1,
-            sealed_at: chrono::Utc::now().timestamp(),
+            sealed_at: hsm_time::Timestamp::now().unix_seconds(),
             backend_type: BackendType::AmdSev,
             additional: HashMap::new(),
         };
@@ -431,7 +431,7 @@ impl HardwareBackend for SevBackend {
             signature: vec![0; 64],  // Placeholder: real AMD PSP signature
             public_key: vec![0; 32], // Placeholder: AMD attestation key
             measurements,
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: hsm_time::Timestamp::now().unix_seconds(),
             nonce: nonce.map(|n| n.to_vec()),
         })
     }

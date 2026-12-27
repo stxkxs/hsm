@@ -3,6 +3,7 @@
 use crate::schema::HsmConfig;
 use crate::validator::ValidationError;
 use config::{Config, ConfigError, Environment, File, FileFormat};
+use serde_saphyr::options::{DuplicateKeyPolicy, MergeKeyPolicy};
 use std::path::Path;
 use thiserror::Error;
 
@@ -23,7 +24,7 @@ pub enum LoadError {
 
     /// YAML parsing error
     #[error("YAML parsing error: {0}")]
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(#[from] serde_saphyr::Error),
 
     /// TOML parsing error
     #[error("TOML parsing error: {0}")]
@@ -32,6 +33,20 @@ pub enum LoadError {
     /// Missing required field
     #[error("Missing required field: {0}")]
     MissingField(String),
+}
+
+/// YAML options that refuse every spelling whose type depends on the parser.
+fn strict_yaml() -> serde_saphyr::Options {
+    serde_saphyr::options! {
+        duplicate_keys: DuplicateKeyPolicy::Error,
+        merge_keys: MergeKeyPolicy::AsOrdinary,
+        strict_booleans: true,
+        allow_numeric_underscores: false,
+        leading_zero_numbers_as_strings: true,
+        lowercase_radix_prefixes_only: true,
+        // Errors reach the logs, and a snippet would copy nearby lines of the file into them.
+        with_snippet: false,
+    }
 }
 
 /// Configuration loader for the HSM system.
@@ -62,8 +77,11 @@ impl ConfigLoader {
     }
 
     /// Loads configuration from a YAML string.
+    ///
+    /// The document has to match [`HsmConfig`] type for type. The `config` crate alone would
+    /// read `port: "9000"` as a number and `tls_enabled: "yes"` as `true`.
     pub fn from_yaml_str(yaml: &str) -> Result<Self, LoadError> {
-        let _config: HsmConfig = serde_yaml::from_str(yaml)?;
+        let _config: HsmConfig = serde_saphyr::from_str_with_options(yaml, strict_yaml())?;
         let builder = Config::builder()
             .add_source(config::File::from_str(yaml, FileFormat::Yaml))
             .build()?;

@@ -99,7 +99,7 @@ impl RaftLog {
             index,
             term,
             command,
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: hsm_time::Timestamp::now().unix_seconds(),
         };
 
         // Persist if storage is available

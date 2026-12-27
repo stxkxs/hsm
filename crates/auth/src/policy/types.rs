@@ -1,6 +1,6 @@
 //! Core policy types
 
-use chrono::{DateTime, Duration, Utc};
+use hsm_time::{Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
@@ -168,18 +168,18 @@ impl TimeWindow {
     }
 
     /// Check if a timestamp is within this window from now
-    pub fn is_within(&self, timestamp: DateTime<Utc>) -> bool {
+    pub fn is_within(&self, timestamp: Timestamp) -> bool {
         match self.duration() {
             None => true, // Per-transaction always applies
-            Some(duration) => Utc::now() - timestamp < duration,
+            Some(duration) => Timestamp::now() - timestamp < duration,
         }
     }
 
     /// Get the window start time
-    pub fn window_start(&self) -> DateTime<Utc> {
+    pub fn window_start(&self) -> Timestamp {
         match self.duration() {
-            None => Utc::now(),
-            Some(duration) => Utc::now() - duration,
+            None => Timestamp::now(),
+            Some(duration) => Timestamp::now() - duration,
         }
     }
 }
@@ -212,9 +212,9 @@ pub struct Policy {
     /// Priority (higher = evaluated first)
     pub priority: i32,
     /// Creation timestamp
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Last update timestamp
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     /// Policy version (for optimistic locking)
     pub version: u32,
     /// Policy rules (stored as JSON)
@@ -224,7 +224,7 @@ pub struct Policy {
 impl Policy {
     /// Create a new policy
     pub fn new(name: &str, scope: PolicyScope, rules: serde_json::Value) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             id: PolicyId::new(),
             name: name.to_string(),
@@ -254,14 +254,14 @@ impl Policy {
     /// Enable or disable the policy
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
         self.version += 1;
     }
 
     /// Update the rules
     pub fn update_rules(&mut self, rules: serde_json::Value) {
         self.rules = rules;
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
         self.version += 1;
     }
 }

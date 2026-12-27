@@ -61,7 +61,7 @@
 //! pub struct LifecycleEvent {
 //!     pub key_id: KeyId,
 //!     pub event_type: LifecycleEventType,
-//!     pub timestamp: DateTime<Utc>,
+//!     pub timestamp: Timestamp,
 //!     pub triggered_by: String, // User/service that triggered event
 //!     pub reason: Option<String>,
 //! }

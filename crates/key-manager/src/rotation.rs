@@ -102,7 +102,7 @@
 //! ```rust,ignore
 //! pub trait RotationListener {
 //!     /// Called before rotation starts
-//!     fn on_rotation_scheduled(&self, key_id: &KeyId, scheduled_at: DateTime<Utc>);
+//!     fn on_rotation_scheduled(&self, key_id: &KeyId, scheduled_at: Timestamp);
 //!
 //!     /// Called when rotation is about to occur
 //!     fn on_rotation_warning(&self, key_id: &KeyId, days_remaining: u32);

@@ -1,8 +1,8 @@
 //! Policy storage and persistence
 
 use super::types::{Policy, PolicyId, PolicyScope};
-use chrono::Utc;
 use dashmap::DashMap;
+use hsm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::sync::Arc;
@@ -47,7 +47,7 @@ impl PolicyStore {
     pub fn update(&self, id: &PolicyId, updater: impl FnOnce(&mut Policy)) -> Option<Policy> {
         let mut policy = self.policies.get_mut(id)?;
         updater(&mut policy);
-        policy.updated_at = Utc::now();
+        policy.updated_at = Timestamp::now();
         policy.version += 1;
         Some(policy.clone())
     }
@@ -149,7 +149,7 @@ pub struct PolicySnapshot {
     /// Policies
     pub policies: Vec<Policy>,
     /// Snapshot timestamp
-    pub timestamp: chrono::DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Version
     pub version: u32,
 }
@@ -159,7 +159,7 @@ impl PolicyStore {
     pub fn snapshot(&self) -> PolicySnapshot {
         PolicySnapshot {
             policies: self.list(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             version: 1,
         }
     }

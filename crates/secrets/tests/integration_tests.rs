@@ -31,8 +31,8 @@ async fn test_create_secret_store() {
 async fn test_create_secret_store_with_custom_lease_config() {
     let store = Arc::new(InMemorySecretStore::new());
     let config = LeaseConfig::new()
-        .with_default_ttl(chrono::Duration::minutes(15))
-        .with_max_ttl(chrono::Duration::hours(2))
+        .with_default_ttl(hsm_time::Duration::minutes(15))
+        .with_max_ttl(hsm_time::Duration::hours(2))
         .with_renewable(false);
 
     let (manager, _rx) = SecretsManager::with_lease_config(store, "test-key".to_string(), config);
@@ -444,19 +444,19 @@ async fn test_version_count_on_store() {
 async fn test_version_policy_cleanup_logic() {
     let policy = VersionPolicy::new()
         .with_max_versions(2)
-        .with_min_retention(chrono::Duration::days(1))
+        .with_min_retention(hsm_time::Duration::days(1))
         .with_auto_destroy(true);
 
     let manager = VersionManager::new(policy);
     let secret_id = SecretId::new();
-    let now = chrono::Utc::now();
+    let now = hsm_time::Timestamp::now();
 
     let versions: Vec<SecretVersion> = vec![
         SecretVersion {
             secret_id: secret_id.clone(),
             version: 1,
             data: EncryptedSecretData::unencrypted_placeholder(),
-            created_at: now - chrono::Duration::days(30),
+            created_at: now - hsm_time::Duration::days(30),
             created_by: None,
             destroyed: false,
             destroyed_at: None,
@@ -465,7 +465,7 @@ async fn test_version_policy_cleanup_logic() {
             secret_id: secret_id.clone(),
             version: 2,
             data: EncryptedSecretData::unencrypted_placeholder(),
-            created_at: now - chrono::Duration::days(10),
+            created_at: now - hsm_time::Duration::days(10),
             created_by: None,
             destroyed: false,
             destroyed_at: None,
@@ -474,7 +474,7 @@ async fn test_version_policy_cleanup_logic() {
             secret_id: secret_id.clone(),
             version: 3,
             data: EncryptedSecretData::unencrypted_placeholder(),
-            created_at: now - chrono::Duration::hours(1),
+            created_at: now - hsm_time::Duration::hours(1),
             created_by: None,
             destroyed: false,
             destroyed_at: None,
@@ -495,14 +495,14 @@ async fn test_version_policy_keep_all() {
     let policy = VersionPolicy::keep_all();
     let manager = VersionManager::new(policy);
     let secret_id = SecretId::new();
-    let now = chrono::Utc::now();
+    let now = hsm_time::Timestamp::now();
 
     let versions: Vec<SecretVersion> = (1..=20)
         .map(|v| SecretVersion {
             secret_id: secret_id.clone(),
             version: v,
             data: EncryptedSecretData::unencrypted_placeholder(),
-            created_at: now - chrono::Duration::days((20 - v) as i64),
+            created_at: now - hsm_time::Duration::days((20 - v) as i64),
             created_by: None,
             destroyed: false,
             destroyed_at: None,
@@ -659,8 +659,8 @@ async fn test_lease_created_on_every_operation() {
 async fn test_lease_renew_and_revoke() {
     let store = Arc::new(InMemorySecretStore::new());
     let config = LeaseConfig::new()
-        .with_default_ttl(chrono::Duration::hours(1))
-        .with_max_ttl(chrono::Duration::hours(24))
+        .with_default_ttl(hsm_time::Duration::hours(1))
+        .with_max_ttl(hsm_time::Duration::hours(24))
         .with_renewable(true);
 
     let (manager, mut rx) =
@@ -673,7 +673,7 @@ async fn test_lease_renew_and_revoke() {
             SecretData::new(),
             SecretMetadata::default(),
             "client".to_string(),
-            Some(chrono::Duration::minutes(10)),
+            Some(hsm_time::Duration::minutes(10)),
         )
         .await
         .unwrap();
@@ -681,7 +681,7 @@ async fn test_lease_renew_and_revoke() {
     // Renew
     let original_expires = lease.expires_at;
     let renewed = manager
-        .renew_lease(&lease.id, Some(chrono::Duration::hours(2)))
+        .renew_lease(&lease.id, Some(hsm_time::Duration::hours(2)))
         .unwrap();
     assert!(renewed.expires_at > original_expires);
 
@@ -1134,8 +1134,8 @@ async fn test_secret_data_remove_key() {
 async fn test_lease_custom_ttl_capped_by_max() {
     let store = Arc::new(InMemorySecretStore::new());
     let config = LeaseConfig::new()
-        .with_default_ttl(chrono::Duration::hours(1))
-        .with_max_ttl(chrono::Duration::hours(2));
+        .with_default_ttl(hsm_time::Duration::hours(1))
+        .with_max_ttl(hsm_time::Duration::hours(2));
 
     let (manager, _rx) = SecretsManager::with_lease_config(store, "test-key".to_string(), config);
 
@@ -1146,13 +1146,13 @@ async fn test_lease_custom_ttl_capped_by_max() {
             SecretData::new(),
             SecretMetadata::default(),
             "c".to_string(),
-            Some(chrono::Duration::hours(100)), // Way over max
+            Some(hsm_time::Duration::hours(100)), // Way over max
         )
         .await
         .unwrap();
 
     // The lease TTL should be capped at max (2 hours)
     let remaining = lease.remaining_time();
-    assert!(remaining <= chrono::Duration::hours(2));
-    assert!(remaining > chrono::Duration::minutes(119)); // close to 2h
+    assert!(remaining <= hsm_time::Duration::hours(2));
+    assert!(remaining > hsm_time::Duration::minutes(119)); // close to 2h
 }

@@ -24,10 +24,10 @@ ignore = [
     "RUSTSEC-2024-0384",
 
 
-    # paste - unmaintained proc-macro (RUSTSEC-2024-0436). Pulled in transitively via
-    # alloy-primitives (blockchain) and ark-ff. No upstream fix: even alloy-primitives 1.x
-    # still depends on paste ^1.0. It is a compile-time-only proc-macro, so there is no
-    # runtime exposure.
+    # paste - unmaintained proc-macro (RUSTSEC-2024-0436). In Cargo.lock only through
+    # ark-ff 0.3 to 0.5, optional dependencies of ruint (alloy-primitives -> blockchain)
+    # that no feature here turns on, so nothing builds it. Remove this entry as soon as
+    # paste leaves Cargo.lock.
     "RUSTSEC-2024-0436",
 
     # fxhash - unmaintained (RUSTSEC-2025-0057), pulled in via sled 0.34 (storage/cluster/

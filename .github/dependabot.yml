@@ -6,7 +6,7 @@ version: 2
 #
 # Surfaces covered (verify with: find . -name Cargo.toml -o -name package.json \
 #   -o -name go.mod -o -name pyproject.toml -o -name Dockerfile, minus node_modules/target):
-#   /                        cargo   — the 23-crate workspace
+#   /                        cargo   — the 24-crate workspace
 #   /sdks/rust               cargo   — standalone client lib, excluded from the workspace
 #   /crates/*/fuzz           cargo   — own [workspace] tables, invisible to the root entry
 #   /ui, /sdks/typescript    npm
@@ -14,7 +14,7 @@ version: 2
 #   /sdks/python             pip
 #   /                        docker  — Dockerfile builder + runtime stages
 updates:
-  # Rust workspace (23 crates, one shared Cargo.lock)
+  # Rust workspace (24 crates, one shared Cargo.lock)
   - package-ecosystem: cargo
     directory: "/"
     schedule:

@@ -74,7 +74,7 @@
 //! ```rust
 //! # use hsm_audit::{AuditVerifier, HashChain};
 //! # use hsm_audit::event::{AuditEvent, EventType, OperationResult};
-//! # use chrono::Utc;
+//! # use hsm_time::Timestamp;
 //! # fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! # let chain = HashChain::new();
 //! # for i in 1..=5 {
@@ -85,7 +85,7 @@
 //! #         .namespace("default")
 //! #         .client_id("client")
 //! #         .result(OperationResult::Success)
-//! #         .timestamp(Utc::now())
+//! #         .timestamp(Timestamp::now())
 //! #         .build()?;
 //! #     chain.append(event)?;
 //! # }
@@ -113,7 +113,7 @@
 //! ```rust
 //! # use hsm_audit::{AuditVerifier, HashChain};
 //! # use hsm_audit::event::{AuditEvent, EventType, OperationResult};
-//! # use chrono::Utc;
+//! # use hsm_time::Timestamp;
 //! # fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! # let chain = HashChain::new();
 //! # for i in 1..=100 {
@@ -124,7 +124,7 @@
 //! #         .namespace("default")
 //! #         .client_id("client")
 //! #         .result(OperationResult::Success)
-//! #         .timestamp(Utc::now())
+//! #         .timestamp(Timestamp::now())
 //! #         .build()?;
 //! #     chain.append(event)?;
 //! # }
@@ -146,7 +146,7 @@
 //! ```rust
 //! # use hsm_audit::{AuditVerifier, MerkleTree};
 //! # use hsm_audit::event::{AuditEvent, EventType, OperationResult};
-//! # use chrono::Utc;
+//! # use hsm_time::Timestamp;
 //! # fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! # let mut events = Vec::new();
 //! # for i in 1..=10 {
@@ -157,7 +157,7 @@
 //! #         .namespace("default")
 //! #         .client_id("client")
 //! #         .result(OperationResult::Success)
-//! #         .timestamp(Utc::now())
+//! #         .timestamp(Timestamp::now())
 //! #         .prev_hash("0".repeat(64))
 //! #         .build()?;
 //! #     events.push(event);
@@ -264,7 +264,7 @@ impl VerificationResult {
 /// ```rust
 /// use hsm_audit::AuditVerifier;
 /// # use hsm_audit::event::{AuditEvent, EventType, OperationResult};
-/// # use chrono::Utc;
+/// # use hsm_time::Timestamp;
 /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// # let mut events = Vec::new();
 /// # for i in 1..=5 {
@@ -275,7 +275,7 @@ impl VerificationResult {
 /// #         .namespace("default")
 /// #         .client_id("client")
 /// #         .result(OperationResult::Success)
-/// #         .timestamp(Utc::now())
+/// #         .timestamp(Timestamp::now())
 /// #         .prev_hash("0".repeat(64))
 /// #         .build()?;
 /// #     events.push(event);
@@ -622,7 +622,7 @@ impl VerificationReport {
 mod tests {
     use super::*;
     use crate::event::{EventType, OperationResult};
-    use chrono::Utc;
+    use hsm_time::Timestamp;
     use tempfile::NamedTempFile;
 
     fn create_test_event(seq: u64, prev_hash: &str) -> AuditEvent {
@@ -633,7 +633,7 @@ mod tests {
             .namespace("test")
             .client_id("client_1")
             .result(OperationResult::Success)
-            .timestamp(Utc::now())
+            .timestamp(Timestamp::now())
             .prev_hash(prev_hash)
             .build()
             .unwrap()

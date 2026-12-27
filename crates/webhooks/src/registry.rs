@@ -1,8 +1,8 @@
 //! Webhook registration and management
 
 use crate::{config::WebhookConfig, filter::EventFilter};
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use hsm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -24,9 +24,9 @@ pub struct Webhook {
     /// Event filter
     pub filter: EventFilter,
     /// Creation timestamp
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Last delivery attempt
-    pub last_delivery: Option<DateTime<Utc>>,
+    pub last_delivery: Option<Timestamp>,
     /// Total delivery attempts
     pub delivery_count: u64,
     /// Successful deliveries
@@ -46,7 +46,7 @@ impl Webhook {
             description: None,
             config,
             filter: EventFilter::all(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             last_delivery: None,
             delivery_count: 0,
             success_count: 0,
@@ -70,7 +70,7 @@ impl Webhook {
     /// Record a delivery attempt
     pub fn record_delivery(&mut self, success: bool) {
         self.delivery_count += 1;
-        self.last_delivery = Some(Utc::now());
+        self.last_delivery = Some(Timestamp::now());
         if success {
             self.success_count += 1;
         } else {

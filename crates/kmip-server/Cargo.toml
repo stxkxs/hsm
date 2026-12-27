@@ -17,7 +17,7 @@ rustls-pki-types = { workspace = true }
 bytes = { workspace = true }
 
 # Time
-chrono = { workspace = true }
+hsm-time = { path = "../time" }
 
 # Error handling
 thiserror = { workspace = true }

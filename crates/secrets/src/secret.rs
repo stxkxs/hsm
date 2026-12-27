@@ -1,6 +1,6 @@
 //! Core secret types and operations for the secrets manager.
 
-use chrono::{DateTime, Utc};
+use hsm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -19,9 +19,9 @@ pub struct Secret {
     /// Metadata (not encrypted).
     pub metadata: SecretMetadata,
     /// Creation timestamp.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Last modified timestamp.
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 /// Secret identifier.
@@ -151,7 +151,7 @@ pub struct SecretMetadata {
     /// Rotation configuration.
     pub rotation: Option<RotationConfig>,
     /// Expiration time.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
     /// Owner identity.
     pub owner: Option<String>,
 }
@@ -181,7 +181,7 @@ impl SecretMetadata {
     }
 
     /// Set the expiration time.
-    pub fn with_expires_at(mut self, expires_at: DateTime<Utc>) -> Self {
+    pub fn with_expires_at(mut self, expires_at: Timestamp) -> Self {
         self.expires_at = Some(expires_at);
         self
     }
@@ -437,9 +437,9 @@ pub struct RotationConfig {
     /// Engine-specific configuration.
     pub config: serde_json::Value,
     /// Last rotation time.
-    pub last_rotated_at: Option<DateTime<Utc>>,
+    pub last_rotated_at: Option<Timestamp>,
     /// Next scheduled rotation.
-    pub next_rotation_at: Option<DateTime<Utc>>,
+    pub next_rotation_at: Option<Timestamp>,
 }
 
 impl RotationConfig {
