@@ -588,6 +588,8 @@ impl HsmClient {
     }
 
     /// Encrypt data with a key.
+    ///
+    /// The REST API does not implement this: the call fails with a server error (501).
     pub async fn encrypt(
         &self,
         key_id: &str,
@@ -608,6 +610,8 @@ impl HsmClient {
     }
 
     /// Decrypt data with a key.
+    ///
+    /// The REST API does not implement this: the call fails with a server error (501).
     pub async fn decrypt(
         &self,
         key_id: &str,

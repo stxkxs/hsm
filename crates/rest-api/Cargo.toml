@@ -38,7 +38,6 @@ uuid = { version = "1.24", features = ["v4", "serde"] }
 hex = "0.4"
 base64 = "0.23"
 hsm-time = { path = "../time" }
-getrandom.workspace = true
 sha2 = "0.10"
 
 [dev-dependencies]

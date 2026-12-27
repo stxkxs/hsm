@@ -525,6 +525,9 @@ func (c *Client) Verify(ctx context.Context, keyID string, data []byte, signatur
 }
 
 // Encrypt encrypts data with a key.
+//
+// The REST API does not implement this: the call returns a
+// *ServerError (501).
 func (c *Client) Encrypt(ctx context.Context, keyID string, plaintext []byte, aad string) (*EncryptResponse, error) {
 	req := map[string]interface{}{
 		"plaintext": ToBase64(plaintext),
@@ -545,6 +548,9 @@ func (c *Client) Encrypt(ctx context.Context, keyID string, plaintext []byte, aa
 }
 
 // Decrypt decrypts data with a key.
+//
+// The REST API does not implement this: the call returns a
+// *ServerError (501).
 func (c *Client) Decrypt(ctx context.Context, keyID string, ciphertext, nonce, tag, aad string) (*DecryptResponse, error) {
 	req := map[string]interface{}{
 		"ciphertext": ciphertext,

@@ -169,7 +169,7 @@ All SDKs support:
 |---------|-------------|
 | Key Management | create, import, export, rotate, delete keys |
 | Signing | ed25519, ecdsa (p-256/p-384/secp256k1), rsa, bls12-381, schnorr |
-| Encryption | aes-256-gcm, aes-128-gcm, rsa-oaep |
+| Encryption | not available: the rest api answers `encrypt` and `decrypt` with 501 |
 | Hashing | sha-256, sha-384, sha-512, sha3 |
 | Batch Operations | sign/verify/encrypt multiple items in one request |
 | Streaming | stream audit logs in real-time |

@@ -730,11 +730,13 @@ async fn test_verify_with_wrong_data_returns_false() {
 }
 
 #[tokio::test]
-async fn test_encrypt_data_returns_ciphertext() {
+async fn test_encrypt_returns_not_implemented() {
+    // The encrypt endpoint returns 501 Not Implemented because encryption
+    // is not yet available via REST API.
     let state = test_app_state();
     let token = create_test_session(&state, "operator", vec![Role::Operator]);
 
-    // Generate a key (encryption uses an ephemeral AES key internally)
+    // Generate a key
     let body = serde_json::json!({
         "algorithm": "ED25519",
         "purpose": "SIGN",
@@ -759,12 +761,9 @@ async fn test_encrypt_data_returns_ciphertext() {
     let create_json = body_to_json(response.into_body()).await;
     let key_id = create_json["key_id"].as_str().unwrap().to_string();
 
-    // Encrypt data
-    let plaintext_b64 =
-        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"Secret data");
-
+    // Attempt encrypt
     let encrypt_body = serde_json::json!({
-        "plaintext": plaintext_b64
+        "plaintext": "U2VjcmV0IGRhdGE="
     });
 
     let app = create_router(state);
@@ -781,13 +780,34 @@ async fn test_encrypt_data_returns_ciphertext() {
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+}
 
-    let json = body_to_json(response.into_body()).await;
-    assert!(json["ciphertext"].is_string());
-    assert!(json["nonce"].is_string());
-    // Ciphertext should be different from the plaintext
-    assert_ne!(json["ciphertext"].as_str().unwrap(), plaintext_b64);
+#[tokio::test]
+async fn test_encrypt_without_permission_returns_403() {
+    let state = test_app_state();
+    let token = create_test_session(&state, "auditor", vec![Role::Auditor]);
+
+    let encrypt_body = serde_json::json!({
+        "plaintext": "U2VjcmV0IGRhdGE="
+    });
+
+    let app = create_router(state);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/keys/00000000-0000-0000-0000-000000000000/encrypt")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .body(Body::from(serde_json::to_string(&encrypt_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Not 501: the caller is refused before anything else is checked.
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

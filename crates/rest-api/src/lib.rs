@@ -8,7 +8,7 @@
 //! ## Features
 //!
 //! - Full key lifecycle management (create, read, delete, rotate)
-//! - Cryptographic operations (sign, verify, encrypt, decrypt)
+//! - Cryptographic operations (sign, verify)
 //! - Bearer token and mTLS authentication
 //! - Pagination for key listing
 //! - CORS support for browser clients
@@ -50,8 +50,8 @@
 //! | DELETE | `/keys/:id`       | Delete a key                   | Yes (Admin)   |
 //! | POST   | `/keys/:id/sign`  | Sign data with key             | Yes           |
 //! | POST   | `/keys/:id/verify`| Verify signature               | Yes           |
-//! | POST   | `/keys/:id/encrypt`| Encrypt data                  | Yes           |
-//! | POST   | `/keys/:id/decrypt`| Decrypt data                  | Yes           |
+//! | POST   | `/keys/:id/encrypt`| Not implemented (501)         | Yes           |
+//! | POST   | `/keys/:id/decrypt`| Not implemented (501)         | Yes           |
 //! | GET    | `/audit`          | Get audit log entries          | Yes (Auditor) |
 //! | GET    | `/health`         | Health check                   | No            |
 //! | GET    | `/ready`          | Readiness check                | No            |
