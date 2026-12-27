@@ -74,7 +74,7 @@ ignore = [
     # On 4.1.3 the AVX-512 backend is compiled only on nightly when the CPU advertises
     # avx512ifma+avx512vl; serial, fiat and AVX2 are unaffected, and x25519-dalek's
     # x-only mul is unaffected. rust-toolchain.toml, the Dockerfile builder and the CI
-    # msrv job all pin stable 1.97, so that backend is never built. Remove this entry
+    # msrv job all pin stable 1.98, so that backend is never built. Remove this entry
     # as soon as `cargo tree -i curve25519-dalek@4.1.3` comes back empty.
     "RUSTSEC-2026-0574",  # FindMutView::pop use after free
     "RUSTSEC-2026-0575",  # Spsc::peek memory ordering

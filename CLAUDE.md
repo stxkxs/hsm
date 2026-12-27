@@ -8,7 +8,7 @@ Production-grade software HSM in Rust for Kubernetes. 24 crates in `crates/`, on
 
 ## Build requirements
 
-System dependencies: `protobuf-compiler`, `libz3-dev`, `libclang-dev`. MSRV is Rust 1.97 (pinned in `rust-toolchain.toml`, the CI `msrv` job, and the `Dockerfile` builder image; required by the aws-sdk-* stack and wasmtime 47).
+System dependencies: `protobuf-compiler`, `libz3-dev`, `libclang-dev`. MSRV is Rust 1.98 (pinned in `rust-toolchain.toml`, the CI `msrv` job, and the `Dockerfile` builder image; required by wasmtime 52).
 
 ## Commands
 

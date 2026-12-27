@@ -247,11 +247,11 @@ updates:
         patterns: ["*"]
         exclude-patterns: ["dtolnay/rust-toolchain"]
     ignore:
-      # NOT an action version. `dtolnay/rust-toolchain@1.97` selects the Rust
+      # NOT an action version. `dtolnay/rust-toolchain@1.98` selects the Rust
       # toolchain, and that ref must stay equal to the MSRV declared in
       # rust-toolchain.toml / Dockerfile / README — the `msrv` job exists precisely
       # to compile against that floor. Dependabot version-sorts the action's refs
-      # (1.100 > 1.97) and proposed a Rust release that does not exist; taking it
+      # (1.100 > 1.98) and proposed a Rust release that does not exist; taking it
       # would leave the msrv job silently not testing the MSRV. Raise this pin by
       # hand, together with the other MSRV references, whenever MSRV moves.
       - dependency-name: "dtolnay/rust-toolchain"
@@ -262,17 +262,17 @@ updates:
     schedule:
       interval: weekly
     ignore:
-      # `rust:1.97-bookworm` (Dockerfile builder) is the SAME hazard as the
+      # `rust:1.98-bookworm` (Dockerfile builder) is the SAME hazard as the
       # dtolnay/rust-toolchain ref above: the tag is an MSRV declaration, not a
       # version to keep current. MSRV lives in four places that must agree —
       # rust-toolchain.toml, this image, the README badge/prereqs, and the CI msrv job.
       #
       # This one is nastier than the action, because taking it does NOT turn CI red:
-      # rust-toolchain.toml pins channel 1.97, so rustup re-downloads 1.97 inside a
-      # 1.98 image and everything stays green while the Dockerfile quietly stops being
+      # rust-toolchain.toml pins channel 1.98, so rustup re-downloads 1.98 inside a
+      # 1.99 image and everything stays green while the Dockerfile quietly stops being
       # an MSRV reference. Blocking semver-minor matters most here — Rust ships
-      # 1.97 -> 1.98 as a MINOR bump, so a major-only rule would never fire. Patch
-      # releases (1.97.0 -> 1.97.1) still flow for base-image CVEs.
+      # 1.98 -> 1.99 as a MINOR bump, so a major-only rule would never fire. Patch
+      # releases (1.98.0 -> 1.98.1) still flow for base-image CVEs.
       - dependency-name: "rust"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       # `debian:bookworm-slim` (runtime stage) must stay on the same Debian release as
