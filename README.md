@@ -288,7 +288,7 @@ The HSM is built as a modular monolith with 24 independent crates organized into
 **Advanced:**
 | Module | Purpose | Key Types |
 |--------|---------|-----------|
-| **verification** | Signature verification | `SignatureVerifier` |
+| **verification** | Z3 solver experiments, not used by the HSM | `BoundedChecker` |
 | **zk-proofs** | Zero-knowledge proofs | `ZkProver`, `ZkVerifier` |
 | **hardware-backend** | Hardware HSM support | `HardwareProvider` |
 | **secrets** | Secret management | `SecretStore` |
@@ -599,7 +599,7 @@ hsm/
 │   ├── validator/          # Anti-slashing for ETH/Babylon
 │   ├── wasm-policy/        # WASM policy engine
 │   ├── webhooks/           # Event delivery system
-│   ├── verification/       # Signature verification
+│   ├── verification/       # Z3 solver experiments, not used by the HSM
 │   ├── zk-proofs/          # Zero-knowledge proofs
 │   ├── hardware-backend/   # Hardware HSM support
 │   ├── pkcs11-bridge/      # PKCS#11 interface

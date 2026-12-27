@@ -1,34 +1,37 @@
 #![deny(unsafe_code)]
-//! Formal verification framework for HSM cryptographic operations.
+//! Small formulas about signature schemes and secret sharing, checked with the
+//! Z3 solver.
 //!
-//! This crate provides formal verification using SMT solvers (Z3) and bounded
-//! model checking to prove correctness of cryptographic primitives.
+//! No check runs or models the HSM's own code, and no other crate depends on
+//! this one. A passing check says nothing about the HSM's keys, signatures or
+//! secret shares.
 //!
-//! # Verification Modules
+//! A check asks Z3 one of two questions:
 //!
-//! - **SMT Encoding**: Encode finite-field operations as SMT constraints
-//! - **Bounded Verification**: Verify crypto operations within bounded field sizes
-//! - **Ed25519 Verification**: Formally verify Ed25519 signature operations
-//! - **ECDSA Verification**: Verify ECDSA nonce generation and signature correctness
-//! - **RSA Verification**: Verify RSA padding schemes (PKCS#1 v1.5, PSS)
-//! - **Shamir Verification**: Prove Shamir's Secret Sharing correctness
+//! - Does the formula hold for every value?
+//!   [`BoundedChecker::verify_property_forall`] asks this, and only
+//!   [`Ed25519Verifier::verify_scalar_mult_properties`] uses it.
+//! - Does at least one value satisfy the formula?
+//!   [`BoundedChecker::verify_property`] asks this, and so does every other
+//!   check. Here [`VerificationResult::Verified`] means that such a value
+//!   exists, not that the property is proven.
 //!
-//! # Research Foundation
+//! The crate's `README.md` lists each check with its formula.
 //!
-//! Based on:
-//! - "Bounded Verification for Finite-Field-Blasting" (Ozdemir, Wahby, Brown, 2023/2025)
-//! - "CirC: Compiler Infrastructure for Proof Systems" (Ozdemir, Brown, Wahby, 2020)
-//! - cvc5 and Z3 SMT solvers
-//!
-//! # Examples
+//! # Example
 //!
 //! ```rust
 //! use hsm_verification::ed25519::verify_ed25519_correctness;
 //!
-//! // Verify Ed25519 signature scheme properties
+//! // Runs the four Ed25519 checks
 //! let result = verify_ed25519_correctness();
 //! assert!(result.is_ok());
 //! ```
+//!
+//! [`BoundedChecker::verify_property_forall`]: bounded_check::BoundedChecker::verify_property_forall
+//! [`BoundedChecker::verify_property`]: bounded_check::BoundedChecker::verify_property
+//! [`Ed25519Verifier::verify_scalar_mult_properties`]: ed25519::Ed25519Verifier::verify_scalar_mult_properties
+//! [`VerificationResult::Verified`]: bounded_check::VerificationResult::Verified
 
 pub mod bounded_check;
 pub mod ecdsa;
