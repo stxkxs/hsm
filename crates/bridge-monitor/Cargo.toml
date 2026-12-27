@@ -29,7 +29,7 @@ hex = "0.4"
 reqwest.workspace = true
 
 # Timestamps
-chrono.workspace = true
+hsm-time = { path = "../time" }
 
 # Logging
 tracing = "0.1"

@@ -1,8 +1,8 @@
 //! Integration tests for the config crate.
 
 use hsm_config::{
-    validate, AccessControl, ConfigLoader, EncryptionAlgorithm, HsmConfig, KeyPolicies, LogFormat,
-    LogLevel, LogOutput, NamespaceConfig, StorageBackend, SyncMode, ValidationError,
+    validate, AccessControl, ConfigLoader, EncryptionAlgorithm, HsmConfig, KeyPolicies, LoadError,
+    LogFormat, LogLevel, LogOutput, NamespaceConfig, StorageBackend, SyncMode, ValidationError,
 };
 
 #[test]
@@ -449,13 +449,83 @@ fn test_config_validation_weak_key_derivation() {
 #[test]
 fn test_config_serialization_yaml() {
     let config = HsmConfig::development();
-    let yaml = serde_yaml::to_string(&config).expect("Failed to serialize to YAML");
+    let yaml = serde_saphyr::to_string(&config).expect("Failed to serialize to YAML");
     let deserialized: HsmConfig =
-        serde_yaml::from_str(&yaml).expect("Failed to deserialize from YAML");
+        serde_saphyr::from_str(&yaml).expect("Failed to deserialize from YAML");
 
     assert_eq!(config.server.host, deserialized.server.host);
     assert_eq!(config.server.port, deserialized.server.port);
     assert_eq!(config.storage.backend, deserialized.storage.backend);
+}
+
+/// The default configuration as YAML, with one line replaced.
+fn default_yaml_with(line: &str, replacement: &str) -> String {
+    let yaml = serde_saphyr::to_string(&HsmConfig::default()).expect("serialize");
+    assert_eq!(yaml.matches(line).count(), 1, "{line:?} in {yaml}");
+    yaml.replace(line, replacement)
+}
+
+#[test]
+fn test_yaml_accepts_values_of_the_declared_type() {
+    for replacement in [
+        "  port: 9000\n",
+        "  \"port\": 9000\n",
+        "  port: 0x2328 # hex\n",
+    ] {
+        let config = ConfigLoader::from_yaml_str(&default_yaml_with("  port: 8443\n", replacement))
+            .and_then(ConfigLoader::build)
+            .unwrap_or_else(|e| panic!("{replacement:?}: {e}"));
+        assert_eq!(config.server.port, 9000, "{replacement:?}");
+    }
+}
+
+#[test]
+fn test_yaml_rejects_values_of_another_type() {
+    let cases = [
+        // Numbers
+        ("  port: 8443\n", "  port: \"8443\"\n"),
+        ("  port: 8443\n", "  port: 8443.0\n"),
+        ("  port: 8443\n", "  port: 8_443\n"),
+        ("  port: 8443\n", "  port: 08443\n"),
+        ("  port: 8443\n", "  port: 78443\n"),
+        ("  port: 8443\n", "  port: -8443\n"),
+        ("  port: 8443\n", "  port:\n"),
+        // Booleans
+        ("  tls_enabled: true\n", "  tls_enabled: yes\n"),
+        ("  tls_enabled: true\n", "  tls_enabled: \"yes\"\n"),
+        ("  tls_enabled: true\n", "  tls_enabled: \"true\"\n"),
+        ("  tls_enabled: true\n", "  tls_enabled: 1\n"),
+        // Structure
+        ("  port: 8443\n", ""),
+        ("  port: 8443\n", "  <<: {port: 8443}\n"),
+        ("  port: 8443\n", "  port: 8443\n  port: 9000\n"),
+        ("  level: info\n", "  level: Info\n"),
+    ];
+
+    for (line, replacement) in cases {
+        let result = ConfigLoader::from_yaml_str(&default_yaml_with(line, replacement));
+        assert!(
+            matches!(result, Err(LoadError::Yaml(_))),
+            "{replacement:?} was accepted in place of {line:?}"
+        );
+    }
+}
+
+#[test]
+fn test_yaml_errors_do_not_quote_the_document() {
+    let yaml = default_yaml_with(
+        "  port: 8443\n",
+        "  note: neighbour-line\n  port: many\n  other: next-line\n",
+    );
+    let line = yaml.lines().take_while(|l| *l != "  port: many").count() + 1;
+    let error = ConfigLoader::from_yaml_str(&yaml)
+        .err()
+        .expect("a word is not a port")
+        .to_string();
+
+    assert!(error.contains(&format!("line {line},")), "{error}");
+    assert!(!error.contains("neighbour-line"), "{error}");
+    assert!(!error.contains("next-line"), "{error}");
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Multi-signature approval workflows
 
-use chrono::{DateTime, Duration, Utc};
 use dashmap::DashMap;
+use hsm_time::{Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -29,7 +29,7 @@ pub struct ApprovalVote {
     /// Vote (true = approve, false = reject)
     pub approved: bool,
     /// Vote timestamp
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Optional comment
     pub comment: Option<String>,
 }
@@ -189,11 +189,11 @@ pub struct ApprovalRequest {
     /// Required approvals
     pub required_approvals: u32,
     /// Creation timestamp
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Expiration timestamp
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     /// Earliest execution time (if time delay is set)
-    pub earliest_execution: Option<DateTime<Utc>>,
+    pub earliest_execution: Option<Timestamp>,
 }
 
 impl ApprovalRequest {
@@ -206,7 +206,7 @@ impl ApprovalRequest {
         namespace: &str,
         policy: &ApprovalPolicy,
     ) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let required = policy.required_approvals(value);
         let delay = policy.get_delay(value);
 
@@ -236,7 +236,7 @@ impl ApprovalRequest {
         self.votes.push(ApprovalVote {
             approver: approver.to_string(),
             approved,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             comment,
         });
 
@@ -251,7 +251,7 @@ impl ApprovalRequest {
         }
 
         // Check expiration
-        if Utc::now() > self.expires_at {
+        if Timestamp::now() > self.expires_at {
             self.status = ApprovalStatus::Expired;
             return;
         }
@@ -280,7 +280,7 @@ impl ApprovalRequest {
 
         // Check time delay
         if let Some(earliest) = self.earliest_execution {
-            if Utc::now() < earliest {
+            if Timestamp::now() < earliest {
                 return false;
             }
         }
@@ -295,11 +295,11 @@ impl ApprovalRequest {
         }
 
         self.earliest_execution.map(|earliest| {
-            let now = Utc::now();
+            let now = Timestamp::now();
             if earliest > now {
                 earliest - now
             } else {
-                Duration::zero()
+                Duration::ZERO
             }
         })
     }
@@ -409,7 +409,7 @@ impl ApprovalManager {
     pub fn cleanup_expired(&self) -> usize {
         let mut count = 0;
         self.requests.retain(|_, request| {
-            if request.status == ApprovalStatus::Pending && Utc::now() > request.expires_at {
+            if request.status == ApprovalStatus::Pending && Timestamp::now() > request.expires_at {
                 count += 1;
                 false
             } else {

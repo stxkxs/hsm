@@ -1,5 +1,5 @@
 use crate::error::{AuthError, Result};
-use chrono::Utc;
+use hsm_time::Timestamp;
 use lru::LruCache;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -45,9 +45,9 @@ pub struct ValidationResult {
     /// when the corresponding serial is added to the revocation list.
     pub serial: String,
     /// When the validation was performed
-    pub validated_at: chrono::DateTime<Utc>,
+    pub validated_at: Timestamp,
     /// Certificate expiry time
-    pub expires_at: chrono::DateTime<Utc>,
+    pub expires_at: Timestamp,
     /// Whether the certificate is revoked
     pub is_revoked: bool,
 }
@@ -95,7 +95,7 @@ impl CertificateValidator {
         // any lock-ordering coupling between the two mutexes.
         let cached = self.validation_cache.lock().get(&fingerprint).cloned();
         if let Some(cached) = cached {
-            let now = Utc::now();
+            let now = Timestamp::now();
             // A cached positive result is only honored when ALL of the following hold:
             //   1. the certificate has not naturally expired,
             //   2. the cache entry itself is within its short TTL (independent of
@@ -104,10 +104,9 @@ impl CertificateValidator {
             // The revocation check reads the *live* revocation list on every hit
             // rather than trusting the (possibly stale) snapshot captured at
             // validation time, so revoke_certificate() takes effect immediately.
-            let cache_age = now.signed_duration_since(cached.validated_at);
-            let within_ttl = cache_age >= chrono::Duration::zero()
-                && cache_age
-                    < chrono::Duration::from_std(CACHE_ENTRY_TTL).unwrap_or(chrono::Duration::MAX);
+            let cache_age = now - cached.validated_at;
+            let within_ttl = cache_age >= hsm_time::Duration::ZERO
+                && cache_age < hsm_time::Duration::from(CACHE_ENTRY_TTL);
             let revoked = self.is_revoked(&cached.serial)?;
 
             if now < cached.expires_at && within_ttl && !revoked {
@@ -169,14 +168,13 @@ impl CertificateValidator {
         self.check_key_usage(&client_cert)?;
 
         let fingerprint = CertFingerprint::from_der(client_cert_der);
-        let expires_at =
-            chrono::DateTime::from_timestamp(client_cert.validity().not_after.timestamp(), 0)
-                .unwrap_or_else(Utc::now);
+        let expires_at = Timestamp::from_unix_seconds(client_cert.validity().not_after.timestamp())
+            .unwrap_or_else(Timestamp::now);
 
         Ok(ValidationResult {
             fingerprint,
             serial,
-            validated_at: Utc::now(),
+            validated_at: Timestamp::now(),
             expires_at,
             is_revoked: false,
         })
@@ -289,12 +287,12 @@ impl CertificateValidator {
 
     /// Check if the certificate is within its validity period
     fn check_validity(&self, cert: &X509Certificate) -> Result<()> {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let not_before = cert.validity().not_before.timestamp();
         let not_after = cert.validity().not_after.timestamp();
 
-        let now_timestamp = now.timestamp();
+        let now_timestamp = now.unix_seconds();
 
         if now_timestamp < not_before {
             return Err(AuthError::CertificateNotYetValid);

@@ -3,7 +3,7 @@ use super::token::{HashedToken, SessionToken};
 use super::{SessionId, TemplateId};
 use crate::mtls::ClientIdentity;
 use crate::rbac::Permission;
-use chrono::{DateTime, Duration, Utc};
+use hsm_time::{Duration, Timestamp};
 use sha2::{Digest, Sha256};
 
 /// Client session information with expiration and hijacking detection.
@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 ///
 /// ```rust
 /// use hsm_auth::{Session, ClientIdentity, Role};
-/// use chrono::Utc;
+/// use hsm_time::Timestamp;
 ///
 /// let identity = ClientIdentity::new(
 ///     "client-1".to_string(),
@@ -57,13 +57,13 @@ pub struct Session {
     pub identity: ClientIdentity,
 
     /// Session creation time
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 
     /// Session last access time
-    pub last_accessed: DateTime<Utc>,
+    pub last_accessed: Timestamp,
 
     /// Session expiration time
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 
     /// Hashed session token (only hash is stored, never plaintext)
     pub token_hash: HashedToken,
@@ -114,7 +114,7 @@ impl Session {
     /// Returns a SessionCreationResult containing the session (with hashed token)
     /// and the plaintext token to be sent to the client.
     pub fn create(identity: ClientIdentity, ttl_seconds: i64) -> SessionCreationResult {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let expires_at = now + Duration::seconds(ttl_seconds);
         let id = Self::generate_session_id();
         let token = SessionToken::new();
@@ -281,7 +281,7 @@ impl Session {
 
     /// Check if the session is expired
     pub fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        Timestamp::now() > self.expires_at
     }
 
     /// Check if the session is valid
@@ -291,7 +291,7 @@ impl Session {
 
     /// Update the last accessed time
     pub fn touch(&mut self) {
-        self.last_accessed = Utc::now();
+        self.last_accessed = Timestamp::now();
     }
 
     /// Extend the session expiration

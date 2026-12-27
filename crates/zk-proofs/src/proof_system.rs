@@ -323,8 +323,8 @@ impl Default for BatchProver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use hsm_audit::{AuditEventBuilder, EventType, OperationResult};
+    use hsm_time::Timestamp;
     use sha2::{Digest, Sha256};
 
     /// Compute Merkle root from leaf hashes (for test consistency)
@@ -360,7 +360,7 @@ mod tests {
         use hsm_audit::OperationResult;
 
         hsm_audit::AuditEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             sequence: seq,
             event_type: EventType::Sign,
             operation: "test_op".to_string(),
@@ -426,7 +426,7 @@ mod tests {
         hasher.update(&event.sequence.to_le_bytes());
         let event_type_str = format!("{:?}", event.event_type);
         hasher.update(event_type_str.as_bytes());
-        hasher.update(&event.timestamp.timestamp().to_le_bytes());
+        hasher.update(&event.timestamp.unix_seconds().to_le_bytes());
         hasher.update(event.operation.as_bytes());
         hasher.update(event.namespace.as_bytes());
         hasher.update(event.client_id.as_bytes());

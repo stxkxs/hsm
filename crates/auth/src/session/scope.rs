@@ -1,6 +1,6 @@
 use super::TemplateId;
 use crate::rbac::Permission;
-use chrono::{DateTime, Utc};
+use hsm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -245,15 +245,15 @@ pub struct SessionTemplate {
     /// Maximum delegation depth (0 = no delegation)
     pub max_delegation_depth: u32,
     /// Created timestamp
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Last modified timestamp
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 impl SessionTemplate {
     /// Create a new session template
     pub fn new(id: &str, name: &str) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             id: id.to_string(),
             name: name.to_string(),
@@ -270,21 +270,21 @@ impl SessionTemplate {
     /// Set the scope
     pub fn with_scope(mut self, scope: SessionScope) -> Self {
         self.scope = scope;
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
         self
     }
 
     /// Set the TTL
     pub fn with_ttl(mut self, ttl_seconds: i64) -> Self {
         self.default_ttl_seconds = ttl_seconds;
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
         self
     }
 
     /// Set description
     pub fn with_description(mut self, description: &str) -> Self {
         self.description = Some(description.to_string());
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
         self
     }
 
@@ -292,7 +292,7 @@ impl SessionTemplate {
     pub fn with_delegation(mut self, max_depth: u32) -> Self {
         self.allow_delegation = max_depth > 0;
         self.max_delegation_depth = max_depth;
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
         self
     }
 }

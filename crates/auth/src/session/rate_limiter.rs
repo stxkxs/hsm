@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use hsm_time::Timestamp;
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,7 +8,7 @@ pub struct RateLimiterState {
     /// Operations in current window
     operations: AtomicU64,
     /// Window start time
-    window_start: RwLock<DateTime<Utc>>,
+    window_start: RwLock<Timestamp>,
     /// Operations per second limit
     limit: u32,
 }
@@ -18,7 +18,7 @@ impl RateLimiterState {
     pub fn new(limit: u32) -> Self {
         Self {
             operations: AtomicU64::new(0),
-            window_start: RwLock::new(Utc::now()),
+            window_start: RwLock::new(Timestamp::now()),
             limit,
         }
     }
@@ -26,11 +26,11 @@ impl RateLimiterState {
     /// Check and increment rate limiter
     /// Returns Ok(()) if allowed, Err if rate limited
     pub fn check_and_increment(&self) -> std::result::Result<(), &'static str> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut window_start = self.window_start.write();
 
         // Reset window if more than 1 second has passed
-        if now.signed_duration_since(*window_start).num_seconds() >= 1 {
+        if (now - *window_start).whole_seconds() >= 1 {
             *window_start = now;
             self.operations.store(1, Ordering::SeqCst);
             return Ok(());

@@ -413,7 +413,7 @@ mod tests {
     }
 
     fn create_test_key(namespace: &str) -> Key {
-        use chrono::Utc;
+        use hsm_time::Timestamp;
 
         Key {
             id: KeyId::new(),
@@ -422,7 +422,7 @@ mod tests {
             public_material: None,
             state: KeyState::Active,
             namespace: namespace.to_string(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             policy: KeyUsagePolicy::default(),
             version: 1,
             previous_version: None,

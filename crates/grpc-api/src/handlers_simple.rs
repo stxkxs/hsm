@@ -765,13 +765,10 @@ fn proto_policy_to_km(
         None
     };
 
-    // Proto expiry_time is seconds since UNIX epoch; convert to Option<DateTime<Utc>>
+    // Proto expiry_time is seconds since UNIX epoch. It is not applied to the key.
     let expires_at = if proto_policy.expiry_time > 0 {
         use std::time::{Duration, UNIX_EPOCH};
         let system_time = UNIX_EPOCH + Duration::from_secs(proto_policy.expiry_time as u64);
-        // Convert SystemTime to chrono::DateTime requires the chrono feature.
-        // Instead, we'll use None here since chrono isn't a direct dependency.
-        // The key-manager will enforce expiration if set.
         let _ = system_time;
         None
     } else {

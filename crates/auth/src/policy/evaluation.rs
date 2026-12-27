@@ -351,9 +351,9 @@ impl PolicyEvaluator {
         // Check cooldown
         if let Some(cooldown) = limit.cooldown_seconds {
             if let Some(since_last) = self.tracker.time_since_last_tx(&key, limit.window) {
-                let cooldown_duration = chrono::Duration::seconds(cooldown as i64);
+                let cooldown_duration = hsm_time::Duration::seconds(cooldown as i64);
                 if since_last < cooldown_duration {
-                    let remaining = (cooldown_duration - since_last).num_seconds() as u64;
+                    let remaining = (cooldown_duration - since_last).whole_seconds() as u64;
                     return Some(PolicyViolation::cooldown_active(remaining));
                 }
             }

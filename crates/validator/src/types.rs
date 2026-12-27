@@ -197,7 +197,7 @@ pub struct AttestationRecord {
     /// Signing root of the attestation data
     pub signing_root: SigningRoot,
     /// Timestamp when the attestation was signed
-    pub signed_at: chrono::DateTime<chrono::Utc>,
+    pub signed_at: hsm_time::Timestamp,
 }
 
 /// Signing record for a block proposal.
@@ -208,7 +208,7 @@ pub struct BlockRecord {
     /// Signing root of the block
     pub signing_root: SigningRoot,
     /// Timestamp when the block was signed
-    pub signed_at: chrono::DateTime<chrono::Utc>,
+    pub signed_at: hsm_time::Timestamp,
 }
 
 /// Validator status in the anti-slashing database.
@@ -244,7 +244,7 @@ pub struct ValidatorSummary {
     /// Total number of blocks proposed
     pub block_count: u64,
     /// Last activity timestamp
-    pub last_activity: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_activity: Option<hsm_time::Timestamp>,
 }
 
 /// Statistics about slashing protection operations.

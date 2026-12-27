@@ -34,7 +34,7 @@ rand = "0.8"
 tracing = "0.1"
 
 # Time
-chrono = "0.4"
+hsm-time = { path = "../time" }
 
 # Concurrency
 parking_lot = "0.13"

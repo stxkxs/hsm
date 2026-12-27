@@ -4,7 +4,7 @@
 //! and restoration capabilities.
 
 use crate::schema::HsmConfig;
-use chrono::{DateTime, Utc};
+use hsm_time::Timestamp;
 use std::cmp::Reverse;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,7 +78,7 @@ pub struct BackupInfo {
     /// Original config file name
     pub original_name: String,
     /// Timestamp when backup was created
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Size of the backup file in bytes
     pub size: u64,
 }
@@ -122,8 +122,8 @@ impl BackupManager {
     ///
     /// Returns an error if serialization or file writing fails.
     pub fn create_backup(&self, config: &HsmConfig, original_name: &str) -> Result<PathBuf> {
-        let timestamp = Utc::now();
-        let timestamp_str = timestamp.format("%Y%m%d_%H%M%S_%3f").to_string();
+        let timestamp = Timestamp::now();
+        let timestamp_str = timestamp.to_compact();
 
         let backup_name = format!(
             "{}.backup.{}.toml",
@@ -162,8 +162,8 @@ impl BackupManager {
     /// Returns an error if the file cannot be read or copied.
     pub fn create_backup_from_file<P: AsRef<Path>>(&self, path: P) -> Result<PathBuf> {
         let path = path.as_ref();
-        let timestamp = Utc::now();
-        let timestamp_str = timestamp.format("%Y%m%d_%H%M%S_%3f").to_string();
+        let timestamp = Timestamp::now();
+        let timestamp_str = timestamp.to_compact();
 
         let original_name = path
             .file_name()
@@ -220,18 +220,13 @@ impl BackupManager {
                     {
                         // Parse timestamp (format: YYYYMMDD_HHMMSS_mmm)
                         // Try to parse, if it fails, skip this file
-                        if let Ok(naive_dt) = chrono::NaiveDateTime::parse_from_str(
-                            timestamp_str,
-                            "%Y%m%d_%H%M%S_%3f",
-                        ) {
-                            let timestamp =
-                                DateTime::<Utc>::from_naive_utc_and_offset(naive_dt, Utc);
+                        if let Ok(timestamp) = Timestamp::from_compact(timestamp_str) {
                             let metadata = fs::metadata(&path)?;
 
                             backups.push(BackupInfo {
                                 path: path.clone(),
                                 original_name: original_name.to_string(),
-                                timestamp: timestamp.with_timezone(&Utc),
+                                timestamp,
                                 size: metadata.len(),
                             });
                         }

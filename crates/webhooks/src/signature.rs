@@ -68,7 +68,7 @@ impl WebhookSigner {
         signature: &str,
         max_age_seconds: i64,
     ) -> bool {
-        let now = chrono::Utc::now().timestamp();
+        let now = hsm_time::Timestamp::now().unix_seconds();
         let age = now - timestamp;
 
         // Reject if too old or in the future
@@ -161,7 +161,7 @@ mod tests {
     fn test_verify_fresh() {
         let signer = WebhookSigner::new("test_secret_key_123");
         let payload = b"test payload";
-        let now = chrono::Utc::now().timestamp();
+        let now = hsm_time::Timestamp::now().unix_seconds();
 
         let signature = signer.sign_with_timestamp(payload, now);
         assert!(signer.verify_fresh(payload, now, &signature, 300)); // 5 minute tolerance

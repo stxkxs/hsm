@@ -51,7 +51,7 @@ rand_chacha = "0.3"
 # Utilities
 parking_lot = "0.13"
 rayon = "1.12"  # Parallel proof generation
-chrono = "0.4"  # Time handling
+hsm-time = { path = "../time" }  # Time handling
 
 # Audit integration
 hsm-audit = { path = "../audit" }

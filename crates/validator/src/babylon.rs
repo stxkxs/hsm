@@ -45,9 +45,9 @@ struct EotsKeyData {
     /// Chain ID (e.g., "babylon-mainnet")
     chain_id: String,
     /// Created timestamp
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: hsm_time::Timestamp,
     /// Last activity
-    last_activity: chrono::DateTime<chrono::Utc>,
+    last_activity: hsm_time::Timestamp,
     /// Total signatures
     signature_count: u64,
 }
@@ -129,7 +129,7 @@ impl EotsSlashingDb {
             });
         }
 
-        let now = chrono::Utc::now();
+        let now = hsm_time::Timestamp::now();
         let data = EotsKeyData {
             public_key: public_key.to_vec(),
             chain_id: chain_id.to_string(),
@@ -228,8 +228,8 @@ impl EotsSlashingDb {
         }
 
         // Record the height
-        let now = chrono::Utc::now();
-        let timestamp = now.timestamp().to_le_bytes();
+        let now = hsm_time::Timestamp::now();
+        let timestamp = now.unix_seconds().to_le_bytes();
         self.heights.insert(&height_key, &timestamp).map_err(|e| {
             SlashingError::DatabaseError(format!("Failed to record EOTS height: {e}"))
         })?;

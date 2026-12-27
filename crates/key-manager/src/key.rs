@@ -134,7 +134,7 @@ pub struct KeyUsagePolicy {
     /// Maximum number of operations (None = unlimited)
     pub max_operations: Option<u64>,
     /// Expiration time (None = no expiration)
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<hsm_time::Timestamp>,
 }
 
 impl Default for KeyUsagePolicy {
@@ -182,7 +182,7 @@ pub struct Key {
     pub public_material: Option<Vec<u8>>,      // None for symmetric keys
     pub state: KeyState,
     pub namespace: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: hsm_time::Timestamp,
     pub policy: KeyUsagePolicy,
     pub version: u32,
     pub previous_version: Option<KeyId>, // For rotation tracking
@@ -198,7 +198,7 @@ impl Key {
 
     pub fn is_expired(&self) -> bool {
         if let Some(expires_at) = self.policy.expires_at {
-            chrono::Utc::now() > expires_at
+            hsm_time::Timestamp::now() > expires_at
         } else {
             false
         }

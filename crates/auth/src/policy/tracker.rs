@@ -1,8 +1,8 @@
 //! Spending tracker for enforcing limits
 
 use super::types::{AssetType, TimeWindow};
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use hsm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ pub struct TransactionRecord {
     /// Transaction ID/hash
     pub tx_id: String,
     /// Timestamp
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Asset type
     pub asset_type: AssetType,
     /// Value (in smallest unit)
@@ -40,7 +40,7 @@ impl TransactionRecord {
     ) -> Self {
         Self {
             tx_id: tx_id.to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             asset_type,
             value: value.to_string(),
             recipient: recipient.to_string(),
@@ -107,12 +107,12 @@ pub struct SpendingAggregate {
     /// Transaction count
     pub tx_count: u32,
     /// Last transaction timestamp
-    pub last_tx: Option<DateTime<Utc>>,
+    pub last_tx: Option<Timestamp>,
 }
 
 impl SpendingAggregate {
     /// Add a transaction
-    pub fn add(&mut self, value: u128, timestamp: DateTime<Utc>) {
+    pub fn add(&mut self, value: u128, timestamp: Timestamp) {
         self.total_value = self.total_value.saturating_add(value);
         self.tx_count += 1;
         self.last_tx = Some(timestamp);
@@ -256,14 +256,14 @@ impl SpendingTracker {
         &self,
         key: &TrackerKey,
         window: TimeWindow,
-    ) -> Option<chrono::Duration> {
+    ) -> Option<hsm_time::Duration> {
         let aggregate = self.get_aggregate(key, window);
-        aggregate.last_tx.map(|last| Utc::now() - last)
+        aggregate.last_tx.map(|last| Timestamp::now() - last)
     }
 
     /// Cleanup old records
-    pub fn cleanup(&self, retention: chrono::Duration) {
-        let cutoff = Utc::now() - retention;
+    pub fn cleanup(&self, retention: hsm_time::Duration) {
+        let cutoff = Timestamp::now() - retention;
         self.transactions.alter_all(|_, mut records| {
             records.retain(|r| r.timestamp > cutoff);
             records

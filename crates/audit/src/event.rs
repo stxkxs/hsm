@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use hsm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Types of events that can be audited
@@ -45,7 +45,7 @@ pub enum OperationResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
     /// UTC timestamp of when the event occurred
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 
     /// Sequence number (monotonically increasing)
     pub sequence: u64,
@@ -131,7 +131,7 @@ impl AuditEvent {
 /// Builder for AuditEvent
 #[derive(Default, Clone)]
 pub struct AuditEventBuilder {
-    timestamp: Option<DateTime<Utc>>,
+    timestamp: Option<Timestamp>,
     sequence: Option<u64>,
     event_type: Option<EventType>,
     operation: Option<String>,
@@ -144,7 +144,7 @@ pub struct AuditEventBuilder {
 }
 
 impl AuditEventBuilder {
-    pub fn timestamp(mut self, timestamp: DateTime<Utc>) -> Self {
+    pub fn timestamp(mut self, timestamp: Timestamp) -> Self {
         self.timestamp = Some(timestamp);
         self
     }
@@ -207,7 +207,7 @@ impl AuditEventBuilder {
     }
 
     pub fn build(self) -> Result<AuditEvent, &'static str> {
-        let timestamp = self.timestamp.unwrap_or_else(Utc::now);
+        let timestamp = self.timestamp.unwrap_or_else(Timestamp::now);
         let sequence = self.sequence.ok_or("sequence is required")?;
         let event_type = self.event_type.ok_or("event_type is required")?;
         let operation = self.operation.ok_or("operation is required")?;
@@ -273,6 +273,25 @@ mod tests {
 
         assert!(event.verify_hash());
         assert_eq!(event.current_hash.len(), 64); // SHA256 hex = 64 chars
+    }
+
+    /// The hash covers the text of the timestamp, so a logged event keeps
+    /// verifying only while both of the timestamp's encodings stay as they are.
+    #[test]
+    fn test_logged_event_encoding_is_fixed() {
+        let line = concat!(
+            r#"{"timestamp":"2026-01-15T10:30:45.120Z","sequence":7,"event_type":"sign","#,
+            r#""operation":"sign_data","namespace":"production","client_id":"client-1","#,
+            r#""key_id":"key-1","result":{"failure":{"reason":"denied"}},"#,
+            r#""prev_hash":"0000000000000000000000000000000000000000000000000000000000000000","#,
+            r#""current_hash":"71cf175d8a4092cc578c074eb7fe1758a8168acacdbe2aa7abeddc595a669b36","#,
+            r#""metadata":{"attempt":2}}"#,
+        );
+
+        let event: AuditEvent = serde_json::from_str(line).unwrap();
+
+        assert!(event.verify_hash());
+        assert_eq!(serde_json::to_string(&event).unwrap(), line);
     }
 
     #[test]

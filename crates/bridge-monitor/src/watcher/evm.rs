@@ -158,7 +158,7 @@ impl EvmWatcher {
             to_address: to,
             nonce: None,
             message_hash: None,
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: hsm_time::Timestamp::now().unix_seconds(),
             log_index,
             extra_data: serde_json::json!({
                 "contract": log.address,

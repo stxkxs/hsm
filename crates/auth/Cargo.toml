@@ -20,7 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 # Time
-chrono.workspace = true
+hsm-time = { path = "../time" }
 
 # Utilities
 thiserror.workspace = true

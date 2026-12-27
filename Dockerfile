@@ -47,6 +47,7 @@ COPY crates/validator/Cargo.toml crates/validator/Cargo.toml
 COPY crates/wasm-policy/Cargo.toml crates/wasm-policy/Cargo.toml
 COPY crates/cluster/Cargo.toml crates/cluster/Cargo.toml
 COPY crates/bridge-monitor/Cargo.toml crates/bridge-monitor/Cargo.toml
+COPY crates/time/Cargo.toml crates/time/Cargo.toml
 
 # Create dummy source files for dependency caching
 RUN for dir in crates/*/; do \

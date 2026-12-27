@@ -89,10 +89,10 @@ fn test_multi_tenant_scenario() {
 fn test_key_expiration() {
     let manager = DefaultKeyManager::new();
 
-    use chrono::{Duration, Utc};
+    use hsm_time::{Duration, Timestamp};
 
     let policy = KeyUsagePolicy {
-        expires_at: Some(Utc::now() - Duration::seconds(10)), // Already expired
+        expires_at: Some(Timestamp::now() - Duration::seconds(10)), // Already expired
         ..Default::default()
     };
 

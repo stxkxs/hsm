@@ -9,7 +9,7 @@
 use crate::checkpoint::Checkpoint;
 use crate::event::AuditEvent;
 use crate::merkle_tree::MerkleTree;
-use chrono::{DateTime, Utc};
+use hsm_time::Timestamp;
 use std::collections::HashSet;
 use thiserror::Error;
 
@@ -54,8 +54,8 @@ pub enum Violation {
     /// Timestamp is not monotonically increasing
     TimestampAnomaly {
         sequence: u64,
-        prev_time: DateTime<Utc>,
-        curr_time: DateTime<Utc>,
+        prev_time: Timestamp,
+        curr_time: Timestamp,
     },
 
     /// Event appears to have been modified
@@ -338,15 +338,15 @@ impl TamperDetector {
 
     /// Verify timestamps are monotonically increasing (within reason)
     fn verify_timestamps(events: &[AuditEvent], report: &mut IntegrityReport) {
-        let mut prev_timestamp: Option<DateTime<Utc>> = None;
+        let mut prev_timestamp: Option<Timestamp> = None;
 
         for event in events {
             if let Some(prev_time) = prev_timestamp {
                 // Timestamps should generally be increasing
                 // Allow small backwards jumps due to clock skew (< 1 second)
                 if event.timestamp < prev_time {
-                    let diff = prev_time.signed_duration_since(event.timestamp);
-                    if diff.num_seconds() > 1 {
+                    let diff = prev_time - event.timestamp;
+                    if diff.whole_seconds() > 1 {
                         report.add_violation(Violation::TimestampAnomaly {
                             sequence: event.sequence,
                             prev_time,
@@ -422,7 +422,7 @@ impl TamperDetector {
 mod tests {
     use super::*;
     use crate::event::{EventType, OperationResult};
-    use chrono::Utc;
+    use hsm_time::Timestamp;
 
     fn create_test_event(seq: u64, prev_hash: &str) -> AuditEvent {
         AuditEvent::builder()
@@ -432,7 +432,7 @@ mod tests {
             .namespace("test")
             .client_id("client_1")
             .result(OperationResult::Success)
-            .timestamp(Utc::now())
+            .timestamp(Timestamp::now())
             .prev_hash(prev_hash)
             .build()
             .unwrap()

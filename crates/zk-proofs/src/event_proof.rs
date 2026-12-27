@@ -192,7 +192,7 @@ impl EventExistenceCircuit {
             .get(0)
             .copied()
             .unwrap_or(0);
-        let timestamp = event.timestamp.timestamp();
+        let timestamp = event.timestamp.unix_seconds();
 
         Self {
             sequence,
@@ -215,7 +215,7 @@ impl EventExistenceCircuit {
         let event_type_str = format!("{:?}", event.event_type);
         hasher.update(event_type_str.as_bytes());
 
-        hasher.update(&event.timestamp.timestamp().to_le_bytes());
+        hasher.update(&event.timestamp.unix_seconds().to_le_bytes());
         hasher.update(event.operation.as_bytes());
         hasher.update(event.namespace.as_bytes());
         hasher.update(event.client_id.as_bytes());
@@ -284,7 +284,7 @@ impl ConstraintSynthesizer<Fr> for EventExistenceCircuit {
         let event_sequence_witness =
             cs.new_witness_variable(|| Ok(Fr::from(self.event.sequence)))?;
         let event_type_witness = cs.new_witness_variable(|| Ok(Fr::from(self.event_type)))?;
-        let event_ts = self.event.timestamp.timestamp().unsigned_abs();
+        let event_ts = self.event.timestamp.unix_seconds().unsigned_abs();
         let event_timestamp_witness = cs.new_witness_variable(|| Ok(Fr::from(event_ts)))?;
 
         // Merkle path
@@ -436,7 +436,7 @@ impl EventProofSystem {
         let public_inputs = PublicEventData {
             sequence: request.event.sequence,
             event_type: request.event.event_type.clone(),
-            timestamp: request.event.timestamp.timestamp(),
+            timestamp: request.event.timestamp.unix_seconds(),
             merkle_root: request.merkle_root,
         };
 
@@ -500,11 +500,11 @@ impl Default for EventProofSystem {
 
 /// Create a dummy audit event for testing/setup
 fn create_dummy_event() -> AuditEvent {
-    use chrono::Utc;
     use hsm_audit::OperationResult;
+    use hsm_time::Timestamp;
 
     AuditEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         sequence: 1,
         event_type: EventType::Sign,
         operation: "dummy_op".to_string(),
@@ -548,12 +548,12 @@ mod tests {
     use super::*;
     use ark_std::rand::rngs::StdRng;
     use ark_std::rand::SeedableRng;
-    use chrono::Utc;
     use hsm_audit::{AuditEventBuilder, OperationResult};
+    use hsm_time::Timestamp;
 
     fn create_test_event(sequence: u64) -> AuditEvent {
         AuditEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             sequence,
             event_type: EventType::Sign,
             operation: "sign_operation".to_string(),

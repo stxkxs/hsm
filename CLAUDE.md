@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Production-grade software HSM in Rust for Kubernetes. 23 crates in `crates/`, one workspace.
+Production-grade software HSM in Rust for Kubernetes. 24 crates in `crates/`, one workspace.
 
 ## Build requirements
 

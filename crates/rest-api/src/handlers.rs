@@ -289,7 +289,7 @@ pub async fn dev_login(
     let session_result = state.sessions.create_session(identity);
 
     // Calculate expiration (1 hour from now)
-    let expires_at = chrono::Utc::now() + chrono::Duration::hours(1);
+    let expires_at = hsm_time::Timestamp::now() + hsm_time::Duration::hours(1);
 
     // Format token as session_id:token
     let token = format!(
@@ -329,7 +329,7 @@ pub async fn me(
             namespace: identity.namespace.clone(),
         },
         session_id: identity.serial_number.clone(),
-        created_at: chrono::Utc::now().to_rfc3339(), // Would be stored in session
+        created_at: hsm_time::Timestamp::now().to_rfc3339(), // Would be stored in session
     };
 
     Ok(Json(response))
@@ -487,7 +487,7 @@ pub async fn generate_key(
         algorithm: request.algorithm,
         purpose: request.purpose,
         public_key,
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: hsm_time::Timestamp::now().to_rfc3339(),
     };
 
     metrics::counter!("rest_api.keys.generated").increment(1);
@@ -706,7 +706,7 @@ pub async fn rotate_key(
         algorithm: to_key_algorithm(new_key.key_type),
         purpose,
         public_key,
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: hsm_time::Timestamp::now().to_rfc3339(),
     };
 
     metrics::counter!("rest_api.keys.rotated").increment(1);
@@ -1223,12 +1223,12 @@ pub async fn get_audit_log(
         events.retain(|e| e.client_id == actor);
     }
     if let Some(start) = query.start.as_deref() {
-        if let Ok(start_ts) = chrono::DateTime::parse_from_rfc3339(start) {
+        if let Ok(start_ts) = start.parse::<hsm_time::Timestamp>() {
             events.retain(|e| e.timestamp >= start_ts);
         }
     }
     if let Some(end) = query.end.as_deref() {
-        if let Ok(end_ts) = chrono::DateTime::parse_from_rfc3339(end) {
+        if let Ok(end_ts) = end.parse::<hsm_time::Timestamp>() {
             events.retain(|e| e.timestamp <= end_ts);
         }
     }

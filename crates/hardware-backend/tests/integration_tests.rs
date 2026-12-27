@@ -291,7 +291,7 @@ async fn test_attestation_verification() {
             data_hash: vec![0x43; 32],
             additional: std::collections::HashMap::new(),
         },
-        timestamp: chrono::Utc::now().timestamp(),
+        timestamp: hsm_time::Timestamp::now().unix_seconds(),
         nonce: Some(b"nonce".to_vec()),
     };
 

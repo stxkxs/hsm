@@ -558,8 +558,8 @@ mod tests {
             source_event: source,
             destination_event: Some(dest),
             status: crate::correlation::CorrelationStatus::Matched,
-            created_at: chrono::Utc::now().timestamp(),
-            completed_at: Some(chrono::Utc::now().timestamp()),
+            created_at: hsm_time::Timestamp::now().unix_seconds(),
+            completed_at: Some(hsm_time::Timestamp::now().unix_seconds()),
             latency_secs: Some(60),
         }
     }
