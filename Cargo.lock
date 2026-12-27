@@ -3813,6 +3813,7 @@ dependencies = [
  "hsm-auth",
  "hsm-crypto-engine",
  "hsm-key-manager",
+ "hsm-time",
  "http",
  "lru",
  "parking_lot 0.13.0",

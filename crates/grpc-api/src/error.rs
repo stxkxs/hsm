@@ -101,6 +101,9 @@ impl From<hsm_key_manager::Error> for ApiError {
             hsm_key_manager::Error::UnsupportedKeyType(key_type) => {
                 ApiError::InvalidKeyType(format!("{:?}", key_type))
             }
+            hsm_key_manager::Error::KeyNotUsable(key_id) => {
+                ApiError::PolicyViolation(format!("Key {} is expired or not active", key_id))
+            }
             hsm_key_manager::Error::MaxOperationsReached(key_id) => {
                 ApiError::PolicyViolation(format!("Max operations reached for key {}", key_id))
             }

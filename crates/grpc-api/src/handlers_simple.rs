@@ -18,6 +18,7 @@ use hsm_key_manager::{
     DefaultKeyManager, Error as KeyManagerError, KeyFilter, KeyId, KeyManager, KeySpec, KeyState,
     KeyType,
 };
+use hsm_time::Timestamp;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -64,8 +65,16 @@ impl SimpleHsmHandler {
     where
         F: FnOnce() -> std::result::Result<T, KeyManagerError>,
     {
+        // Refusing an expired or inactive key is not a failure of the key manager. If it counted as
+        // one, a client that keeps using such a key would open the breaker for every other client.
+        let op = || match op() {
+            Err(refusal @ KeyManagerError::KeyNotUsable(_)) => Ok(Err(refusal)),
+            result => result.map(Ok),
+        };
         match self.key_manager_breaker.call(op) {
-            Ok(inner) => inner.map_err(|e| Status::from(ApiError::from(e))),
+            Ok(result) => result
+                .flatten()
+                .map_err(|e| Status::from(ApiError::from(e))),
             Err(CircuitBreakerError::CircuitOpen) => Err(Status::unavailable(
                 "key-manager unavailable (circuit breaker open); retry after backoff",
             )),
@@ -118,6 +127,7 @@ impl SimpleHsmHandler {
             .policy
             .as_ref()
             .map(proto_policy_to_km)
+            .transpose()?
             .unwrap_or_default();
 
         let spec = KeySpec {
@@ -736,7 +746,7 @@ fn km_key_state_to_proto(km_ks: KeyState) -> i32 {
 /// Convert a proto KeyUsagePolicy to key-manager KeyUsagePolicy.
 fn proto_policy_to_km(
     proto_policy: &crate::proto::hsm::KeyUsagePolicy,
-) -> hsm_key_manager::KeyUsagePolicy {
+) -> std::result::Result<hsm_key_manager::KeyUsagePolicy, Status> {
     let mut can_sign = false;
     let mut can_encrypt = false;
     let mut can_derive = false;
@@ -765,24 +775,28 @@ fn proto_policy_to_km(
         None
     };
 
-    // Proto expiry_time is seconds since UNIX epoch. It is not applied to the key.
-    let expires_at = if proto_policy.expiry_time > 0 {
-        use std::time::{Duration, UNIX_EPOCH};
-        let system_time = UNIX_EPOCH + Duration::from_secs(proto_policy.expiry_time as u64);
-        let _ = system_time;
-        None
-    } else {
-        None
+    // A time in the past is refused here: the key would be stored but never usable.
+    let expires_at = match proto_policy.expiry_time {
+        0 => None,
+        seconds => Some(
+            Timestamp::from_unix_seconds(seconds)
+                .filter(|expires_at| *expires_at > Timestamp::now())
+                .ok_or_else(|| {
+                    Status::invalid_argument(
+                        "Expiry time must be in the future, or 0 for a key that does not expire",
+                    )
+                })?,
+        ),
     };
 
-    hsm_key_manager::KeyUsagePolicy {
+    Ok(hsm_key_manager::KeyUsagePolicy {
         can_sign,
         can_encrypt,
         can_derive,
         can_export,
         max_operations,
         expires_at,
-    }
+    })
 }
 
 /// Build a proto KeyMetadata message from key-manager data.
@@ -1218,6 +1232,191 @@ mod tests {
         let response = handler.generate_key(request);
         assert!(response.is_err());
         assert_eq!(response.unwrap_err().code(), tonic::Code::InvalidArgument);
+    }
+
+    fn generate_with_expiry(
+        handler: &SimpleHsmHandler,
+        expiry_time: i64,
+    ) -> std::result::Result<GenerateKeyResponse, Status> {
+        handler
+            .generate_key(Request::new(GenerateKeyRequest {
+                namespace: "test-ns".to_string(),
+                key_type: 5, // ED25519
+                policy: Some(KeyUsagePolicy {
+                    expiry_time,
+                    ..Default::default()
+                }),
+                metadata: HashMap::new(),
+            }))
+            .map(Response::into_inner)
+    }
+
+    fn sign_with(
+        handler: &SimpleHsmHandler,
+        key_id: &str,
+    ) -> std::result::Result<Response<SignResponse>, Status> {
+        handler.sign(Request::new(sign_request(key_id)))
+    }
+
+    fn sign_request(key_id: &str) -> SignRequest {
+        SignRequest {
+            key_id: key_id.as_bytes().to_vec(),
+            namespace: "test-ns".to_string(),
+            data: b"message".to_vec(),
+            algorithm: String::new(),
+        }
+    }
+
+    /// Creates a key that has already expired, which the gRPC API itself refuses to do.
+    fn expired_key(key_manager: &DefaultKeyManager) -> String {
+        key_manager
+            .generate_key(KeySpec {
+                key_type: KeyType::Ed25519,
+                namespace: "test-ns".to_string(),
+                policy: hsm_key_manager::KeyUsagePolicy {
+                    expires_at: Some(Timestamp::now() - hsm_time::Duration::seconds(1)),
+                    ..Default::default()
+                },
+                labels: HashMap::new(),
+            })
+            .expect("generate")
+            .to_string()
+    }
+
+    #[test]
+    fn test_expiry_time_applies_to_the_key() {
+        let key_manager = Arc::new(DefaultKeyManager::new());
+        let handler = SimpleHsmHandler::with_key_manager(key_manager.clone());
+        let in_an_hour = Timestamp::now().unix_seconds() + 3600;
+
+        for (expiry_time, expected) in [
+            (in_an_hour, Timestamp::from_unix_seconds(in_an_hour)),
+            (0, None),
+        ] {
+            let key_id = generate_with_expiry(&handler, expiry_time)
+                .expect("generate")
+                .key_id;
+            let key = key_manager
+                .get_key(&KeyId::from_string(&key_id).unwrap(), "test-ns")
+                .expect("usable until it expires");
+            assert_eq!(key.policy.expires_at, expected);
+            assert!(sign_with(&handler, &key_id).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_unusable_expiry_time_is_refused() {
+        let key_manager = Arc::new(DefaultKeyManager::new());
+        let handler = SimpleHsmHandler::with_key_manager(key_manager.clone());
+        let now = Timestamp::now().unix_seconds();
+        let year_10000 = 253_402_300_800;
+
+        for expiry_time in [i64::MIN, -1, 1, now, year_10000, i64::MAX] {
+            let status = generate_with_expiry(&handler, expiry_time).expect_err("refused");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{expiry_time}");
+        }
+        let keys = key_manager.list_keys("test-ns", KeyFilter::default());
+        assert!(keys.map_or(true, |keys| keys.is_empty()));
+    }
+
+    #[test]
+    fn test_expired_key_is_refused_by_every_operation() {
+        let key_manager = Arc::new(DefaultKeyManager::new());
+        let handler = SimpleHsmHandler::with_key_manager(key_manager.clone());
+        let expired = expired_key(&key_manager);
+        let key_id = expired.as_bytes().to_vec();
+        let namespace = "test-ns".to_string();
+
+        let sign = sign_request(&expired);
+        let verify = VerifyRequest {
+            key_id: key_id.clone(),
+            namespace: namespace.clone(),
+            data: b"message".to_vec(),
+            signature: vec![0; 64],
+            algorithm: String::new(),
+        };
+        let encrypt = EncryptRequest {
+            key_id: key_id.clone(),
+            namespace: namespace.clone(),
+            plaintext: b"message".to_vec(),
+            associated_data: Vec::new(),
+        };
+        let decrypt = DecryptRequest {
+            key_id,
+            namespace: namespace.clone(),
+            ciphertext: vec![0; 32],
+            nonce: vec![0; 12],
+            associated_data: Vec::new(),
+        };
+        let rotate = RotateKeyRequest {
+            key_id: expired.clone(),
+            namespace: namespace.clone(),
+        };
+
+        for (operation, status) in [
+            ("sign", handler.sign(Request::new(sign.clone())).err()),
+            ("verify", handler.verify(Request::new(verify.clone())).err()),
+            (
+                "encrypt",
+                handler.encrypt(Request::new(encrypt.clone())).err(),
+            ),
+            (
+                "decrypt",
+                handler.decrypt(Request::new(decrypt.clone())).err(),
+            ),
+            ("rotate", handler.rotate_key(Request::new(rotate)).err()),
+        ] {
+            assert_eq!(
+                status.map(|status| status.code()),
+                Some(tonic::Code::PermissionDenied),
+                "{operation}"
+            );
+        }
+
+        let refused = vec!["Operation not permitted".to_string()];
+        let requests = vec![sign];
+        let response = handler.batch_sign(Request::new(BatchSignRequest {
+            requests,
+            parallel: false,
+        }));
+        assert_eq!(response.unwrap().into_inner().errors, refused);
+        let requests = vec![verify];
+        let response = handler.batch_verify(Request::new(BatchVerifyRequest {
+            requests,
+            parallel: false,
+        }));
+        assert_eq!(response.unwrap().into_inner().errors, refused);
+        let requests = vec![encrypt];
+        let response = handler.batch_encrypt(Request::new(BatchEncryptRequest {
+            requests,
+            parallel: false,
+        }));
+        assert_eq!(response.unwrap().into_inner().errors, refused);
+        let requests = vec![decrypt];
+        let response = handler.batch_decrypt(Request::new(BatchDecryptRequest {
+            requests,
+            parallel: false,
+        }));
+        assert_eq!(response.unwrap().into_inner().errors, refused);
+
+        // Deleting it still works.
+        let key_id = expired;
+        let response = handler.delete_key(Request::new(DeleteKeyRequest { key_id, namespace }));
+        assert!(response.is_ok());
+    }
+
+    #[test]
+    fn test_expired_key_does_not_block_other_keys() {
+        let key_manager = Arc::new(DefaultKeyManager::new());
+        let handler = SimpleHsmHandler::with_key_manager(key_manager.clone());
+        let expired = expired_key(&key_manager);
+        let usable = generate_with_expiry(&handler, 0).expect("generate").key_id;
+
+        // Ten failures in a row open the circuit breaker.
+        for _ in 0..20 {
+            assert!(sign_with(&handler, &expired).is_err());
+        }
+        assert!(sign_with(&handler, &usable).is_ok());
     }
 
     #[test]

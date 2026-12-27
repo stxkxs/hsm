@@ -108,6 +108,13 @@ fn test_key_expiration() {
     // Expired key should not be usable
     let result = manager.get_key(&key_id, "test");
     assert!(result.is_err());
+
+    // Nor can it be rotated, and trying changes nothing
+    let result = manager.rotate_key(&key_id, "test");
+    assert!(matches!(result, Err(Error::KeyNotUsable(id)) if id == key_id));
+    let keys = manager.list_keys("test", KeyFilter::default()).unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].state, KeyState::Active);
 }
 
 #[test]
