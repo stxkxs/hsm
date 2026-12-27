@@ -232,6 +232,18 @@ fn to_usage_policy(purpose: &KeyPurpose) -> KeyUsagePolicy {
     }
 }
 
+/// Convert KeyUsagePolicy to KeyPurpose
+///
+/// No purpose stands for a key that may neither sign nor encrypt. It is reported as `Encrypt`
+/// because it cannot sign.
+fn to_key_purpose(policy: &KeyUsagePolicy) -> KeyPurpose {
+    match (policy.can_sign, policy.can_encrypt) {
+        (true, true) => KeyPurpose::General,
+        (true, false) => KeyPurpose::Sign,
+        (false, _) => KeyPurpose::Encrypt,
+    }
+}
+
 // ============================================================================
 // Authentication Endpoints
 // ============================================================================
@@ -527,17 +539,10 @@ pub async fn get_key(
         .get_metadata(&key_id, &namespace)
         .map_err(|e| ApiError::NotFound(format!("Key not found: {}", e)))?;
 
-    // Determine purpose based on key type (signing keys are Ed25519, ECDSA, RSA)
-    let purpose = match metadata.key_type {
-        KeyType::Ed25519 | KeyType::EcdsaP256 | KeyType::EcdsaP384 => KeyPurpose::Sign,
-        KeyType::Rsa2048 | KeyType::Rsa3072 | KeyType::Rsa4096 => KeyPurpose::General,
-        _ => KeyPurpose::Encrypt,
-    };
-
     let response = KeyMetadataResponse {
         key_id: metadata.id.to_string(),
         algorithm: to_key_algorithm(metadata.key_type),
-        purpose,
+        purpose: to_key_purpose(&metadata.policy),
         namespace: metadata.namespace,
         public_key: Some(metadata.fingerprint),
         created_at: metadata.created_at.to_rfc3339(),
@@ -689,19 +694,12 @@ pub async fn rotate_key(
     )
     .await?;
 
-    // Determine purpose based on key type
-    let purpose = match new_key.key_type {
-        KeyType::Ed25519 | KeyType::EcdsaP256 | KeyType::EcdsaP384 => KeyPurpose::Sign,
-        KeyType::Rsa2048 | KeyType::Rsa3072 | KeyType::Rsa4096 => KeyPurpose::General,
-        _ => KeyPurpose::Encrypt,
-    };
-
     let public_key = new_key.public_material.as_ref().map(|pk| BASE64.encode(pk));
 
     let response = GenerateKeyResponse {
         key_id: new_key_id.to_string(),
         algorithm: to_key_algorithm(new_key.key_type),
-        purpose,
+        purpose: to_key_purpose(&new_key.policy),
         public_key,
         created_at: hsm_time::Timestamp::now().to_rfc3339(),
     };
@@ -752,24 +750,16 @@ pub async fn list_keys(
     let keys: Vec<KeyMetadataResponse> = metadata_list
         .into_iter()
         .take(limit)
-        .map(|m| {
-            // Determine purpose based on key type
-            let purpose = match m.key_type {
-                KeyType::Ed25519 | KeyType::EcdsaP256 | KeyType::EcdsaP384 => KeyPurpose::Sign,
-                KeyType::Rsa2048 | KeyType::Rsa3072 | KeyType::Rsa4096 => KeyPurpose::General,
-                _ => KeyPurpose::Encrypt,
-            };
-            KeyMetadataResponse {
-                key_id: m.id.to_string(),
-                algorithm: to_key_algorithm(m.key_type),
-                purpose,
-                namespace: m.namespace,
-                public_key: Some(m.fingerprint),
-                created_at: m.created_at.to_rfc3339(),
-                last_used: None,
-                labels: m.labels,
-                active: m.state == KeyState::Active,
-            }
+        .map(|m| KeyMetadataResponse {
+            key_id: m.id.to_string(),
+            algorithm: to_key_algorithm(m.key_type),
+            purpose: to_key_purpose(&m.policy),
+            namespace: m.namespace,
+            public_key: Some(m.fingerprint),
+            created_at: m.created_at.to_rfc3339(),
+            last_used: None,
+            labels: m.labels,
+            active: m.state == KeyState::Active,
         })
         .collect();
 
@@ -835,6 +825,9 @@ pub async fn sign_data(
 
     // Sign based on key type
     let sign_result: std::result::Result<(Vec<u8>, &'static str), ApiError> = match key.key_type {
+        _ if !key.policy.can_sign => Err(ApiError::Forbidden(
+            "the key's usage policy does not allow signing".to_string(),
+        )),
         KeyType::Ed25519 => ed25519::Ed25519Engine::sign(private_key, &data)
             .map(|sig| (sig, "ED25519"))
             .map_err(|e| ApiError::Internal(format!("Signing failed: {}", e))),

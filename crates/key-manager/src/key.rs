@@ -121,6 +121,9 @@ pub enum KeyState {
 }
 
 /// Key usage policy
+///
+/// `KeyManager::get_key` refuses a key that has expired or reached `max_operations`. It cannot know
+/// what the key is wanted for, so its callers check the `can_*` limits before they use the key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyUsagePolicy {
     /// Can be used for signing

@@ -28,6 +28,9 @@ pub enum KeyAlgorithm {
 }
 
 /// Key purpose/usage
+///
+/// Signing is refused with 403 unless the purpose is `Sign` or `General`. Verification accepts every
+/// key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum KeyPurpose {

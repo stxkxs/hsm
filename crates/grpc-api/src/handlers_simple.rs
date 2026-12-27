@@ -342,6 +342,10 @@ impl SimpleHsmHandler {
 
         // Get the key
         let key = self.run_km(|| self.key_manager.get_key(&key_id, &req.namespace))?;
+        if !key.policy.can_sign {
+            let refusal = format!("Key {key_id} is not allowed to sign");
+            return Err(ApiError::PolicyViolation(refusal).into());
+        }
 
         // Get private key material
         let private_key = key.private_material.as_ref().ok_or_else(|| {
@@ -421,6 +425,10 @@ impl SimpleHsmHandler {
 
         // Get the key
         let key = self.run_km(|| self.key_manager.get_key(&key_id, &req.namespace))?;
+        if !key.policy.can_encrypt {
+            let refusal = format!("Key {key_id} is not allowed to encrypt");
+            return Err(ApiError::PolicyViolation(refusal).into());
+        }
 
         // Get key material for encryption
         let key_material = key
@@ -1446,6 +1454,111 @@ mod tests {
             assert!(sign_with(&handler, &expired).is_err());
         }
         assert!(sign_with(&handler, &usable).is_ok());
+    }
+
+    /// Stores a fixed secret as a key that has only `usages`. Keys made this way can verify what
+    /// another one signed and decrypt what another one encrypted.
+    fn key_with_usages(key_manager: &DefaultKeyManager, usages: &[KeyUsage]) -> String {
+        let policy = KeyUsagePolicy {
+            allowed_usages: usages.iter().map(|usage| *usage as i32).collect(),
+            ..Default::default()
+        };
+        let spec = KeySpec {
+            key_type: KeyType::Ed25519,
+            namespace: "test-ns".to_string(),
+            policy: proto_policy_to_km(&policy).expect("policy"),
+            labels: HashMap::new(),
+        };
+        let key_id = key_manager.import_key(vec![7; 32], spec);
+        key_id.expect("import").to_string()
+    }
+
+    fn message_to_encrypt(key_id: &str) -> EncryptRequest {
+        EncryptRequest {
+            key_id: key_id.as_bytes().to_vec(),
+            namespace: "test-ns".to_string(),
+            plaintext: b"message".to_vec(),
+            associated_data: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_usage_limits_apply_to_sign_and_encrypt() {
+        use KeyUsage::{Decrypt, Encrypt, Sign, Unwrap, Verify, Wrap};
+
+        let key_manager = Arc::new(DefaultKeyManager::new());
+        let handler = SimpleHsmHandler::with_key_manager(key_manager.clone());
+        let unlimited = key_with_usages(&key_manager, &[]);
+        let signed = sign_with(&handler, &unlimited).expect("sign").into_inner();
+        let encrypted = handler.encrypt(Request::new(message_to_encrypt(&unlimited)));
+        let encrypted = encrypted.expect("encrypt").into_inner();
+
+        for (usages, may_sign, may_encrypt) in [
+            (&[Sign, Encrypt][..], true, true),
+            (&[Sign, Verify], true, false),
+            (&[Encrypt, Decrypt], false, true),
+            (&[Verify], false, false),
+            (&[Decrypt], false, false),
+            (&[Wrap, Unwrap], false, false),
+        ] {
+            let key_id = key_with_usages(&key_manager, usages);
+            let sign = sign_with(&handler, &key_id).err();
+            let encrypt = handler.encrypt(Request::new(message_to_encrypt(&key_id)));
+            for (operation, allowed, refusal) in [
+                ("sign", may_sign, sign),
+                ("encrypt", may_encrypt, encrypt.err()),
+            ] {
+                let expected = (!allowed).then_some(tonic::Code::PermissionDenied);
+                let code = refusal.map(|status| status.code());
+                assert_eq!(code, expected, "{operation} with {usages:?}");
+            }
+
+            // Signatures and ciphertexts that already exist stay usable, whatever the limits.
+            let verified = handler.verify(Request::new(VerifyRequest {
+                key_id: key_id.as_bytes().to_vec(),
+                namespace: "test-ns".to_string(),
+                data: b"message".to_vec(),
+                signature: signed.signature.clone(),
+                algorithm: String::new(),
+            }));
+            assert!(verified.unwrap().into_inner().valid, "{usages:?}");
+            let decrypted = handler.decrypt(Request::new(DecryptRequest {
+                key_id: key_id.as_bytes().to_vec(),
+                namespace: "test-ns".to_string(),
+                ciphertext: encrypted.ciphertext.clone(),
+                nonce: encrypted.nonce.clone(),
+                associated_data: Vec::new(),
+            }));
+            assert_eq!(decrypted.unwrap().into_inner().plaintext, b"message");
+        }
+    }
+
+    #[test]
+    fn test_usage_limits_affect_only_the_limited_key() {
+        let key_manager = Arc::new(DefaultKeyManager::new());
+        let handler = SimpleHsmHandler::with_key_manager(key_manager.clone());
+        let signs = key_with_usages(&key_manager, &[KeyUsage::Sign]);
+        let encrypts = key_with_usages(&key_manager, &[KeyUsage::Encrypt]);
+        let refused = "Operation not permitted".to_string();
+
+        let response = handler.batch_sign(Request::new(BatchSignRequest {
+            requests: vec![sign_request(&signs), sign_request(&encrypts)],
+            parallel: false,
+        }));
+        let errors = response.unwrap().into_inner().errors;
+        assert_eq!(errors, [String::new(), refused.clone()]);
+        let response = handler.batch_encrypt(Request::new(BatchEncryptRequest {
+            requests: vec![message_to_encrypt(&signs), message_to_encrypt(&encrypts)],
+            parallel: false,
+        }));
+        let errors = response.unwrap().into_inner().errors;
+        assert_eq!(errors, [refused, String::new()]);
+
+        // Ten failures in a row open the circuit breaker. Refusals are not failures.
+        for _ in 0..20 {
+            assert!(sign_with(&handler, &encrypts).is_err());
+        }
+        assert!(sign_with(&handler, &signs).is_ok());
     }
 
     #[test]

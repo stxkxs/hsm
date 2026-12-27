@@ -227,7 +227,8 @@ pub trait KeyManager: Send + Sync {
     /// Import an existing key
     fn import_key(&self, key_data: Vec<u8>, spec: KeySpec) -> Result<KeyId>;
 
-    /// Get a key by ID (for cryptographic operations)
+    /// Get a key by ID (for cryptographic operations). The caller checks that the key's policy
+    /// allows the operation.
     fn get_key(&self, key_id: &KeyId, namespace: &str) -> Result<Arc<Key>>;
 
     /// Get key metadata (without key material)

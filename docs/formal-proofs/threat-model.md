@@ -1,496 +1,128 @@
-# HSM Threat Model
+# Threat model
 
-## Executive Summary
+This document says what the HSM protects, who may attack it, and what the code does against each attacker. It is about the server, `crates/hsm-server`, and its REST API. [attack-surface-analysis.md](attack-surface-analysis.md) looks at the same subject from the side of the entry points.
 
-This document defines the threat model for the HSM, specifying adversary capabilities, attack vectors, security boundaries, and mitigations. The threat model aligns with the Universal Composability (UC) framework proofs defined in the ideal functionalities.
+It describes the design and its limits. It is not a list of known defects. None of the controls is formally proven; see [VERIFICATION_STATUS.md](VERIFICATION_STATUS.md).
 
-## Scope
+## What is protected
 
-### In-Scope Threats
+| Asset | Where it is | Protection |
+|---|---|---|
+| Keys in use | Memory of the server | Wiped when they are no longer needed (`KeyMaterial`). No endpoint returns a private key |
+| Stored keys | `HSM_DATA_DIR`. Without this setting, keys exist in memory only and are lost at a restart | AES-256-GCM with the master key (`crates/storage`) |
+| Master key | Read at start from Shamir shares, a file or an environment variable, then kept in memory | Held in a type that wipes it and keeps it out of debug output |
+| Audit log | `HSM_AUDIT_DIR` | Hash chain and checkpoint; see [Someone with access to the disk](#someone-with-access-to-the-disk) |
+| Session tokens | Memory of the server, as hashes | Compared in constant time |
+| Private key of the TLS certificate | The file named by `HSM_TLS_KEY` | The permissions of the file |
 
-1. **Network-Level Attacks**: Interception, modification, replay of network traffic
-2. **Malicious Authenticated Clients**: Clients with valid certificates attempting unauthorized operations
-3. **Module Compromise**: Adversary gains control of one HSM module
-4. **Namespace Attacks**: Cross-namespace access attempts
-5. **Cryptographic Attacks**: Chosen ciphertext, signature forgery, key extraction
-6. **Audit Log Tampering**: Modification or deletion of audit logs
-7. **Side-Channel Attacks**: Timing, cache, speculative execution leaks
-8. **Denial of Service**: Resource exhaustion, request flooding
+## Attackers
 
-### Out-of-Scope Threats
+### Someone on the network
 
-1. **Physical Server Compromise**: Adversary with physical access (mitigated by TEE in Agent 3)
-2. **Root/Admin Compromise**: Insider with root access to host OS (assumed trusted)
-3. **Compiler/Toolchain Attacks**: Malicious Rust compiler (trust GCC/LLVM)
-4. **Supply Chain Attacks**: Compromised dependencies (mitigated by `cargo audit`)
-5. **Quantum Adversary**: Post-quantum cryptanalysis (classical crypto assumptions)
-6. **Covert Channels**: Timing/bandwidth covert channels (future work)
+This attacker can read, change, drop and repeat traffic.
 
-## Adversary Models
+**Controls**
 
-### A1: Dolev-Yao Network Adversary
+- The REST API runs over TLS 1.2 or 1.3, and a client needs a certificate from the configured authority. The server refuses to start without a certificate, its key and the client authority, unless `HSM_ALLOW_INSECURE_TRANSPORT=true` is set for local development.
 
-**Capabilities**:
-- **Intercept**: Read all network traffic between clients and HSM
-- **Modify**: Alter messages in transit
-- **Replay**: Store and replay old messages
-- **Drop**: Prevent message delivery
-- **Cannot**: Break cryptography (IND-CPA, SUF-CMA security)
+**Limits**
 
-**Attack Vectors**:
-- Man-in-the-Middle (MitM) attacks
-- Message replay attacks
-- Traffic analysis (observe patterns)
+- The server does not check whether a certificate was revoked. A stolen one is accepted until it expires or the authority is replaced.
+- Metrics and health checks are plain HTTP without a login, on their own port.
 
-**Mitigations**:
-- **mTLS** (F_auth): Mutual authentication prevents MitM
-- **Authenticated Encryption**: AES-GCM prevents modification
-- **Nonces/Timestamps**: Prevent replay attacks
-- **TLS 1.3**: Forward secrecy, encrypted handshake
+### A client with a valid session
 
-**UC Model**: Standard Dolev-Yao adversary defined in `uc-framework.v`
+This attacker can send any request and choose the next one by the answers to the last.
 
-**Proof**: Theorem `resist_network_attack` in `composition-theorem.v`
+**Controls**, in the order in which a request meets them:
 
----
+1. A limit of 10,000 requests per second for the whole server.
+2. The session token, which has to match and must not have expired.
+3. Limits of 100 requests per second for each client and 1,000 for each namespace.
+4. The role of the client (`crates/auth/src/rbac`).
+5. The namespace: a client can only use keys of its own.
+6. The access list of the key.
+7. The state of the key, its expiry, the number of operations left, and whether it may sign.
+8. An audit entry when a key is created, rotated, deleted or used to sign. It is written before the answer is sent, and the request fails if that is not possible.
 
-### A2: Malicious Authenticated Client
+| Role | May do |
+|---|---|
+| `admin` | Everything |
+| `operator` | Create, import, rotate and use keys, see their metadata, manage access lists, back up keys |
+| `user` | Use keys and see their metadata |
+| `auditor` | See metadata and the audit log |
 
-**Capabilities**:
-- **Authenticate**: Possesses valid mTLS certificate
-- **Request Operations**: Can invoke any gRPC endpoint
-- **Namespace**: Confined to authorized namespace
-- **Cannot**: Access keys/operations outside authorization
+The REST API has no endpoint for importing keys, changing access lists or backups.
 
-**Attack Vectors**:
-- Privilege escalation (User → Admin)
-- Cross-namespace access
-- Unauthorized key deletion
-- Brute-force key discovery
-- Resource exhaustion (DoS within namespace)
+**Limits**
 
-**Mitigations**:
-- **RBAC** (F_auth): Role-based authorization enforced
-- **Namespace Isolation** (F_keymgmt): Keys isolated by namespace
-- **ACLs** (F_keymgmt): Per-key access control lists
-- **Rate Limiting**: Request throttling per client
-- **Audit Logging** (F_audit): All operations logged
+- A session is not tied to the client's certificate or address. Anyone who has the token, and a certificate that the server accepts, can use the session.
+- A new key's access list is open, so every client of the namespace can use the key if its role allows it.
+- Release builds have no way to sign in. The only login, `/auth/dev-login`, exists in debug builds.
 
-**UC Model**: `MaliciousClient` adversary in `uc-framework.v`
+### Someone with access to the disk
 
-**Proof**: Theorems `namespace_isolation`, `access_control` in `keymgmt-ideal-functionality.v`
+This attacker can read and change the files of the server, but not its memory.
 
----
+**Controls**
 
-### A3: Adaptive Adversary
+- Stored keys can't be read without the master key.
+- The server refuses to start with a damaged key file, unless its journal still has a good copy. It then repairs the file. It also refuses a key file that was moved to another namespace.
+- The audit log chains its entries with SHA-256, and a checkpoint records the last entry. When the server starts, it compares the two. This finds entries that were cut off at the end.
 
-**Capabilities**:
-- **Adaptive Attacks**: Choose attacks based on observed outputs
-- **Concurrent Execution**: Run multiple protocol instances
-- **Polynomial Time**: Computationally bounded (classical security)
-- **Cannot**: Distinguish real from ideal execution
+**Limits**
 
-**Attack Vectors**:
-- Chosen-plaintext attacks (CPA)
-- Chosen-ciphertext attacks (CCA)
-- Adaptive chosen-message attacks (CMA)
+- The chain and the checkpoint use no secret key, so someone who can write the whole directory can make both match again. To rule that out, send the log to a system that this attacker can't reach.
+- Names of namespaces and IDs of keys are visible as names of directories and files.
+- Before a key file is removed, it is overwritten with random bytes. The file system or the disk may still keep the old content.
 
-**Mitigations**:
-- **UC Framework**: Designed for adaptive adversaries
-- **IND-CCA2 Encryption**: AES-256-GCM with authenticated encryption
-- **SUF-CMA Signatures**: Ed25519, ECDSA with random nonces
-- **Stateless Operations**: No internal state leakage
+### Someone who controls the machine
 
-**UC Model**: Adversary in `UCRealizes` definition handles adaptive attacks
+An attacker who can read the memory of the server gets the master key and all loaded keys. The HSM is software and does not defend against this. It does not lock its memory or disable core dumps.
 
-**Proof**: UC composition theorem guarantees security against adaptive adversaries
+### Someone who measures time
 
----
+The code compares secrets in constant time, and tests look for differences. [constant-time-guarantees.md](../constant-time-guarantees.md) says what they cover and what they don't. `.cargo/audit.toml` describes a known timing weakness in a library that ECDSA uses.
 
-### A4: Compromised Single Module
+### Someone who tries to overload the server
 
-**Capabilities**:
-- **Module Control**: Full control of one HSM module (e.g., audit logger)
-- **Cannot**: Break security of other modules
-- **Cannot**: Access master keys or encryption keys
+**Controls**
 
-**Attack Vectors**:
-- Audit log manipulation (if audit module compromised)
-- Metrics falsification (if metrics module compromised)
-- Configuration tampering (if config module compromised)
+- The rate limits above.
+- At most 1,000 connections at a time, and 10 seconds for a TLS handshake. Both are settings.
+- 1 MiB per request and 30 seconds until an answer.
 
-**Mitigations**:
-- **Module Isolation**: Each module runs independently
-- **UC Composition**: Security of uncompromised modules preserved
-- **Least Privilege**: Modules only access needed interfaces
-- **Integrity Checks**: Critical modules (crypto, key-manager) tamper-protected
+**Limits**
 
-**UC Model**: `compromised_modules` field in `AdversaryCapabilities`
+- Nothing limits how many keys a namespace can hold.
 
-**Proof**: Theorem `resist_module_compromise` in `composition-theorem.v`
+### Someone who changes a dependency
 
----
+**Controls**
 
-### A5: Side-Channel Adversary
+- `Cargo.lock` pins the version and the checksum of every crate.
+- CI runs `cargo audit` and fails on known vulnerabilities and unsound crates. `.cargo/audit.toml` lists the exceptions with their reasons.
 
-**Capabilities**:
-- **Timing Attacks**: Measure operation execution time
-- **Cache Attacks**: Observe cache hits/misses
-- **Speculative Execution**: Spectre/Meltdown-style attacks
-- **Cannot**: Break constant-time implementations
+**Limits**
 
-**Attack Vectors**:
-- **RSA PKCS#1 v1.5**: Legacy padding scheme; `rsa` 0.10 includes the RUSTSEC-2023-0071 mitigations
-- **ECDSA Nonce Bias**: Timing correlation with nonce bits
-- **Cache-Timing**: AES T-table cache timing
+- `cargo audit` finds only what has been reported.
 
-**Mitigations**:
-- **Constant-Time Operations** (Agent 2): FaCT DSL, ct-verif
-- **Timing Hardening**: `subtle::ConstantTimeEq` for comparisons
-- **Cache Mitigations**: AES-NI (hardware AES), avoid T-tables
-- **Speculative Execution Barriers**: Memory fences, `lfence`
+### Someone with a quantum computer
 
-**Out-of-Scope for UC**: Side-channels are **implementation-level** attacks, not covered by UC proofs
+RSA, ECDSA and Ed25519 are not safe against this attacker. `crates/crypto-engine/src/pqc` has code for ML-KEM and ML-DSA, but no API offers it.
 
-**Verification Approach**: Separate constant-time verification (Agent 2: dudect, FaCT)
+## Examples
 
----
+| Attempt | Result |
+|---|---|
+| A client of namespace A names namespace B in a request | 403 |
+| It asks for a key of B by its ID | 404, because the HSM looks for the key in A |
+| A `user` tries to delete a key | 403 |
+| A client signs with a key that was made for encryption | 403, with an entry in the audit log |
+| Someone changes one bit of a stored key file | The server repairs it from the journal or refuses to start |
+| Someone repeats recorded traffic | TLS rejects it |
 
-### A6: Denial-of-Service (DoS) Adversary
+## Standards
 
-**Capabilities**:
-- **Request Flooding**: Send massive number of requests
-- **Resource Exhaustion**: Consume CPU, memory, disk
-- **Connection Exhaustion**: Open many concurrent connections
-- **Cannot**: Permanently disable HSM (availability guarantees)
-
-**Attack Vectors**:
-- SYN flood (TCP-level)
-- Slowloris (slow HTTP requests)
-- Key generation spam (expensive operations)
-- Large message amplification
-
-**Mitigations**:
-- **Rate Limiting**: Requests per client per second
-- **Connection Limits**: Max concurrent connections
-- **Resource Quotas**: Per-namespace limits
-- **Timeouts**: Request timeouts prevent slowloris
-- **Graceful Degradation**: Drop low-priority requests under load
-
-**UC Model**: Availability property in `F_audit`
-
-**Proof**: Theorem `F_audit_available` (logs always writable)
-
----
-
-## Asset Classification
-
-### Critical Assets (Must Protect)
-
-| Asset | Confidentiality | Integrity | Availability |
-|-------|-----------------|-----------|--------------|
-| **Private Keys** | **CRITICAL** | **CRITICAL** | HIGH |
-| **Master Encryption Key** | **CRITICAL** | **CRITICAL** | **CRITICAL** |
-| **Client Certificates** | MEDIUM | **CRITICAL** | HIGH |
-| **Audit Logs** | LOW | **CRITICAL** | MEDIUM |
-| **Configuration** | MEDIUM | **CRITICAL** | MEDIUM |
-
-### Cryptographic Keys
-
-**Protection Mechanisms**:
-- **At Rest**: AES-256-GCM envelope encryption (F_keymgmt)
-- **In Memory**: `secrecy` crate, `zeroize` on drop (Agent 5)
-- **In Transit**: Never transmitted in plaintext
-- **Access Control**: Namespace isolation + RBAC (F_auth)
-
-**Threat**: Key Extraction
-
-**Mitigations**:
-- Memory encryption (`secrecy`)
-- Secure deletion (`zeroize`)
-- No plaintext export (only wrapped export)
-
----
-
-### Master Encryption Key
-
-**Protection Mechanisms**:
-- **Storage**: Encrypted with hardware-backed key (Agent 3: TEE)
-- **Escrow**: Shamir's Secret Sharing (k-of-n threshold)
-- **Access**: Only crypto-engine and key-manager modules
-
-**Threat**: Master Key Compromise
-
-**Mitigations**:
-- TEE sealing (AWS Nitro, Intel SGX)
-- Secret sharing (no single point of compromise)
-- Audit logging of master key usage
-
----
-
-### Audit Logs
-
-**Protection Mechanisms**:
-- **Tamper Evidence**: Hash chain + Merkle tree (F_audit)
-- **Integrity**: Cryptographic binding to events
-- **Append-Only**: No deletion or modification
-
-**Threat**: Log Tampering
-
-**Mitigations**:
-- Hash chain (any modification breaks chain)
-- External log forwarding (backup to immutable storage)
-- ZK proofs for privacy-preserving verification (Agent 4)
-
----
-
-## Attack Scenarios
-
-### Scenario 1: Unauthorized Key Access
-
-**Attacker**: Malicious client in namespace `prod-ns1`
-**Goal**: Access key in namespace `prod-ns2`
-**Attack**: Request `GetKey(key-id-ns2, prod-ns2)` with valid credentials
-
-**Defense**:
-1. **F_auth**: Extract identity from mTLS cert → `identity.namespace = prod-ns1`
-2. **F_auth**: Authorize request → Check `identity.namespace == prod-ns2` → **FAIL**
-3. **Return**: `PermissionDenied` error
-4. **F_audit**: Log failed authorization attempt
-
-**UC Proof**: Theorem `namespace_isolation` in `keymgmt-ideal-functionality.v`
-
-**Outcome**: Attack detected and blocked, logged for forensics
-
----
-
-### Scenario 2: Signature Forgery
-
-**Attacker**: Network adversary (MitM position)
-**Goal**: Forge signature for message M without key access
-**Attack**: Intercept signature S for message M', create signature for M
-
-**Defense**:
-1. **F_crypto**: Signature generated using `ideal_sign(key_id, M)` → random oracle
-2. **Adversary**: Cannot create `S' = sign(key, M)` without key
-3. **F_crypto**: Verification checks `(key_id, M, S') in signature_table` → **FAIL**
-
-**UC Proof**: Theorem `signature_unforgeability` in `crypto-ideal-functionality.v`
-
-**Outcome**: Forgery detected, verification fails
-
----
-
-### Scenario 3: Ciphertext Manipulation
-
-**Attacker**: Network adversary
-**Goal**: Modify ciphertext C to decrypt to related plaintext
-**Attack**: Flip bit in C, send to decrypt endpoint
-
-**Defense**:
-1. **F_crypto**: Ciphertext uses AES-256-GCM (authenticated encryption)
-2. **Adversary**: Modifies ciphertext C → C'
-3. **F_crypto**: Decryption checks authentication tag → **FAIL** (tag invalid)
-4. **Return**: `DecryptionError`
-
-**UC Proof**: Theorem `encryption_confidentiality` (CCA2 security)
-
-**Outcome**: Tampering detected, decryption fails
-
----
-
-### Scenario 4: Audit Log Tampering
-
-**Attacker**: Compromised audit module
-**Goal**: Delete log entry to hide malicious activity
-**Attack**: Remove entry from log file
-
-**Defense**:
-1. **F_audit**: Log uses hash chain: `entry_n.prev_hash = hash(entry_{n-1})`
-2. **Adversary**: Deletes entry_k
-3. **Verifier**: Computes `verify_chain(entries)` → detects broken chain
-4. **Alert**: Tamper evidence triggered
-
-**UC Proof**: Theorem `tamper_evidence` in `audit-ideal-functionality.v`
-
-**Outcome**: Tampering detected via cryptographic verification
-
----
-
-### Scenario 5: Replay Attack
-
-**Attacker**: Network adversary
-**Goal**: Replay old signature request to exhaust key usage quota
-**Attack**: Capture `SignRequest(key_id, message)`, replay 1000 times
-
-**Defense**:
-1. **TLS 1.3**: Includes sequence numbers, nonces in handshake
-2. **gRPC**: Connection-level replay protection
-3. **Rate Limiting**: Detect 1000 identical requests → throttle client
-4. **Audit**: Log all requests → forensic analysis
-
-**Outcome**: Replay detected via rate limiting and audit trail
-
----
-
-## Security Boundaries
-
-### Boundary 1: Network ↔ HSM (gRPC API)
-
-**Interface**: mTLS over TCP (port 8443)
-
-**Threats**:
-- MitM attacks
-- Eavesdropping
-- Replay attacks
-
-**Controls**:
-- mTLS (mutual authentication)
-- TLS 1.3 (forward secrecy, encrypted SNI)
-- Certificate validation
-- Rate limiting
-
-**UC Module**: F_auth (authentication layer)
-
----
-
-### Boundary 2: Namespace Isolation
-
-**Interface**: Namespace parameter in all operations
-
-**Threats**:
-- Cross-namespace key access
-- Privilege escalation
-- Namespace enumeration
-
-**Controls**:
-- Identity-namespace binding (from mTLS cert)
-- Namespace checks in F_auth and F_keymgmt
-- ACLs per key
-
-**UC Module**: F_auth (authorization), F_keymgmt (isolation)
-
-**Proof**: Theorem `namespace_isolation_auth`
-
----
-
-### Boundary 3: Module Interfaces
-
-**Interface**: Internal APIs between modules
-
-**Threats**:
-- Compromised module infecting others
-- Information flow between modules
-- Unauthorized cross-module calls
-
-**Controls**:
-- Well-defined APIs (trait-based interfaces)
-- Minimal inter-module trust
-- No shared mutable state
-- UC composition guarantees
-
-**UC Module**: Composition structure in `composition-theorem.v`
-
-**Proof**: Theorem `HSM_UC_Security`
-
----
-
-### Boundary 4: Storage Layer
-
-**Interface**: Encrypted file system
-
-**Threats**:
-- Disk tampering
-- Backup exfiltration
-- Storage exhaustion
-
-**Controls**:
-- Envelope encryption (keys encrypted with master key)
-- Integrity checks (checksums)
-- Secure deletion (overwrite)
-- Storage quotas
-
-**UC Module**: F_keymgmt (secure storage)
-
----
-
-## Residual Risks
-
-### Risk 1: RSA PKCS#1 v1.5 as a legacy padding scheme
-
-**Threat**: Protocol-level Bleichenbacher-class oracles around PKCS#1 v1.5
-**Impact**: Padding oracles in the enclosing protocol, not the `rsa` 0.10 crate itself
-**Likelihood**: LOW when callers use PSS or do not expose raw decrypt errors
-**Mitigation**:
-- `rsa` 0.10 includes the RUSTSEC-2023-0071 (Marvin) mitigations
-- Prefer Ed25519/ECDSA for new keys; prefer PSS when RSA is required
-
-**Status**: **ACCEPTED** (legacy RSA interop)
-
----
-
-### Risk 2: Supply Chain Compromise
-
-**Threat**: Malicious code in Rust dependencies
-**Impact**: Arbitrary code execution, key exfiltration
-**Likelihood**: VERY LOW (vetted crates, active ecosystem)
-**Mitigation**:
-- `cargo audit` in CI
-- Pin dependency versions
-- Manual review of critical crates (ed25519-dalek, p256, aes-gcm)
-
-**Status**: **MONITORED**
-
----
-
-### Risk 3: Quantum Adversary (Future)
-
-**Threat**: Quantum computer breaks RSA, ECDSA
-**Impact**: Signature forgery, decryption of archived data
-**Likelihood**: LOW (10+ years until large-scale quantum)
-**Mitigation**:
-- Plan for post-quantum algorithms (Dilithium, Kyber)
-- Use hybrid schemes (classical + PQC)
-
-**Status**: **PLANNED** (future enhancement)
-
----
-
-## Compliance Mapping
-
-### FIPS 140-2/140-3 Considerations
-
-| Requirement | HSM Implementation | Gap |
-|-------------|-------------------|-----|
-| **Physical Security** | Software HSM | ❌ Requires hardware module |
-| **Cryptographic Module** | Validated algorithms (AES, RSA, Ed25519) | ✅ Uses FIPS-approved |
-| **Roles & Services** | RBAC (Admin, Operator, User, Auditor) | ✅ Implemented |
-| **Self-Tests** | Startup KAT tests | ⚠️ Need continuous self-tests |
-| **Zeroization** | `zeroize` crate | ✅ Implemented |
-| **Audit** | Tamper-evident logs | ✅ Implemented |
-
-**Note**: Full FIPS certification requires hardware module and formal validation process.
-
----
-
-### GDPR / Data Privacy
-
-| Requirement | HSM Implementation |
-|-------------|-------------------|
-| **Data Minimization** | Keys stored encrypted, no PII in logs |
-| **Right to Erasure** | Secure key deletion (F_keymgmt) |
-| **Audit Trail** | Complete operation logs (F_audit) |
-| **Encryption** | AES-256-GCM (strong encryption) |
-
----
-
-## Conclusion
-
-The HSM threat model provides:
-1. **Formal Adversary Models**: Dolev-Yao, malicious client, adaptive adversary
-2. **UC Security Proofs**: Rigorous security guarantees via ideal functionalities
-3. **Attack Scenarios**: Concrete examples with defenses
-4. **Security Boundaries**: Clear trust boundaries and controls
-5. **Residual Risks**: Transparent risk disclosure
-
-The UC framework ensures that security properties proven for ideal functionalities (F_crypto, F_keymgmt, F_auth, F_audit) hold for the composed real-world HSM implementation.
+- **FIPS 140.** The HSM is not validated. `crates/crypto-engine/src/fips` has self-tests with known answers, but the server does not run them.
+- **Personal data.** Every audit entry names the client by the common name of its identity, which can be the name of a person.

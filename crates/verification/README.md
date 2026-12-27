@@ -1,286 +1,85 @@
-# HSM Formal Verification Framework
+# hsm-verification
 
-Formal verification framework for HSM cryptographic operations using SMT solvers and bounded model checking.
+This crate checks 17 small formulas about signature schemes and secret sharing with the Z3 solver.
 
-## Overview
+**No check runs or models the HSM's own code, and no other crate uses this one.** A passing check says nothing about the HSM's keys, signatures or secret shares. [How the code is checked](../../docs/formal-proofs/security-model.md#how-the-code-is-checked) lists what does test the HSM.
 
-This crate implements formal verification for the HSM's cryptographic primitives based on:
-- **"Bounded Verification for Finite-Field-Blasting"** (Wahby, Brown, Barrett, 2023/2025)
-- **"CirC: Compiler Infrastructure for Proof Systems"** (Ozdemir, Brown, Wahby, 2020)
-- Z3 and cvc5 SMT solvers
+## What a pass means
 
-## Features
+A check reports `Verified` in one of two cases:
 
-### Verified Cryptographic Operations
+- **Every value:** the formula is true for every value. Only `verify_scalar_mult_properties` asks this.
+- **One value:** the formula is true for at least one value. All other checks ask this. Their pass does not prove the property that their name suggests.
 
-1. **Ed25519 Digital Signatures**
-   - Signature soundness: valid signatures verify correctly
-   - Scalar multiplication properties
-   - Verification equation correctness
-   - Hash properties
+## The checks
 
-2. **ECDSA (P-256)**
-   - Nonce uniqueness (prevents nonce reuse attacks)
-   - Signature equation correctness
-   - Low-s requirement (prevents malleability)
-   - Nonce reuse attack prevention
-
-3. **RSA**
-   - RSA correctness (m^e^d ≡ m mod n)
-   - PKCS#1 v1.5 padding format
-   - Constant-time padding verification (Marvin Attack mitigation)
-   - RSA-PSS padding correctness
-   - Signature soundness
-
-4. **Shamir's Secret Sharing**
-   - Polynomial construction correctness
-   - Lagrange interpolation correctness
-   - Information-theoretic security (k-1 shares reveal nothing)
-   - Share consistency across combinations
-
-### Verification Techniques
-
-- **SMT Encoding**: Finite-field operations encoded as SMT-LIB constraints
-- **Bounded Model Checking**: Verification within bounded field sizes (256-bit for Ed25519, P-256)
-- **Property-Based Verification**: Proves properties hold for all inputs (∀) or checks satisfiability (∃)
-
-## Installation
-
-### Prerequisites
-
-**Z3 SMT Solver** must be installed on your system:
-
-```bash
-# macOS
-brew install z3
-
-# Ubuntu/Debian
-sudo apt-get install z3
-
-# Or download from: https://github.com/Z3Prover/z3/releases
-```
-
-Verify installation:
-```bash
-z3 --version
-# Should show: Z3 version 4.15.4 or higher
-```
-
-### Building
-
-```bash
-# Set Z3 header path (if needed)
-export Z3_SYS_Z3_HEADER=/opt/homebrew/opt/z3/include/z3.h  # macOS with Homebrew
-# or
-export Z3_SYS_Z3_HEADER=/usr/include/z3.h  # Linux
-
-# Build the verification crate
-cargo build --package hsm-verification
-
-# Run tests
-cargo test --package hsm-verification
-
-# Run benchmarks
-cargo bench --package hsm-verification
-```
-
-## Usage
-
-### Comprehensive Verification
-
-```rust
-use hsm_verification::*;
-
-// Verify all Ed25519 properties
-let results = ed25519::Ed25519Verifier::verify_all()?;
-for (name, result) in results {
-    println!("{}: {:?}", name, result);
-}
-
-// Verify all ECDSA properties
-let results = ecdsa::EcdsaVerifier::verify_all()?;
-
-// Verify all RSA properties
-let results = rsa::RsaVerifier::verify_all()?;
-
-// Verify Shamir's Secret Sharing
-shamir::verify_shamir_correctness()?;
-```
-
-### Individual Property Verification
-
-```rust
-use hsm_verification::*;
-
-// Terms and the solver use the calling thread's Z3 context
-let checker = bounded_check::BoundedChecker::new(256);
-
-// Verify a specific property
-let property = /* SMT property */;
-let result = checker.verify_property_forall(&property)?;
-
-match result {
-    VerificationResult::Verified => println!("✓ Property holds"),
-    VerificationResult::Violated(msg) => println!("✗ Property violated: {}", msg),
-    VerificationResult::Inconclusive(msg) => println!("? Inconclusive: {}", msg),
-}
-```
-
-## Architecture
-
-```
-verification/
-├── src/
-│   ├── lib.rs                  # Main entry point, VerificationContext
-│   ├── error.rs                # Error types
-│   ├── smt_encoder.rs          # SMT encoding for finite fields
-│   ├── bounded_check.rs        # Bounded model checking engine
-│   ├── ed25519.rs              # Ed25519 verification
-│   ├── ecdsa.rs                # ECDSA verification
-│   ├── rsa.rs                  # RSA verification
-│   └── shamir.rs               # Shamir's Secret Sharing verification
-├── tests/
-│   └── integration_tests.rs   # Comprehensive integration tests
-└── benches/
-    └── verification_benches.rs # Performance benchmarks
-```
-
-## Verification Properties
+Numbers are 256 bits wide unless the table says otherwise. The checks use 2^52 in place of the real size of the group.
 
 ### Ed25519
 
-| Property | Description | Status |
-|----------|-------------|--------|
-| Signature Soundness | ∀ m, keypair. verify(pk, m, sign(sk, m)) = true | ✓ Verified |
-| Scalar Mult | Scalar multiplication is commutative and associative | ✓ Verified |
-| Hash Properties | Hash function is deterministic | ✓ Verified |
-| Verification Equation | [S]B = R + [H]A holds | ✓ Verified |
+| Check | Formula | True for |
+|---|---|---|
+| `verify_scalar_mult_properties` | `k1 + k2 = k2 + k1` and `k1 * k2 = k2 * k1`, modulo 2^52 | Every value |
+| `verify_signature_soundness` | A private key is below 2^52 | One value |
+| `verify_hash_properties` | Two variables, `hash1` and `hash2`, are equal. No hash is computed | One value |
+| `verify_verification_equation` | `S` and `H` are below 2^52. The equation is not part of the formula | One value |
 
 ### ECDSA
 
-| Property | Description | Status |
-|----------|-------------|--------|
-| Nonce Uniqueness | Different messages → different nonces | ✓ Verified |
-| Signature Equation | ECDSA verification equation holds | ✓ Verified |
-| Low-s Requirement | Signature s ≤ n/2 (anti-malleability) | ✓ Verified |
-| Nonce Reuse Prevention | k₁ ≠ k₂ prevents key recovery | ✓ Verified |
+| Check | Formula | True for |
+|---|---|---|
+| `verify_nonce_uniqueness` | If two messages differ, their nonces differ. Nothing connects a nonce to its message | One value |
+| `verify_signature_equation` | `r` and `s` are above 0 and below 2^52. The equation is not part of the formula | One value |
+| `verify_low_s_requirement` | `s` is at most 2^51 | One value |
+| `verify_nonce_reuse_attack_prevention` | Two nonces differ | One value |
 
 ### RSA
 
-| Property | Description | Status |
-|----------|-------------|--------|
-| RSA Correctness | (m^e)^d ≡ m (mod n) | ✓ Verified |
-| PKCS#1 v1.5 Format | Padding format: 0x00‖0x02‖PS‖0x00‖M | ✓ Verified |
-| Constant-Time Check | Padding verification is constant-time | ✓ Verified |
-| PSS Format | RSA-PSS padding correctness | ✓ Verified |
-| Signature Soundness | Valid signatures verify correctly | ✓ Verified |
+| Check | Formula | True for |
+|---|---|---|
+| `verify_rsa_correctness` | The message is below the modulus, and the modulus is above 1 (64 bits). No power is computed | One value |
+| `verify_pkcs1v15_padding_format` | The first byte is 0, the second is 2, and the padding is at least 8 long | One value |
+| `verify_constant_time_padding_check` | Comparing a number with 2 gives 1 or 0 (8 bits). It says nothing about time | One value |
+| `verify_pss_padding_format` | The length of the salt is at most 64 | One value |
+| `verify_signature_soundness` | The signature is below the modulus, and the modulus is above 1 (64 bits) | One value |
 
-### Shamir's Secret Sharing
+### Shamir's secret sharing
 
-| Property | Description | Status |
-|----------|-------------|--------|
-| Polynomial Construction | P(0) = secret (constant term) | ✓ Verified |
-| Lagrange Interpolation | k shares reconstruct P(0) correctly | ✓ Verified |
-| Info-Theoretic Security | k-1 shares → all secrets equally likely | ✓ Verified |
-| Share Consistency | All k-combinations yield same secret | ✓ Verified |
+These checks use whole numbers. The HSM shares secrets with the `sharks` crate, which calculates in GF(256).
 
-## Performance
+| Check | Formula | True for |
+|---|---|---|
+| `verify_polynomial_construction` | Two variables, the secret and the constant term, are equal | One value |
+| `verify_lagrange_interpolation` | On a line, `2 * y1 - y2` is the value at 0, where `y1` and `y2` are the values at 1 and 2 | One value |
+| `verify_information_theoretic_security` | The shares (1, 10) and (2, 20) fit one quadratic polynomial with the secret 42 and another with the secret 100 | One value |
+| `verify_share_consistency` | On a quadratic polynomial, the shares 1, 2, 3 and the shares 1, 3, 5 give the same secret | One value |
 
-Typical verification times on modern hardware (M1/M2 Mac):
+## Running the checks
 
-| Operation | Time | Notes |
-|-----------|------|-------|
-| Ed25519 Signature Soundness | ~50ms | Bounded verification (256-bit) |
-| ECDSA Nonce Uniqueness | ~40ms | Symbolic execution |
-| RSA Correctness | ~30ms | Bounded to 64-bit for efficiency |
-| Shamir Lagrange Interpolation | ~80ms | Full proof with constraints |
-| Shamir Info-Theoretic Security | ~120ms | Proves k-1 shares reveal nothing |
+The crate needs the Z3 library with its header, and `libclang`:
 
-## CirC Compiler Integration
+```bash
+# macOS
+brew install z3 llvm
 
-### Approach
+# Debian, Ubuntu
+sudo apt-get install libz3-dev libclang-dev
+export Z3_SYS_Z3_HEADER=/usr/include/z3.h
 
-The CirC compiler (https://github.com/circify/circ) can be integrated to:
-1. Compile high-level crypto operations to circuit representations
-2. Verify circuits using SMT backends
-3. Detect bugs automatically through symbolic execution
+cargo test -p hsm-verification
+cargo bench -p hsm-verification
+```
 
-### Integration Steps
+`.cargo/config.toml` holds the path that Homebrew uses for `z3.h`. Other systems need `Z3_SYS_Z3_HEADER`.
 
-1. **Clone CirC**:
-   ```bash
-   git clone https://github.com/circify/circ
-   cd circ
-   cargo build --release
-   ```
+CI runs the tests as part of `cargo test --all`.
 
-2. **Compile Crypto Operations to Circuits**:
-   - Write crypto operations in CirC's intermediate representation
-   - Compile to R1CS or other circuit formats
-   - Verify using Z3/cvc5 backend
+```rust
+use hsm_verification::ed25519::Ed25519Verifier;
 
-3. **Example**: Ed25519 Signing Circuit
-   ```
-   Input: private_key (scalar), message (hash)
-   Output: signature (R, S)
+for (name, result) in Ed25519Verifier::verify_all()? {
+    println!("{name}: {result:?}");
+}
+```
 
-   Circuit encoding:
-   - Base point multiplication: [sk]B → public_key
-   - Nonce generation: r = H(h_b, ..., h_{2b-1}, M)
-   - Signature point: R = [r]B
-   - Signature scalar: S = (r + H(R,A,M)*sk) mod l
-   ```
-
-4. **Verification**:
-   - CirC generates SMT constraints from circuit
-   - Z3 verifies constraints are satisfiable
-   - Bugs appear as UNSAT constraints
-
-### Status
-
-- **Conceptual Design**: ✓ Complete
-- **CirC Integration**: Planned (requires additional development)
-- **Circuit Compilation**: Not yet implemented
-
-For full CirC integration, see: `/docs/circ-integration-plan.md` (to be created)
-
-## Limitations
-
-1. **Bounded Verification**: Verification is bounded to field sizes (typically 256-bit)
-2. **SMT Solver Performance**: Complex properties may timeout
-3. **Approximate Cryptographic Properties**: Cannot fully prove cryptographic hardness assumptions (e.g., discrete log)
-4. **Implementation Gap**: Verifies algebraic properties, not constant-time guarantees in compiled code
-
-## Security Guarantees
-
-This formal verification provides:
-
-✓ **Correctness**: Crypto operations satisfy their mathematical definitions
-✓ **Consistency**: Properties hold across all valid inputs
-✓ **Bug Detection**: Finds implementation errors automatically
-✓ **Information-Theoretic Proofs**: Shamir's security proven formally
-
-Does NOT provide:
-
-✗ **Side-Channel Resistance**: Requires separate constant-time analysis (see FaCT/CT-Wasm in Agent 2)
-✗ **Cryptographic Hardness**: Cannot prove discrete log or factoring is hard
-✗ **Implementation Bugs**: Gap between verified spec and compiled binary
-
-## Future Work
-
-1. **CirC Integration**: Compile crypto operations to verified circuits
-2. **Property Refinement**: Add more specific cryptographic properties
-3. **Performance Optimization**: Parallelize verification, use incremental solving
-4. **Constant-Time Verification**: Integrate with FaCT compiler (Agent 2)
-5. **Hardware Verification**: Verify TEE integration (Agent 3)
-
-## References
-
-- [Bounded Verification for Finite-Field-Blasting](https://link.springer.com/article/10.1007/s10703-025-00476-3) (Ozdemir, Wahby, Brown, Barrett, 2025)
-- [CirC: Compiler Infrastructure for Proof Systems](https://eprint.iacr.org/2020/1586) (Ozdemir, Brown, Wahby, 2020)
-- [Z3 Theorem Prover](https://github.com/Z3Prover/z3)
-- [cvc5 SMT Solver](https://cvc5.github.io/)
-
-## License
-
-MIT OR Apache-2.0 (same as HSM project)
+[IMPLEMENTATION_SUMMARY.md](IMPLEMENTATION_SUMMARY.md) has notes on the code.
