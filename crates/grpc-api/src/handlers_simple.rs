@@ -436,6 +436,11 @@ impl SimpleHsmHandler {
         };
 
         // Derive an AES-256 key from the key material
+        if !starts_with_secret_bytes(key.key_type) {
+            return Err(Status::invalid_argument(
+                "RSA keys cannot encrypt data; use a key of another type",
+            ));
+        }
         let encryption_key = derive_aes_key(key.key_type, key_material);
 
         let ciphertext_with_nonce =
@@ -500,7 +505,8 @@ impl SimpleHsmHandler {
         combined.extend_from_slice(&req.nonce);
         combined.extend_from_slice(&req.ciphertext);
 
-        // Derive AES key (same logic as encrypt)
+        // Derive AES key (same logic as encrypt). RSA keys are accepted here, so that data encrypted
+        // with one can be recovered.
         let decryption_key = derive_aes_key(key.key_type, key_material);
 
         let plaintext = AesGcmEngine::decrypt_aes256(&decryption_key, &combined, aad)
@@ -871,9 +877,32 @@ fn verify_with_key(key_type: KeyType, public_key: &[u8], data: &[u8], signature:
     }
 }
 
+/// Whether the stored private key of this type starts with secret bytes, which [`derive_aes_key`]
+/// needs.
+///
+/// An RSA key is stored as DER. It starts with format and length fields and, for an imported key,
+/// the public modulus, so an AES key made from its first 32 bytes is not a secret.
+fn starts_with_secret_bytes(key_type: KeyType) -> bool {
+    match key_type {
+        KeyType::Rsa2048 | KeyType::Rsa3072 | KeyType::Rsa4096 => false,
+        KeyType::EcdsaP256
+        | KeyType::EcdsaP384
+        | KeyType::EcdsaP521
+        | KeyType::Secp256k1
+        | KeyType::Bls12381
+        | KeyType::Ed25519
+        | KeyType::Ed448
+        | KeyType::Aes128
+        | KeyType::Aes256
+        | KeyType::HdMaster
+        | KeyType::HdDerived => true,
+    }
+}
+
 /// Derive an AES-256 key from the given key material.
 /// For symmetric keys (Aes256, Aes128), the key material is used directly.
-/// For asymmetric keys, the first 32 bytes of private key material are used.
+/// For asymmetric keys, the first 32 bytes of private key material are used. Only encrypt with the
+/// result if [`starts_with_secret_bytes`] holds for the key type.
 fn derive_aes_key(key_type: KeyType, key_material: &KeyMaterial) -> KeyMaterial {
     match key_type {
         KeyType::Aes256 | KeyType::Aes128 => key_material.clone(),
@@ -1502,5 +1531,85 @@ mod tests {
         let result = handler.decrypt(dec_request);
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
+    }
+
+    fn generate_of_type(handler: &SimpleHsmHandler, key_type: i32) -> Vec<u8> {
+        let request = Request::new(GenerateKeyRequest {
+            namespace: "test-ns".to_string(),
+            key_type,
+            policy: None,
+            metadata: HashMap::new(),
+        });
+        let response = handler.generate_key(request).expect("generate");
+        response.into_inner().key_id.into_bytes()
+    }
+
+    fn encrypt_request(key_id: &[u8]) -> EncryptRequest {
+        EncryptRequest {
+            key_id: key_id.to_vec(),
+            namespace: "test-ns".to_string(),
+            plaintext: b"message".to_vec(),
+            associated_data: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_rsa_keys_cannot_encrypt() {
+        let handler = SimpleHsmHandler::new();
+        let rsa_key = generate_of_type(&handler, 1); // RSA_2048
+        let other_key = generate_of_type(&handler, 5); // ED25519
+
+        let status = handler
+            .encrypt(Request::new(encrypt_request(&rsa_key)))
+            .expect_err("refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("RSA"), "{}", status.message());
+
+        let batch = handler
+            .batch_encrypt(Request::new(BatchEncryptRequest {
+                requests: vec![encrypt_request(&rsa_key), encrypt_request(&other_key)],
+                parallel: false,
+            }))
+            .expect("batch")
+            .into_inner();
+        assert_eq!(batch.errors, [status.message(), ""]);
+        assert!(batch.responses[0].ciphertext.is_empty());
+        assert!(!batch.responses[1].ciphertext.is_empty());
+    }
+
+    #[test]
+    fn test_data_encrypted_with_an_rsa_key_can_be_decrypted() {
+        let key_manager = Arc::new(DefaultKeyManager::new());
+        let handler = SimpleHsmHandler::with_key_manager(key_manager.clone());
+        let key_id = generate_of_type(&handler, 1); // RSA_2048
+
+        // The AES key is the first 32 bytes of the stored key.
+        let id = KeyId::from_string(std::str::from_utf8(&key_id).unwrap()).unwrap();
+        let key = key_manager.get_key(&id, "test-ns").expect("get");
+        let stored = key.private_material.as_ref().expect("private key");
+        let aes_key = KeyMaterial::from_bytes(stored.as_bytes()[..32].to_vec());
+        let sealed = AesGcmEngine::encrypt_aes256(&aes_key, b"message", Some(b"context")).unwrap();
+        let (nonce, ciphertext) = sealed.split_at(12);
+        let request = DecryptRequest {
+            key_id,
+            namespace: "test-ns".to_string(),
+            ciphertext: ciphertext.to_vec(),
+            nonce: nonce.to_vec(),
+            associated_data: b"context".to_vec(),
+        };
+
+        let response = handler.decrypt(Request::new(request.clone()));
+        assert_eq!(
+            response.expect("decrypt").into_inner().plaintext,
+            b"message"
+        );
+        let batch = handler
+            .batch_decrypt(Request::new(BatchDecryptRequest {
+                requests: vec![request],
+                parallel: false,
+            }))
+            .expect("batch")
+            .into_inner();
+        assert_eq!(batch.responses[0].plaintext, b"message");
     }
 }

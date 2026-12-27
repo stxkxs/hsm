@@ -191,6 +191,9 @@ message BatchVerifyResponse {
 }
 
 // Encrypt Request/Response
+//
+// The AES-256-GCM key comes from the stored private key. RSA keys are refused with
+// INVALID_ARGUMENT, because an AES key taken from one is not a secret.
 message EncryptRequest {
   bytes key_id = 1;           // Optimized: use bytes for binary IDs
   string namespace = 2;
@@ -204,6 +207,9 @@ message EncryptResponse {
 }
 
 // Decrypt Request/Response
+//
+// RSA keys are accepted, so that data encrypted with one can be recovered. Treat such data as
+// public: reading it does not take the key.
 message DecryptRequest {
   bytes key_id = 1;           // Optimized: use bytes for binary IDs
   string namespace = 2;
