@@ -145,6 +145,21 @@ export class CircuitBreaker {
     }
   }
 
+  /**
+   * Record an answer from the server
+   *
+   * A timeout (408) or a server error counts as a failure. Any other answer, such
+   * as 404 or 429, shows that the server works. So does 501, which it gives for
+   * calls that it does not implement.
+   */
+  recordStatus(statusCode: number): void {
+    if (statusCode === 408 || (statusCode >= 500 && statusCode !== 501)) {
+      this.recordFailure();
+    } else {
+      this.recordSuccess();
+    }
+  }
+
   /** Get current state */
   getState(): 'closed' | 'open' | 'half-open' {
     return this.state;

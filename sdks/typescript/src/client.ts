@@ -96,22 +96,20 @@ export class HsmClient implements KeyManagerClient {
       });
 
       clearTimeout(timeoutId);
+      this.circuitBreaker.recordStatus(response.status);
 
       if (!response.ok) {
         const errorBody = await response.json().catch(() => ({}));
 
         // Check if we should retry
         if (this.retryStrategy.shouldRetry(response.status, attempt)) {
-          this.circuitBreaker.recordFailure();
           await this.retryStrategy.sleep(attempt);
           return this.request(method, path, body, attempt + 1);
         }
 
-        this.circuitBreaker.recordFailure();
         throw parseErrorResponse(response.status, errorBody);
       }
 
-      this.circuitBreaker.recordSuccess();
       await this.tokenManager.incrementOperationCount();
 
       // Handle empty responses

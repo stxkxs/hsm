@@ -155,6 +155,18 @@ class CircuitBreaker:
         if self._state == "half-open" or self._failure_count >= self._failure_threshold:
             self._state = "open"
 
+    def record_status(self, status_code: int) -> None:
+        """Record an answer from the server.
+
+        A timeout (408) or a server error counts as a failure. Any other answer, such
+        as 404 or 429, shows that the server works. So does 501, which it gives for
+        calls that it does not implement.
+        """
+        if status_code == 408 or (status_code >= 500 and status_code != 501):
+            self.record_failure()
+        else:
+            self.record_success()
+
     @property
     def state(self) -> str:
         return self._state
@@ -248,6 +260,7 @@ class HsmClient:
                 json=body,
                 headers=headers,
             )
+            self._circuit_breaker.record_status(response.status_code)
 
             if not response.is_success:
                 try:
@@ -256,14 +269,11 @@ class HsmClient:
                     error_body = {}
 
                 if self._retry_strategy.should_retry(response.status_code, attempt):
-                    self._circuit_breaker.record_failure()
                     await self._retry_strategy.sleep(attempt)
                     return await self._request(method, path, body, attempt + 1)
 
-                self._circuit_breaker.record_failure()
                 raise parse_error_response(response.status_code, error_body)
 
-            self._circuit_breaker.record_success()
             await self._token_manager.increment_operation_count()
 
             if not response.text:

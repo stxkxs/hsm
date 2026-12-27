@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -193,6 +194,26 @@ func (cb *CircuitBreaker) RecordFailure() {
 	}
 }
 
+// recordStatus records an answer from the server. A timeout (408) or a server
+// error counts as a failure. Any other answer, such as 404 or 429, shows that
+// the server works. So does 501, which it gives for calls that it does not
+// implement.
+func (cb *CircuitBreaker) recordStatus(statusCode int) {
+	if statusCode == 408 || (statusCode >= 500 && statusCode != 501) {
+		cb.RecordFailure()
+	} else {
+		cb.RecordSuccess()
+	}
+}
+
+// recordError records a request that got no answer. A request that the caller
+// cancelled says nothing about the server, so it does not count.
+func (cb *CircuitBreaker) recordError(err error) {
+	if !errors.Is(err, context.Canceled) {
+		cb.RecordFailure()
+	}
+}
+
 // State returns the current state.
 func (cb *CircuitBreaker) State() string {
 	cb.mu.Lock()
@@ -298,34 +319,32 @@ func (c *Client) request(ctx context.Context, method, path string, body interfac
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		c.circuitBreaker.RecordFailure()
+		c.circuitBreaker.recordError(err)
 		return nil, NewNetworkError(err.Error(), err)
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		c.circuitBreaker.RecordFailure()
+		c.circuitBreaker.recordError(err)
 		return nil, err
 	}
+	c.circuitBreaker.recordStatus(resp.StatusCode)
 
 	if resp.StatusCode >= 400 {
 		var errorBody map[string]interface{}
 		_ = json.Unmarshal(respBody, &errorBody)
 
 		if c.retryStrategy.ShouldRetry(resp.StatusCode, attempt) {
-			c.circuitBreaker.RecordFailure()
 			if err := c.retryStrategy.Sleep(ctx, attempt); err != nil {
 				return nil, err
 			}
 			return c.request(ctx, method, path, body, attempt+1)
 		}
 
-		c.circuitBreaker.RecordFailure()
 		return nil, parseErrorResponse(resp.StatusCode, errorBody)
 	}
 
-	c.circuitBreaker.RecordSuccess()
 	c.tokenManager.IncrementOperationCount()
 
 	return respBody, nil

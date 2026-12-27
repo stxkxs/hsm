@@ -33,6 +33,7 @@ from hsm_client import (
     ValidationError,
     create_client,
 )
+from hsm_client.client import CircuitBreaker
 
 BASE = "https://hsm.example.com"
 
@@ -377,6 +378,47 @@ class TestCircuitBreaker:
 
             c.reset_circuit_breaker()
             assert c.circuit_state == "closed"
+
+    @pytest.mark.parametrize("status", [408, 500, 502, 503, 504])
+    async def test_opens_after_timeouts_and_server_errors(
+        self, httpx_mock: HTTPXMock, status: int
+    ) -> None:
+        httpx_mock.add_response(status_code=status, is_reusable=True)
+        async with client(retry=RetryConfig(max_retries=0)) as c:
+            for _ in range(5):
+                with pytest.raises(HsmError):
+                    await c.get_key("key-1")
+            assert c.circuit_state == "open"
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 429, 501])
+    async def test_stays_closed_after_other_error_answers(
+        self, httpx_mock: HTTPXMock, status: int
+    ) -> None:
+        httpx_mock.add_response(url=f"{BASE}/keys/bad", status_code=status, is_reusable=True)
+        httpx_mock.add_response(url=f"{BASE}/keys/key-1", json=KEY_METADATA)
+        async with client(retry=RetryConfig(max_retries=0)) as c:
+            for _ in range(5):
+                with pytest.raises(HsmError):
+                    await c.get_key("bad")
+            assert c.circuit_state == "closed"
+            assert (await c.get_key("key-1")).key_id == "key-1"
+
+    async def test_missing_keys_do_not_hide_an_existing_key(self, httpx_mock: HTTPXMock) -> None:
+        httpx_mock.add_response(url=f"{BASE}/keys/missing", status_code=404, is_reusable=True)
+        httpx_mock.add_response(url=f"{BASE}/keys/key-1", json=KEY_METADATA)
+        async with client() as c:
+            for _ in range(5):
+                assert not await c.keys.exists("missing")
+            assert await c.keys.exists("key-1")
+
+    def test_half_open_circuit_closes_on_error_answers(self) -> None:
+        breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=0.0)
+        breaker.record_failure()
+        assert breaker.can_request()
+        assert breaker.state == "half-open"
+        breaker.record_status(404)
+        breaker.record_status(404)
+        assert breaker.state == "closed"
 
 
 class TestOperationCount:

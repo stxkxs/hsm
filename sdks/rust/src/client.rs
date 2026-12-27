@@ -151,6 +151,19 @@ impl CircuitBreaker {
         }
     }
 
+    /// Record an answer from the server.
+    ///
+    /// A timeout (408) or a server error counts as a failure. Any other answer,
+    /// such as 404 or 429, shows that the server works. So does 501, which it
+    /// gives for calls that it does not implement.
+    fn record_status(&self, status_code: u16) {
+        if status_code == 408 || (status_code >= 500 && status_code != 501) {
+            self.record_failure();
+        } else {
+            self.record_success();
+        }
+    }
+
     /// Get current state.
     pub fn state(&self) -> CircuitState {
         *self.state.read()
@@ -463,11 +476,10 @@ impl HsmClient {
             })?;
 
             let status = response.status().as_u16();
+            self.circuit_breaker.record_status(status);
 
             if status >= 400 {
                 let error_body: serde_json::Value = response.json().await.unwrap_or_default();
-
-                self.circuit_breaker.record_failure();
 
                 if self.retry_strategy.should_retry(status, attempt) {
                     self.retry_strategy.sleep(attempt).await;
@@ -478,7 +490,6 @@ impl HsmClient {
                 return Err(parse_error_response(status, &error_body));
             }
 
-            self.circuit_breaker.record_success();
             self.token_manager.increment_operation_count();
 
             let text = response.text().await?;
@@ -726,6 +737,18 @@ mod tests {
 
         cb.reset();
         assert!(cb.can_request());
+    }
+
+    #[test]
+    fn half_open_circuit_closes_on_error_answers() {
+        let cb = CircuitBreaker::new(1, Duration::ZERO, 2);
+        cb.record_failure();
+        assert!(cb.can_request());
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+
+        cb.record_status(404);
+        cb.record_status(404);
+        assert_eq!(cb.state(), CircuitState::Closed);
     }
 
     #[test]

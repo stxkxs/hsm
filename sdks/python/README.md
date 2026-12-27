@@ -196,6 +196,10 @@ client.reset_circuit_breaker()
 Retries use exponential backoff with jitter and apply to the configured status codes as
 well as to network and timeout errors.
 
+The circuit breaker opens after five failed requests in a row, retries included, and then
+refuses every call for 30 seconds. Network errors, timeouts and server errors count as
+failures. Error answers which show that the server works, such as 404, 429 or 501, do not.
+
 ## Errors
 
 All errors derive from `HsmError`, which carries `message`, `status_code`, `code` and `details`.
