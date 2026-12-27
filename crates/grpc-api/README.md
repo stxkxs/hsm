@@ -208,6 +208,7 @@ let response = client.generate_key(request).await?;
 - **Authorization**: Per-namespace and per-key permission checks
 - **Audit Logging**: All operations logged for compliance
 - **Error Handling**: No information leakage in error messages
+- **Encryption**: `Encrypt` uses AES-256-GCM with a key taken from the stored private key. It refuses RSA keys, because an AES key taken from one is not a secret. `Decrypt` accepts them, so that data encrypted with an RSA key can be recovered. Treat such data as public, because reading it does not take the key.
 
 ## License
 
