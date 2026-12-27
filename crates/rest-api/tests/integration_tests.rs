@@ -1642,6 +1642,107 @@ async fn test_sign_produces_persisted_audit_record_readable_via_audit_endpoint()
     );
 }
 
+/// Send a JSON request and return the status and the JSON answer.
+async fn call(
+    state: &AppState,
+    token: &str,
+    method: Method,
+    uri: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = create_router(state.clone()).oneshot(request).await.unwrap();
+    (response.status(), body_to_json(response.into_body()).await)
+}
+
+async fn generate_key_for(state: &AppState, token: &str, purpose: &str) -> String {
+    let body = serde_json::json!({ "algorithm": "ED25519", "purpose": purpose });
+    let (status, key) = call(state, token, Method::POST, "/keys", body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    key["key_id"].as_str().unwrap().to_string()
+}
+
+/// A key that was not made for signing is refused, and the refusal is audited. Signatures that it
+/// already made can still be verified.
+#[tokio::test]
+async fn test_only_keys_made_for_signing_can_sign() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+
+    let (state, _logger, _dir) = test_app_state_with_audit();
+    let operator = create_test_session(&state, "operator", vec![Role::Operator]);
+    let auditor = create_test_session(&state, "auditor", vec![Role::Auditor]);
+    let data = BASE64.encode(b"message");
+
+    for (purpose, expected, audited) in [
+        ("SIGN", StatusCode::OK, "success"),
+        ("GENERAL", StatusCode::OK, "success"),
+        ("ENCRYPT", StatusCode::FORBIDDEN, "failure"),
+    ] {
+        let key_id = generate_key_for(&state, &operator, purpose).await;
+        let uri = format!("/keys/{key_id}/sign");
+        let body = serde_json::json!({ "data": data });
+        let (status, answer) = call(&state, &operator, Method::POST, &uri, body).await;
+        assert_eq!(status, expected, "{purpose}: {answer}");
+        if expected == StatusCode::FORBIDDEN {
+            assert_eq!(answer["error"], "FORBIDDEN");
+            assert_eq!(answer["message"], "Permission denied");
+        }
+
+        let id = hsm_key_manager::KeyId::from_string(&key_id).unwrap();
+        let key = state.key_manager.get_key(&id, "default").unwrap();
+        let signature = hsm_crypto_engine::asymmetric::ed25519::Ed25519Engine::sign(
+            key.private_material.as_ref().unwrap(),
+            b"message",
+        );
+        let signature = BASE64.encode(signature.unwrap());
+        let uri = format!("/keys/{key_id}/verify");
+        let body = serde_json::json!({ "data": data, "signature": signature });
+        let (_, answer) = call(&state, &operator, Method::POST, &uri, body).await;
+        assert_eq!(answer["valid"], true, "{purpose}: {answer}");
+
+        // Give the background writer a moment to persist.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let body = serde_json::Value::Null;
+        let (_, log) = call(&state, &auditor, Method::GET, "/audit", body).await;
+        let entries = log["entries"].as_array().unwrap().iter();
+        let results: Vec<_> = entries
+            .filter(|entry| entry["resource"] == key_id && entry["event_type"] == "sign")
+            .map(|entry| entry["result"].as_str().unwrap())
+            .collect();
+        assert_eq!(results, [audited], "{purpose}: {log}");
+    }
+}
+
+/// Every answer that names a key's purpose names the one it was created for.
+#[tokio::test]
+async fn test_purpose_is_reported_as_created() {
+    let state = test_app_state();
+    let token = create_test_session(&state, "operator", vec![Role::Operator]);
+    let nothing = serde_json::Value::Null;
+
+    for purpose in ["SIGN", "ENCRYPT", "GENERAL"] {
+        let key_id = generate_key_for(&state, &token, purpose).await;
+        let uri = format!("/keys/{key_id}");
+        let (_, key) = call(&state, &token, Method::GET, &uri, nothing.clone()).await;
+        assert_eq!(key["purpose"], purpose);
+
+        let (_, list) = call(&state, &token, Method::GET, "/keys", nothing.clone()).await;
+        let mut keys = list["keys"].as_array().unwrap().iter();
+        let listed = keys.find(|key| key["key_id"] == key_id).unwrap();
+        assert_eq!(listed["purpose"], purpose);
+
+        let uri = format!("/keys/{key_id}/rotate");
+        let (_, rotated) = call(&state, &token, Method::POST, &uri, nothing.clone()).await;
+        assert_eq!(rotated["purpose"], purpose);
+    }
+}
+
 /// (c continued) A non-auditor (plain User) must NOT be able to read the audit
 /// log even though events exist.
 #[tokio::test]

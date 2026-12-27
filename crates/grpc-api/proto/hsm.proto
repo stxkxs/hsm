@@ -69,6 +69,8 @@ enum KeyState {
 
 // Key Usage Policy
 message KeyUsagePolicy {
+  // Empty means that the key may sign and encrypt. Otherwise Sign needs KEY_USAGE_SIGN and Encrypt
+  // needs KEY_USAGE_ENCRYPT, or they answer PERMISSION_DENIED. Verify and Decrypt accept every key.
   repeated KeyUsage allowed_usages = 1;
   bool exportable = 2;
   int64 max_uses = 3;

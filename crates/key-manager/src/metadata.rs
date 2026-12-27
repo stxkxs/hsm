@@ -1,4 +1,4 @@
-use super::key::{KeyId, KeyState, KeyType};
+use super::key::{KeyId, KeyState, KeyType, KeyUsagePolicy};
 use hsm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -12,6 +12,7 @@ pub struct KeyMetadata {
     pub namespace: String,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    pub policy: KeyUsagePolicy,
     pub version: u32,
     pub previous_version: Option<KeyId>,
     pub operation_count: u64,
@@ -28,6 +29,7 @@ impl KeyMetadata {
             namespace: key.namespace.clone(),
             created_at: key.created_at,
             updated_at: Timestamp::now(),
+            policy: key.policy.clone(),
             version: key.version,
             previous_version: key.previous_version,
             operation_count: key.operation_count,
