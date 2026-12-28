@@ -58,7 +58,7 @@ This document lists every way into the HSM and what limits it. [threat-model.md]
 
 ## Audit log
 
-`crates/audit/src/storage.rs` appends one line of JSON per entry. The threat model says [what the server checks](threat-model.md#someone-with-access-to-the-disk).
+`crates/audit/src/storage.rs` appends one line of JSON per entry, and `ledger.rs` checks them when the server starts. [audit-log.md](../audit-log.md) says what it finds and what it can't notice.
 
 ## Settings
 

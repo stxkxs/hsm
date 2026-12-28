@@ -40,8 +40,9 @@
 //! ### Time Complexity:
 //!
 //! - **Build**: O(n) - process each node once
-//! - **Update**: O(n) - rebuild entire tree
-//! - **Generate Proof**: O(log n) - traverse height of tree
+//! - **Update**: O(1) on average - only nodes that are now complete are added
+//! - **Root**: O(log n) - combine the nodes on the right edge
+//! - **Generate Proof**: O(log² n) at most - traverse height of tree
 //! - **Verify Proof**: O(log n) - rehash path to root
 //!
 //! ## Merkle Proof
@@ -103,7 +104,7 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let mut tree = MerkleTree::new();
 //!
-//! // Add events one at a time (rebuilds tree each time)
+//! // Add events one at a time
 //! tree.update("event_hash_1");
 //! tree.update("event_hash_2");
 //! tree.update("event_hash_3");
@@ -140,7 +141,7 @@
 //!
 //! | Feature | Hash Chain | Merkle Tree |
 //! |---------|-----------|-------------|
-//! | Append | O(1) | O(n) |
+//! | Append | O(1) | O(1) |
 //! | Verify All | O(n) | O(n) |
 //! | Prove Inclusion | O(n) | O(log n) |
 //! | Verify Inclusion | O(n) | O(log n) |
@@ -159,13 +160,13 @@
 //!
 //! ## Performance Notes
 //!
-//! - Tree rebuild on each update: O(n)
-//! - For high-throughput systems, consider batching updates
 //! - Proofs are compact: ~log₂(n) hashes
 //! - Example: 1 million events → proof has ~20 hashes
+//! - The oldest leaves can be dropped from memory with
+//!   [`MerkleTree::forget_oldest`]; the root still covers them
 
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -178,17 +179,9 @@ pub enum MerkleError {
 
     #[error("Invalid proof")]
     InvalidProof,
-}
 
-/// Internal node in the Merkle tree.
-///
-/// Each node contains a hash that is either:
-/// - A leaf hash (from an audit event)
-/// - A combined hash of two child nodes
-#[derive(Debug, Clone)]
-struct MerkleNode {
-    /// SHA-256 hash as hex string
-    hash: String,
+    #[error("{peaks} Merkle nodes cannot stand for {leaves} leaves")]
+    InvalidPeaks { leaves: u64, peaks: usize },
 }
 
 /// RFC 6962 domain-separation prefix for leaf nodes.
@@ -236,18 +229,14 @@ fn hash_node(left: &str, right: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-impl MerkleNode {
-    /// Create a leaf node from a raw leaf value (applies the leaf prefix).
-    fn leaf(leaf_value: &str) -> Self {
-        Self {
-            hash: hash_leaf(leaf_value),
-        }
-    }
-
-    fn with_children(left: MerkleNode, right: MerkleNode) -> Self {
-        let hash = hash_node(&left.hash, &right.hash);
-        Self { hash }
-    }
+/// One level of the tree: the nodes all of whose leaves are there, except the
+/// oldest ones if they were dropped from memory.
+#[derive(Debug, Default)]
+struct Level {
+    /// Position in the level of the first node held in memory
+    first: usize,
+    /// Node hashes as hex strings
+    nodes: VecDeque<String>,
 }
 
 /// Merkle tree for efficient verification of audit log integrity.
@@ -258,7 +247,8 @@ impl MerkleNode {
 ///
 /// # Structure
 ///
-/// - `root`: The top node representing the entire tree
+/// - `len`: Number of leaves the root covers
+/// - `levels`: Complete nodes of each level, starting with the leaves
 /// - `leaves`: Ordered list of leaf hashes (audit event hashes)
 /// - `leaf_indices`: HashMap for O(1) hash lookup
 ///
@@ -274,10 +264,12 @@ impl MerkleNode {
 /// assert!(!tree.is_empty());
 /// ```
 pub struct MerkleTree {
-    /// Root node of the tree (None if empty)
-    root: Option<MerkleNode>,
-    /// Leaf hashes in insertion order
-    leaves: Vec<String>,
+    /// Number of leaves the root covers, including those dropped from memory
+    len: usize,
+    /// Complete nodes of each level, starting with the leaves
+    levels: Vec<Level>,
+    /// Leaf hashes held in memory, in insertion order
+    leaves: VecDeque<String>,
     /// Index mapping for O(1) hash lookup
     leaf_indices: HashMap<String, usize>,
 }
@@ -286,8 +278,9 @@ impl MerkleTree {
     /// Create a new empty Merkle tree
     pub fn new() -> Self {
         Self {
-            root: None,
-            leaves: Vec::new(),
+            len: 0,
+            levels: Vec::new(),
+            leaves: VecDeque::new(),
             leaf_indices: HashMap::new(),
         }
     }
@@ -295,39 +288,126 @@ impl MerkleTree {
     /// Create a Merkle tree from a list of hashes
     pub fn from_hashes(hashes: Vec<String>) -> Self {
         let mut tree = Self::new();
-        // Build leaf indices and leaves without rebuilding tree for each hash
-        for (idx, hash) in hashes.iter().enumerate() {
-            tree.leaf_indices.insert(hash.clone(), idx);
-            tree.leaves.push(hash.clone());
+        for hash in &hashes {
+            tree.update(hash);
         }
-        // Rebuild tree once after all leaves are added
-        tree.rebuild();
         tree
     }
 
-    /// Add a new hash to the tree (rebuilds the tree)
-    pub fn update(&mut self, hash: &str) {
-        self.leaf_indices
-            .insert(hash.to_string(), self.leaves.len());
-        self.leaves.push(hash.to_string());
-        self.rebuild();
+    /// Create a Merkle tree that goes on after `leaves` leaves it does not hold.
+    ///
+    /// `peaks` are the nodes that stand for those leaves, as returned by
+    /// [`peaks`](Self::peaks) when they were all the tree had.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MerkleError::InvalidPeaks` if the number of nodes does not fit
+    /// the number of leaves.
+    pub fn resume(leaves: u64, peaks: &[String]) -> Result<Self, MerkleError> {
+        let invalid = || MerkleError::InvalidPeaks {
+            leaves,
+            peaks: peaks.len(),
+        };
+        let len = usize::try_from(leaves).map_err(|_| invalid())?;
+        if peaks.len() != len.count_ones() as usize {
+            return Err(invalid());
+        }
+
+        let mut smallest_first = peaks.iter().rev();
+        let levels = (0..usize::BITS - len.leading_zeros())
+            .map(|height| {
+                let complete = len >> height;
+                let peak = (complete % 2 == 1).then(|| smallest_first.next()).flatten();
+                Level {
+                    first: complete - usize::from(peak.is_some()),
+                    nodes: peak.into_iter().cloned().collect(),
+                }
+            })
+            .collect();
+
+        Ok(Self {
+            len,
+            levels,
+            ..Self::new()
+        })
     }
 
-    /// Rebuilds the entire tree from leaves using bottom-up construction.
+    /// The nodes that stand for all leaves of the tree, largest subtree first.
     ///
-    /// # Algorithm
+    /// There is one for each power of two that the number of leaves is made of:
+    /// 13 leaves have one node over 8 leaves, one over 4 and one leaf.
+    pub fn peaks(&self) -> Vec<String> {
+        self.levels
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(height, _)| (self.len >> height) % 2 == 1)
+            .filter_map(|(_, level)| level.nodes.back().cloned())
+            .collect()
+    }
+
+    /// Add a new hash to the tree.
     ///
-    /// 1. Start with leaf nodes
-    /// 2. While more than one node exists:
-    ///    - Pair adjacent nodes
-    ///    - Combine each pair: SHA256(left || right)
-    ///    - If odd count, duplicate the last node
-    ///    - Move to next level
-    /// 3. Last remaining node becomes the root
+    /// Every second node of a level completes a node of the level above, so
+    /// this adds two nodes on average.
+    pub fn update(&mut self, hash: &str) {
+        self.leaf_indices.insert(hash.to_string(), self.len);
+        self.leaves.push_back(hash.to_string());
+        self.len += 1;
+
+        let mut node = hash_leaf(hash);
+        for height in 0.. {
+            if height == self.levels.len() {
+                self.levels.push(Level::default());
+            }
+            let nodes = &mut self.levels[height].nodes;
+            nodes.push_back(node);
+            if (self.len >> height) % 2 == 1 {
+                break;
+            }
+            node = hash_node(&nodes[nodes.len() - 2], &nodes[nodes.len() - 1]);
+        }
+    }
+
+    /// Drop the oldest leaves from memory until `keep` are left.
     ///
-    /// # Time Complexity
+    /// The root does not change: it still covers the dropped leaves. They can
+    /// no longer be looked up or proven.
+    pub fn forget_oldest(&mut self, keep: usize) {
+        while self.leaves.len() > keep {
+            let index = self.len - self.leaves.len();
+            if let Some(leaf) = self.leaves.pop_front() {
+                if self.leaf_indices.get(&leaf) == Some(&index) {
+                    self.leaf_indices.remove(&leaf);
+                }
+            }
+        }
+
+        let first_kept = self.len - self.leaves.len();
+        for (height, level) in self.levels.iter_mut().enumerate() {
+            // The proof of a kept leaf can need the node to the left of its own.
+            let first_needed = (first_kept >> height) & !1;
+            while level.first < first_needed && level.nodes.pop_front().is_some() {
+                level.first += 1;
+            }
+        }
+    }
+
+    /// Number of levels between the leaves and the root
+    fn height(&self) -> usize {
+        self.len.next_power_of_two().trailing_zeros() as usize
+    }
+
+    /// Number of nodes on a level, including a last one that still lacks leaves
+    fn width(&self, height: usize) -> usize {
+        self.len.div_ceil(1 << height)
+    }
+
+    /// Hash of one node, or `None` if it is not held in memory.
     ///
-    /// O(n) - processes each node exactly once during tree construction
+    /// Complete nodes are stored. A last node that still lacks leaves is
+    /// computed from its children; without a right one, the left is paired with
+    /// itself.
     ///
     /// # Example Tree Construction
     ///
@@ -338,49 +418,26 @@ impl MerkleTree {
     /// Level 2: [H(H(A,B),H(C,D)), H(H(E,E),H(E,E))]
     /// Level 3: [H(all)]  ← Root
     /// ```
-    fn rebuild(&mut self) {
-        if self.leaves.is_empty() {
-            self.root = None;
-            return;
+    fn node(&self, height: usize, index: usize) -> Option<String> {
+        let level = self.levels.get(height);
+        let stored = level.and_then(|l| l.nodes.get(index.checked_sub(l.first)?));
+        if let Some(hash) = stored {
+            return Some(hash.clone());
         }
 
-        let mut nodes: Vec<MerkleNode> = self
-            .leaves
-            .iter()
-            .map(|leaf_value| MerkleNode::leaf(leaf_value))
-            .collect();
-
-        // Build tree bottom-up
-        while nodes.len() > 1 {
-            let mut next_level = Vec::new();
-
-            for chunk in nodes.chunks(2) {
-                if chunk.len() == 2 {
-                    next_level.push(MerkleNode::with_children(
-                        chunk[0].clone(),
-                        chunk[1].clone(),
-                    ));
-                } else {
-                    // Odd number of nodes - duplicate the last one
-                    next_level.push(MerkleNode::with_children(
-                        chunk[0].clone(),
-                        chunk[0].clone(),
-                    ));
-                }
-            }
-
-            nodes = next_level;
-        }
-
-        self.root = Some(nodes.into_iter().next().unwrap());
+        let below = height.checked_sub(1)?;
+        let left = self.node(below, 2 * index)?;
+        let right = if 2 * index + 1 < self.width(below) {
+            self.node(below, 2 * index + 1)?
+        } else {
+            left.clone()
+        };
+        Some(hash_node(&left, &right))
     }
 
     /// Get the root hash of the tree
     pub fn get_root(&self) -> Result<String, MerkleError> {
-        self.root
-            .as_ref()
-            .map(|node| node.hash.clone())
-            .ok_or(MerkleError::EmptyTree)
+        self.node(self.height(), 0).ok_or(MerkleError::EmptyTree)
     }
 
     /// Verify that a hash is included in the tree
@@ -406,10 +463,6 @@ impl MerkleTree {
     ///
     /// Returns `MerkleError::HashNotFound` if the hash is not in the tree
     ///
-    /// # Time Complexity
-    ///
-    /// O(log n) - traverses from leaf to root
-    ///
     /// # Examples
     ///
     /// ```rust
@@ -432,59 +485,36 @@ impl MerkleTree {
     /// # }
     /// ```
     pub fn generate_proof(&self, hash: &str) -> Result<MerkleProof, MerkleError> {
-        let index = self
+        let mut index = *self
             .leaf_indices
             .get(hash)
             .ok_or(MerkleError::HashNotFound)?;
-
-        let mut proof = Vec::new();
-        let mut current_index = *index;
 
         // Build proof by traversing from leaf to root. The proof operates on
         // domain-separated leaf digests (SHA256(0x00 || leaf_value)), so the
         // sibling hashes recorded here are leaf/internal-node *digests*, never
         // raw leaf values. This prevents an internal-node hash from being
         // replayed as a leaf during verification.
-        let mut level_nodes: Vec<String> = self.leaves.iter().map(|v| hash_leaf(v)).collect();
-        let mut level_size = level_nodes.len();
-
-        while level_size > 1 {
-            let sibling_index = if current_index % 2 == 0 {
-                current_index + 1
+        let mut elements = Vec::new();
+        for height in 0..self.height() {
+            // A last node without a right sibling is paired with itself.
+            let sibling = if index ^ 1 < self.width(height) {
+                index ^ 1
             } else {
-                current_index - 1
+                index
             };
-
-            // Get sibling hash (duplicate if at end)
-            let sibling = if sibling_index < level_nodes.len() {
-                level_nodes[sibling_index].clone()
-            } else {
-                level_nodes[current_index].clone()
-            };
-
-            proof.push(ProofElement {
-                hash: sibling,
-                is_left: current_index % 2 != 0,
+            elements.push(ProofElement {
+                hash: self
+                    .node(height, sibling)
+                    .ok_or(MerkleError::HashNotFound)?,
+                is_left: index % 2 == 1,
             });
-
-            // Move to parent level
-            let mut next_level = Vec::new();
-            for chunk in level_nodes.chunks(2) {
-                if chunk.len() == 2 {
-                    next_level.push(hash_node(&chunk[0], &chunk[1]));
-                } else {
-                    next_level.push(hash_node(&chunk[0], &chunk[0]));
-                }
-            }
-
-            current_index /= 2;
-            level_nodes = next_level;
-            level_size = level_nodes.len();
+            index /= 2;
         }
 
         Ok(MerkleProof {
             leaf_hash: hash.to_string(),
-            elements: proof,
+            elements,
         })
     }
 
@@ -494,19 +524,19 @@ impl MerkleTree {
         Ok(proof.verify(&root))
     }
 
-    /// Get the number of leaves in the tree
+    /// Get the number of leaves the root covers
     pub fn len(&self) -> usize {
-        self.leaves.len()
+        self.len
     }
 
     /// Check if the tree is empty
     pub fn is_empty(&self) -> bool {
-        self.leaves.is_empty()
+        self.len == 0
     }
 
-    /// Get all leaf hashes
+    /// Get all leaf hashes held in memory
     pub fn get_leaves(&self) -> Vec<String> {
-        self.leaves.clone()
+        self.leaves.iter().cloned().collect()
     }
 }
 
@@ -630,6 +660,113 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(s.as_bytes());
         hex::encode(hasher.finalize())
+    }
+
+    /// The definition of the tree, spelled out: every level, up to the root.
+    fn level_by_level(leaves: &[String]) -> Vec<Vec<String>> {
+        let mut levels = vec![leaves
+            .iter()
+            .map(|leaf| hash_leaf(leaf))
+            .collect::<Vec<_>>()];
+        while levels[levels.len() - 1].len() > 1 {
+            let above = levels[levels.len() - 1]
+                .chunks(2)
+                .map(|pair| hash_node(&pair[0], pair.last().unwrap()))
+                .collect();
+            levels.push(above);
+        }
+        levels
+    }
+
+    fn assert_matches_definition(tree: &MerkleTree, leaves: &[String], first_held: usize) {
+        let mut levels = level_by_level(leaves);
+        let root = levels.pop().unwrap().remove(0);
+        assert_eq!(tree.len(), leaves.len());
+        assert_eq!(tree.get_leaves(), leaves[first_held..]);
+        assert_eq!(tree.get_root().unwrap(), root);
+
+        for (leaf_index, leaf) in leaves.iter().enumerate() {
+            assert_eq!(tree.verify_inclusion(leaf), leaf_index >= first_held);
+            let Ok(proof) = tree.generate_proof(leaf) else {
+                assert!(leaf_index < first_held);
+                continue;
+            };
+            assert!(leaf_index >= first_held);
+            assert!(proof.verify(&root));
+            assert_eq!(proof.elements.len(), levels.len());
+            for (height, element) in proof.elements.iter().enumerate() {
+                let index = leaf_index >> height;
+                let level = &levels[height];
+                assert_eq!(element.is_left, index % 2 == 1);
+                assert_eq!(&element.hash, level.get(index ^ 1).unwrap_or(&level[index]));
+            }
+        }
+    }
+
+    fn some_leaves(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|i| hash_string(&format!("data{i}")))
+            .collect()
+    }
+
+    #[test]
+    fn test_updates_match_definition() {
+        let leaves = some_leaves(70);
+        let mut tree = MerkleTree::new();
+        for count in 1..=leaves.len() {
+            tree.update(&leaves[count - 1]);
+            assert_matches_definition(&tree, &leaves[..count], 0);
+        }
+    }
+
+    #[test]
+    fn test_forgotten_leaves_still_count() {
+        let leaves = some_leaves(70);
+        for keep in [0, 1, 2, 3, 7, 16, 33] {
+            let mut tree = MerkleTree::new();
+            for count in 1..=leaves.len() {
+                tree.update(&leaves[count - 1]);
+                tree.forget_oldest(keep);
+                assert_matches_definition(&tree, &leaves[..count], count.saturating_sub(keep));
+            }
+            // The leaves and at most two nodes to spare on each level.
+            let held: usize = tree.levels.iter().map(|level| level.nodes.len()).sum();
+            assert!(held <= 2 * keep + 2 * tree.levels.len(), "{held} nodes");
+        }
+    }
+
+    #[test]
+    fn test_forgetting_a_leaf_keeps_a_later_one_with_the_same_hash() {
+        let mut tree = MerkleTree::from_hashes(vec!["a".into(), "b".into(), "a".into()]);
+        tree.forget_oldest(2);
+        assert!(tree.verify_inclusion("a"));
+        tree.forget_oldest(0);
+        assert!(!tree.verify_inclusion("a"));
+    }
+
+    #[test]
+    fn test_resume_from_peaks() {
+        let leaves = some_leaves(70);
+        for start in 0..=leaves.len() {
+            let peaks = MerkleTree::from_hashes(leaves[..start].to_vec()).peaks();
+            let mut tree = MerkleTree::resume(start as u64, &peaks).unwrap();
+            assert_eq!(tree.peaks(), peaks);
+            if start > 0 {
+                assert_matches_definition(&tree, &leaves[..start], start);
+            }
+            for count in start + 1..=leaves.len() {
+                tree.update(&leaves[count - 1]);
+                assert_matches_definition(&tree, &leaves[..count], start);
+            }
+        }
+    }
+
+    #[test]
+    fn test_resume_needs_one_peak_per_power_of_two() {
+        let peaks = MerkleTree::from_hashes(some_leaves(13)).peaks();
+        assert_eq!(peaks.len(), 3);
+        assert!(MerkleTree::resume(13, &peaks[1..]).is_err());
+        assert!(MerkleTree::resume(12, &peaks).is_err());
     }
 
     #[test]

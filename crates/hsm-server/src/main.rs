@@ -338,7 +338,7 @@ async fn main() -> Result<()> {
             },
             ..Default::default()
         })
-        .context("Failed to initialize audit logger")?,
+        .with_context(|| format!("Failed to open the audit log in {}", args.audit_dir))?,
     );
 
     // Create REST API state, wiring the authorization managers (RBAC,

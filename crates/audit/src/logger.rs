@@ -1,10 +1,10 @@
-use crate::checkpoint::{Checkpoint, CheckpointError};
+use crate::checkpoint::CheckpointError;
 use crate::event::{AuditEvent, AuditEventBuilder, EventType};
 use crate::hash_chain::{HashChain, HashChainError};
+use crate::ledger::{Ledger, EVENTS_IN_MEMORY};
 use crate::merkle_tree::MerkleTree;
 use crate::storage::{AuditStorage, StorageConfig, StorageError};
-use hsm_time::Timestamp;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -35,7 +35,8 @@ pub struct AuditConfig {
     /// Whether the logger is enabled
     pub enabled: bool,
 
-    /// Whether to rebuild Merkle tree on startup
+    /// Whether to read an existing log back on startup, refusing it if an event
+    /// was changed or removed. Only a new log can go without.
     pub rebuild_merkle_on_start: bool,
 
     /// Optional key for checkpoint integrity tags (HMAC-SHA256). When `None`,
@@ -59,117 +60,30 @@ impl Default for AuditConfig {
 
 /// Main audit logger combining hash chain, Merkle tree, and storage
 pub struct AuditLogger {
-    config: AuditConfig,
-    hash_chain: Arc<HashChain>,
-    merkle_tree: Arc<RwLock<MerkleTree>>,
-    storage: Arc<AuditStorage>,
-    log_mutex: Arc<Mutex<()>>,
+    enabled: bool,
+    ledger: Ledger,
 }
 
 impl AuditLogger {
     /// Create a new audit logger
     pub fn new(config: AuditConfig) -> Result<Self, AuditError> {
-        let storage = Arc::new(AuditStorage::new(config.storage.clone())?);
-        let hash_chain = Arc::new(HashChain::new());
-        let merkle_tree = Arc::new(RwLock::new(MerkleTree::new()));
-
-        let logger = Self {
-            config,
-            hash_chain,
-            merkle_tree,
-            storage,
-            log_mutex: Arc::new(Mutex::new(())),
-        };
-
-        // Rebuild state from existing logs if configured
-        if logger.config.rebuild_merkle_on_start {
-            logger.rebuild_from_storage()?;
-        }
-
-        Ok(logger)
-    }
-
-    /// Rebuild hash chain and Merkle tree from storage
-    fn rebuild_from_storage(&self) -> Result<(), AuditError> {
-        let events = self.storage.read_current_events()?;
-
-        for event in events {
-            // Add to hash chain (will verify sequence)
-            self.hash_chain.append(event.clone())?;
-
-            // Add to Merkle tree
-            self.merkle_tree.write().update(&event.current_hash);
-        }
-
-        // Tail-truncation guard: if a checkpoint exists, the rebuilt live tip
-        // must not be behind it. A tip behind the checkpoint means events
-        // committed by the checkpoint were deleted from the log; fail closed.
-        if let Some(checkpoint) = self.storage.read_checkpoint()? {
-            let live_seq = self.hash_chain.current_sequence();
-            let live_root = self.merkle_tree.read().get_root().ok();
-            checkpoint.verify_against_live(
-                live_seq,
-                live_root.as_deref(),
-                self.config.checkpoint_key.as_deref(),
-            )?;
-        }
-
-        Ok(())
+        Ok(Self {
+            enabled: config.enabled,
+            ledger: Ledger::open(
+                config.storage,
+                config.checkpoint_key,
+                config.rebuild_merkle_on_start,
+                EVENTS_IN_MEMORY,
+            )?,
+        })
     }
 
     /// Log an audit event
     pub fn log(&self, builder: AuditEventBuilder) -> Result<u64, AuditError> {
-        if !self.config.enabled {
+        if !self.enabled {
             return Err(AuditError::Disabled);
         }
-
-        // Lock to ensure atomic sequence generation and event creation
-        let _guard = self.log_mutex.lock();
-
-        // Get next sequence number
-        let sequence = self.hash_chain.current_sequence() + 1;
-
-        // Build event with sequence and prev_hash. The hash chain's `append`
-        // recomputes prev_hash/current_hash from its own state; because we are
-        // holding `log_mutex` the chain state cannot change between here and
-        // the append, so the event we persist is byte-identical to the one the
-        // chain will store.
-        let event = builder
-            .sequence(sequence)
-            .prev_hash(self.hash_chain.last_hash())
-            .timestamp(Timestamp::now())
-            .build()
-            .map_err(AuditError::EventBuild)?;
-
-        // Durability first: persist to storage BEFORE advancing any in-memory
-        // state. If the write fails we return the error without touching the
-        // hash chain or Merkle tree, so the in-memory sequence/last_hash do not
-        // advance and no persisted gap is created. A subsequent log attempt
-        // reuses the same sequence number.
-        self.storage.write_event(&event)?;
-
-        // Append to hash chain (advances sequence + last_hash) only after the
-        // durable write succeeded.
-        let hash = self.hash_chain.append(event)?;
-
-        // Update Merkle tree
-        let merkle_root = {
-            let mut tree = self.merkle_tree.write();
-            tree.update(&hash);
-            tree.get_root().ok()
-        };
-
-        // Persist a signed-root checkpoint committing to this sequence + root.
-        // This is what lets a later restart detect tail truncation. The event
-        // itself is already durable, so a checkpoint write failure does not
-        // lose the event; we surface the error so the caller knows the
-        // tamper-evidence commitment did not land.
-        if let Some(root) = merkle_root {
-            let checkpoint = Checkpoint::new(sequence, root, self.config.checkpoint_key.as_deref());
-            self.storage.write_checkpoint(&checkpoint)?;
-        }
-
-        Ok(sequence)
+        self.ledger.append(builder)
     }
 
     /// Log a successful operation
@@ -219,76 +133,72 @@ impl AuditLogger {
         self.log(builder)
     }
 
-    /// Verify the integrity of the audit chain
+    /// Verify the integrity of the events held in memory
     pub fn verify_integrity(&self) -> Result<(), AuditError> {
-        self.hash_chain.verify_all()?;
+        self.ledger.hash_chain.verify_all()?;
         Ok(())
     }
 
     /// Verify a range of events
     pub fn verify_range(&self, from: u64, to: u64) -> Result<(), AuditError> {
-        self.hash_chain.verify(from, to)?;
+        self.ledger.hash_chain.verify(from, to)?;
         Ok(())
     }
 
     /// Get the Merkle root hash
     pub fn get_merkle_root(&self) -> Result<String, AuditError> {
-        self.merkle_tree
-            .read()
-            .get_root()
-            .map_err(|_| AuditError::EventBuild("Merkle tree is empty"))
+        self.ledger.merkle_root()
     }
 
     /// Get an event by sequence number
     pub fn get_event(&self, sequence: u64) -> Result<AuditEvent, AuditError> {
-        Ok(self.hash_chain.get_event(sequence)?)
+        Ok(self.ledger.hash_chain.get_event(sequence)?)
     }
 
     /// Get events in a range
     pub fn get_events_range(&self, from: u64, to: u64) -> Result<Vec<AuditEvent>, AuditError> {
-        Ok(self.hash_chain.get_events_range(from, to)?)
+        Ok(self.ledger.hash_chain.get_events_range(from, to)?)
     }
 
     /// Get the current sequence number
     pub fn current_sequence(&self) -> u64 {
-        self.hash_chain.current_sequence()
+        self.ledger.hash_chain.current_sequence()
     }
 
-    /// Get the number of events logged
+    /// Get the number of events held in memory
     pub fn event_count(&self) -> usize {
-        self.hash_chain.len()
+        self.ledger.hash_chain.len()
     }
 
-    /// Flush buffered writes to storage
+    /// Sync the events to disk that are not there yet
     pub fn flush(&self) -> Result<(), AuditError> {
-        self.storage.flush()?;
+        self.ledger.storage.flush()?;
         Ok(())
     }
 
     /// Force a log rotation
     pub fn rotate(&self) -> Result<(), AuditError> {
-        self.storage.force_rotation()?;
-        Ok(())
+        self.ledger.rotate()
     }
 
     /// Get all events from storage (including rotated files)
     pub fn get_all_events_from_storage(&self) -> Result<Vec<AuditEvent>, AuditError> {
-        Ok(self.storage.read_all_events()?)
+        Ok(self.ledger.storage.read_all_events()?)
     }
 
     /// Get reference to hash chain for advanced operations
     pub fn hash_chain(&self) -> &Arc<HashChain> {
-        &self.hash_chain
+        &self.ledger.hash_chain
     }
 
     /// Get reference to Merkle tree for advanced operations
     pub fn merkle_tree(&self) -> &Arc<RwLock<MerkleTree>> {
-        &self.merkle_tree
+        &self.ledger.merkle_tree
     }
 
     /// Get reference to storage for advanced operations
     pub fn storage(&self) -> &Arc<AuditStorage> {
-        &self.storage
+        &self.ledger.storage
     }
 }
 

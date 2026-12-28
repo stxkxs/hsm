@@ -68,7 +68,7 @@ This attacker can read and change the files of the server, but not its memory.
 
 - Stored keys can't be read without the master key.
 - The server refuses to start with a damaged key file, unless its journal still has a good copy. It then repairs the file. It also refuses a key file that was moved to another namespace.
-- The audit log chains its entries with SHA-256, and a checkpoint records the last entry. When the server starts, it compares the two. This finds entries that were cut off at the end.
+- The audit log chains its entries with SHA-256, and a checkpoint holds a hash over all of them. The server reads the whole log when it starts, and does not start if entries were changed, removed or added. [audit-log.md](../audit-log.md) has the details.
 
 **Limits**
 
