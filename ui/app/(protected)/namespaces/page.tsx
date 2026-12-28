@@ -8,8 +8,6 @@ import { PageContainer } from "@/components/layout/page-container";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import {
   Table,
   TableBody,
@@ -33,6 +31,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { useAuth } from "@/context/auth-context";
 import { useToast } from "@/context/toast-context";
 import { hsmApi } from "@/lib/api";
 import { formatDate } from "@/lib/utils";
@@ -42,9 +41,10 @@ export default function NamespacesPage() {
   const [namespaces, setNamespaces] = useState<Namespace[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [createOpen, setCreateOpen] = useState(false);
-  const [name, setName] = useState("");
   const [isCreating, setIsCreating] = useState(false);
+  const { user } = useAuth();
   const { success, error } = useToast();
+  const name = user?.namespace;
 
   const fetchNamespaces = async () => {
     setIsLoading(true);
@@ -67,18 +67,11 @@ export default function NamespacesPage() {
   const handleCreate = async () => {
     if (!name) return;
 
-    // Validate name format
-    if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$/.test(name)) {
-      error("Invalid Name", "Namespace must be lowercase alphanumeric with optional hyphens");
-      return;
-    }
-
     setIsCreating(true);
     try {
       const response = await hsmApi.createNamespace(name);
       if (response.data) {
         success("Namespace Created", `Namespace "${name}" has been created`);
-        setName("");
         setCreateOpen(false);
         fetchNamespaces();
       } else if (response.error) {
@@ -120,6 +113,7 @@ export default function NamespacesPage() {
             variant="primary"
             icon={<Plus className="h-4 w-4" />}
             onClick={() => setCreateOpen(true)}
+            disabled={isLoading || !name || namespaces.some((ns) => ns.name === name)}
           >
             Create Namespace
           </Button>
@@ -217,24 +211,10 @@ export default function NamespacesPage() {
           <DialogHeader>
             <DialogTitle>Create Namespace</DialogTitle>
             <DialogDescription>
-              Create a new namespace to organize your keys
+              Your account belongs to the namespace &quot;{name}&quot;. It can hold keys without
+              this. Creating it adds it to the list.
             </DialogDescription>
           </DialogHeader>
-
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="name">Name</Label>
-              <Input
-                id="name"
-                placeholder="my-namespace"
-                value={name}
-                onChange={(e) => setName(e.target.value.toLowerCase())}
-              />
-              <p className="text-xs text-muted-foreground">
-                Lowercase alphanumeric with hyphens (e.g., my-namespace)
-              </p>
-            </div>
-          </div>
 
           <DialogFooter>
             <Button variant="ghost" onClick={() => setCreateOpen(false)}>

@@ -31,7 +31,7 @@ This document lists every way into the HSM and what limits it. [threat-model.md]
 | `POST /keys/{key_id}/verify` | `ViewMetadata` |
 | `POST /keys/{key_id}/encrypt`, `POST /keys/{key_id}/decrypt` | `Encrypt`, `Decrypt` |
 | `GET /audit` | `ViewAuditLogs` |
-| `/namespaces` | `ManageNamespaces` |
+| `/namespaces` | `ManageNamespaces`, for the client's own namespace |
 | `/webhooks` | `ManageWebhooks` |
 
 **Limits:** 1 MiB per request, 30 seconds per request, 1,000 connections, 10 seconds per TLS handshake, and the rate limits in the threat model.
