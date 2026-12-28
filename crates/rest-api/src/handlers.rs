@@ -1085,6 +1085,8 @@ pub async fn decrypt_data(
 /// Query parameters for audit log
 #[derive(Debug, Deserialize)]
 pub struct AuditLogQuery {
+    /// Namespace to read; the caller's own if absent
+    pub namespace: Option<String>,
     /// Start time filter (RFC 3339)
     pub start: Option<String>,
     /// End time filter (RFC 3339)
@@ -1101,9 +1103,11 @@ pub struct AuditLogQuery {
 
 /// Get audit log
 ///
-/// Requires the `ViewAuditLogs` permission (Admin or Auditor roles). Returns
-/// the tamper-evident events recorded by the [`AsyncAuditLogger`](hsm_audit::AsyncAuditLogger), filtered by
-/// the optional query parameters.
+/// Requires the `ViewAuditLogs` permission (Admin or Auditor roles). Searches
+/// the newest 100,000 tamper-evident events recorded by the
+/// [`AsyncAuditLogger`](hsm_audit::AsyncAuditLogger) and returns, oldest first,
+/// those of the caller's namespace that match the optional query parameters.
+/// Events before them are only in the log files.
 pub async fn get_audit_log(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
@@ -1115,8 +1119,10 @@ pub async fn get_audit_log(
         "Fetching audit log"
     );
 
-    // Authorization: only Auditor/Admin may read the audit trail.
+    // Authorization: only Auditor/Admin may read the audit trail, and only the
+    // part that belongs to their namespace.
     require_rbac(&state, &identity, Permission::ViewAuditLogs)?;
+    let namespace = resolve_namespace(&state, &identity, query.namespace.as_deref())?;
 
     // Without an attached logger there is nothing to read.
     let Some(audit) = state.audit.as_ref() else {
@@ -1127,55 +1133,39 @@ pub async fn get_audit_log(
         }));
     };
 
-    // Read the full recorded range, then filter. Sequences are 1-based.
-    let last = audit.current_sequence();
-    let mut events = if last == 0 {
-        Vec::new()
-    } else {
-        audit
-            .get_events_range(1, last)
-            .map_err(|e| ApiError::Internal(format!("audit read failed: {}", e)))?
-    };
-
-    // Apply optional filters.
-    if let Some(event_type) = query.event_type.as_deref() {
-        // Match against the serde snake_case representation of the event type.
-        events.retain(|e| {
-            serde_json::to_value(&e.event_type)
-                .ok()
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .map(|s| s == event_type)
-                .unwrap_or(false)
-        });
-    }
-    if let Some(actor) = query.actor.as_deref() {
-        events.retain(|e| e.client_id == actor);
-    }
-    if let Some(start) = query.start.as_deref() {
-        if let Ok(start_ts) = start.parse::<hsm_time::Timestamp>() {
-            events.retain(|e| e.timestamp >= start_ts);
-        }
-    }
-    if let Some(end) = query.end.as_deref() {
-        if let Ok(end_ts) = end.parse::<hsm_time::Timestamp>() {
-            events.retain(|e| e.timestamp <= end_ts);
-        }
-    }
-
-    let total = events.len() as u64;
+    // A time that is not valid RFC 3339 does not limit the result.
+    let parse = |time: &Option<String>| time.as_ref()?.parse::<hsm_time::Timestamp>().ok();
+    let (start, end) = (parse(&query.start), parse(&query.end));
 
     let limit = query.limit.unwrap_or(100) as usize;
-    let entries: Vec<AuditEntry> = events
-        .into_iter()
-        .take(limit)
-        .map(audit_event_to_entry)
-        .collect();
+    let (events, total) = audit.find_events(limit, |event| {
+        event.namespace == namespace
+            && query
+                .event_type
+                .as_ref()
+                .is_none_or(|event_type| event_type_name(&event.event_type) == *event_type)
+            && query
+                .actor
+                .as_ref()
+                .is_none_or(|actor| event.client_id == *actor)
+            && start.is_none_or(|start| event.timestamp >= start)
+            && end.is_none_or(|end| event.timestamp <= end)
+    });
+    let entries = events.into_iter().map(audit_event_to_entry).collect();
 
     Ok(Json(AuditLogResponse {
         entries,
-        total,
+        total: total as u64,
         next_cursor: None,
     }))
+}
+
+/// The name of an event type in requests and responses.
+fn event_type_name(event_type: &EventType) -> String {
+    serde_json::to_value(event_type)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Convert an `hsm_audit::AuditEvent` into the REST `AuditEntry` shape.
@@ -1187,15 +1177,10 @@ fn audit_event_to_entry(event: hsm_audit::AuditEvent) -> AuditEntry {
         OperationResult::Failure { reason } => ("failure".to_string(), Some(reason.clone())),
     };
 
-    let event_type = serde_json::to_value(&event.event_type)
-        .ok()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "unknown".to_string());
-
     AuditEntry {
         id: event.sequence.to_string(),
         timestamp: event.timestamp.to_rfc3339(),
-        event_type,
+        event_type: event_type_name(&event.event_type),
         actor: event.client_id,
         resource: event.key_id,
         action: event.operation,

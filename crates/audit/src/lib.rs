@@ -8,20 +8,28 @@
 //!
 //! - **Tamper-evident logging**: Uses hash chains to detect any modifications
 //! - **Merkle tree verification**: Efficient proof of inclusion for events
-//! - **High throughput**: Supports 10,000+ operations per second
+//! - **Durability**: An event is on disk when its logger returns
 //! - **Log rotation**: Automatic rotation based on file size
 //! - **Structured logging**: JSON format for easy parsing
-//! - **Integrity verification**: Built-in verification tools
+//! - **Integrity verification**: Of the whole log when it is opened, and with
+//!   built-in tools
 //!
 //! ## Quick Start
 //!
 //! ```rust
-//! use hsm_audit::{AuditLogger, AuditConfig, EventType};
+//! use hsm_audit::{AuditConfig, AuditLogger, EventType, StorageConfig};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! // Create a logger
-//! let config = AuditConfig::default();
-//! let logger = AuditLogger::new(config)?;
+//! # let dir = tempfile::tempdir()?;
+//! # let base_dir = dir.path().to_path_buf();
+//! // Open the log in `base_dir`, or start one there
+//! let logger = AuditLogger::new(AuditConfig {
+//!     storage: StorageConfig {
+//!         base_dir,
+//!         ..Default::default()
+//!     },
+//!     ..Default::default()
+//! })?;
 //!
 //! // Log an event
 //! logger.log_success(
@@ -53,6 +61,7 @@ pub mod async_logger;
 pub mod checkpoint;
 pub mod event;
 pub mod hash_chain;
+mod ledger;
 pub mod logger;
 pub mod merkle_tree;
 pub mod storage;
@@ -62,7 +71,7 @@ pub mod verifier;
 pub mod zk_integration;
 
 // Re-export main types for convenience
-pub use checkpoint::{Checkpoint, CheckpointError};
+pub use checkpoint::{Checkpoint, CheckpointError, LogPosition};
 pub use event::{AuditEvent, AuditEventBuilder, EventType, OperationResult};
 pub use hash_chain::{HashChain, HashChainError};
 pub use logger::{AuditConfig, AuditError, AuditLogger};

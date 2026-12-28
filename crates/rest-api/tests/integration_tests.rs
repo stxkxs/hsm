@@ -1785,6 +1785,32 @@ async fn test_user_cannot_read_audit_log_returns_403() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
+/// The entries of a namespace are for its own auditors and admins.
+#[tokio::test]
+async fn test_audit_log_shows_only_the_callers_namespace() {
+    let (state, _logger, _dir) = test_app_state_with_audit();
+    let nothing = serde_json::Value::Null;
+    let mut key_ids = Vec::new();
+    for namespace in ["tenant-a", "tenant-b"] {
+        let admin = create_test_session_in_ns(&state, "admin", vec![Role::Admin], namespace);
+        key_ids.push(generate_key_as(&state, &admin, namespace).await);
+    }
+
+    for role in [Role::Auditor, Role::Admin] {
+        let token = create_test_session_in_ns(&state, "reader", vec![role], "tenant-a");
+        for uri in ["/audit", "/audit?namespace=tenant-a"] {
+            let (status, log) = call(&state, &token, Method::GET, uri, nothing.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(log["total"], 1, "{uri}: {log}");
+            assert_eq!(log["entries"][0]["resource"], key_ids[0], "{uri}: {log}");
+        }
+
+        let uri = "/audit?namespace=tenant-b";
+        let (status, _) = call(&state, &token, Method::GET, uri, nothing.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+}
+
 /// (c continued) A failing audit write must fail the operation (fail-closed).
 /// We force this by shutting the logger's writer down before issuing a sign,
 /// so the channel send fails and the handler must surface an error rather than

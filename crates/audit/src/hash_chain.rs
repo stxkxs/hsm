@@ -137,7 +137,8 @@
 //! - **Append**: O(1) - constant time with lock acquisition
 //! - **Verify Range**: O(n) - linear in range size
 //! - **Get Event**: O(1) - direct indexing
-//! - **Memory**: O(n) - stores all events in memory
+//! - **Memory**: O(n) - stores events until they are dropped with
+//!   [`HashChain::forget_oldest`]
 //!
 //! ## Security Considerations
 //!
@@ -148,6 +149,8 @@
 
 use crate::event::AuditEvent;
 use parking_lot::RwLock;
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -188,8 +191,8 @@ pub enum HashChainError {
 /// assert!(chain.is_empty());
 /// ```
 pub struct HashChain {
-    /// Ordered list of audit events forming the chain
-    events: Arc<RwLock<Vec<AuditEvent>>>,
+    /// The chain's events held in memory, oldest first
+    events: Arc<RwLock<VecDeque<AuditEvent>>>,
     /// Hash of the most recent event in the chain
     last_hash: Arc<RwLock<String>>,
     /// Current sequence number (increments with each append)
@@ -212,10 +215,17 @@ impl HashChain {
     /// assert_eq!(chain.last_hash(), "0".repeat(64));
     /// ```
     pub fn new() -> Self {
+        Self::resume(0, "0".repeat(64))
+    }
+
+    /// Creates a chain that goes on after events it does not hold.
+    ///
+    /// The next event has the number `sequence + 1` and links to `last_hash`.
+    pub fn resume(sequence: u64, last_hash: String) -> Self {
         Self {
-            events: Arc::new(RwLock::new(Vec::new())),
-            last_hash: Arc::new(RwLock::new("0".repeat(64))),
-            sequence: Arc::new(RwLock::new(0)),
+            events: Arc::new(RwLock::new(VecDeque::new())),
+            last_hash: Arc::new(RwLock::new(last_hash)),
+            sequence: Arc::new(RwLock::new(sequence)),
         }
     }
 
@@ -295,11 +305,65 @@ impl HashChain {
 
         // Update state
         let hash = event.current_hash.clone();
-        events.push(event);
+        events.push_back(event);
         *last_hash = hash.clone();
         *seq = expected_seq;
 
         Ok(hash)
+    }
+
+    /// Appends an event that was logged before, for example one read from disk.
+    ///
+    /// Unlike [`append`](Self::append), this does not compute the event's hashes
+    /// but checks the ones it has. An event that was changed since it was logged
+    /// is refused.
+    ///
+    /// # Errors
+    ///
+    /// - `SequenceMismatch` - If the event is not the next one
+    /// - `VerificationFailed` - If the event does not link to the last one, or
+    ///   its hash does not match its contents
+    pub fn restore(&self, event: AuditEvent) -> Result<(), HashChainError> {
+        let mut seq = self.sequence.write();
+        let mut last_hash = self.last_hash.write();
+        let mut events = self.events.write();
+
+        let expected_seq = *seq + 1;
+        if event.sequence != expected_seq {
+            return Err(HashChainError::SequenceMismatch {
+                expected: expected_seq,
+                actual: event.sequence,
+            });
+        }
+        if event.prev_hash != *last_hash || !event.verify_hash() {
+            return Err(HashChainError::VerificationFailed(event.sequence));
+        }
+
+        last_hash.clone_from(&event.current_hash);
+        events.push_back(event);
+        *seq = expected_seq;
+
+        Ok(())
+    }
+
+    /// Drops the oldest events from memory until `keep` are left.
+    ///
+    /// The chain goes on as before, but the dropped events can no longer be
+    /// read from it or verified.
+    pub fn forget_oldest(&self, keep: usize) {
+        let mut events = self.events.write();
+        while events.len() > keep {
+            events.pop_front();
+        }
+    }
+
+    /// Positions in memory of the events `from` to `to` (inclusive), if all of
+    /// them are there.
+    fn positions(events: &VecDeque<AuditEvent>, from: u64, to: u64) -> Option<Range<usize>> {
+        let first = events.front()?.sequence;
+        let last = events.back()?.sequence;
+        (first <= from && from <= to && to <= last)
+            .then(|| (from - first) as usize..(to - first) as usize + 1)
     }
 
     /// Verifies the integrity of the chain from sequence `from` to `to` (inclusive).
@@ -316,7 +380,7 @@ impl HashChain {
     ///
     /// # Errors
     ///
-    /// - `InvalidRange` - If `from > to` or range is out of bounds
+    /// - `InvalidRange` - If `from > to` or the chain does not hold the range
     /// - `VerificationFailed` - If any event's hash is invalid or chain linkage is broken
     ///
     /// # Examples
@@ -350,19 +414,23 @@ impl HashChain {
     /// # }
     /// ```
     pub fn verify(&self, from: u64, to: u64) -> Result<(), HashChainError> {
-        if from > to {
-            return Err(HashChainError::InvalidRange { from, to });
-        }
-
         let events = self.events.read();
+        let positions =
+            Self::positions(&events, from, to).ok_or(HashChainError::InvalidRange { from, to })?;
+        Self::verify_positions(&events, positions)
+    }
 
-        // Check bounds
-        if from == 0 || to > events.len() as u64 {
-            return Err(HashChainError::InvalidRange { from, to });
-        }
+    /// Verify all events held in memory
+    pub fn verify_all(&self) -> Result<(), HashChainError> {
+        let events = self.events.read();
+        Self::verify_positions(&events, 0..events.len())
+    }
 
-        // Verify each event's hash
-        for i in ((from - 1) as usize)..(to as usize) {
+    fn verify_positions(
+        events: &VecDeque<AuditEvent>,
+        positions: Range<usize>,
+    ) -> Result<(), HashChainError> {
+        for i in positions {
             let event = &events[i];
 
             // Verify the event's own hash
@@ -370,7 +438,7 @@ impl HashChain {
                 return Err(HashChainError::VerificationFailed(event.sequence));
             }
 
-            // Verify chain linkage (except for first event)
+            // Verify chain linkage (except for the first event in memory)
             if i > 0 {
                 let prev_event = &events[i - 1];
                 if event.prev_hash != prev_event.current_hash {
@@ -382,58 +450,57 @@ impl HashChain {
         Ok(())
     }
 
-    /// Verify the entire chain
-    pub fn verify_all(&self) -> Result<(), HashChainError> {
-        let events = self.events.read();
-        let len = events.len() as u64;
-
-        if len == 0 {
-            return Ok(());
-        }
-
-        drop(events); // Release lock before calling verify
-        self.verify(1, len)
-    }
-
-    /// Get an event by sequence number
+    /// Get an event by sequence number, if it is held in memory
     pub fn get_event(&self, sequence: u64) -> Result<AuditEvent, HashChainError> {
         let events = self.events.read();
+        let positions = Self::positions(&events, sequence, sequence)
+            .ok_or(HashChainError::EventNotFound(sequence))?;
 
-        if sequence == 0 || sequence > events.len() as u64 {
-            return Err(HashChainError::EventNotFound(sequence));
-        }
-
-        Ok(events[(sequence - 1) as usize].clone())
+        Ok(events[positions.start].clone())
     }
 
-    /// Get all events in the chain
+    /// Get all events held in memory
     pub fn get_all_events(&self) -> Vec<AuditEvent> {
-        self.events.read().clone()
+        self.events.read().iter().cloned().collect()
     }
 
-    /// Get the number of events in the chain
+    /// Get the number of events held in memory
     pub fn len(&self) -> usize {
         self.events.read().len()
     }
 
-    /// Check if the chain is empty
+    /// Check if no events are held in memory
     pub fn is_empty(&self) -> bool {
         self.events.read().is_empty()
     }
 
-    /// Get events in a range (inclusive)
+    /// Get events in a range (inclusive), if all of them are held in memory
     pub fn get_events_range(&self, from: u64, to: u64) -> Result<Vec<AuditEvent>, HashChainError> {
-        if from > to {
-            return Err(HashChainError::InvalidRange { from, to });
-        }
-
         let events = self.events.read();
+        let positions =
+            Self::positions(&events, from, to).ok_or(HashChainError::InvalidRange { from, to })?;
 
-        if from == 0 || to > events.len() as u64 {
-            return Err(HashChainError::InvalidRange { from, to });
+        Ok(events.range(positions).cloned().collect())
+    }
+
+    /// Search the events held in memory.
+    ///
+    /// Returns the `limit` oldest events that match, and how many match in all.
+    pub fn find_events(
+        &self,
+        limit: usize,
+        matches: impl Fn(&AuditEvent) -> bool,
+    ) -> (Vec<AuditEvent>, usize) {
+        let events = self.events.read();
+        let mut found = Vec::new();
+        let mut total = 0;
+        for event in events.iter().filter(|event| matches(event)) {
+            if found.len() < limit {
+                found.push(event.clone());
+            }
+            total += 1;
         }
-
-        Ok(events[((from - 1) as usize)..(to as usize)].to_vec())
+        (found, total)
     }
 
     /// Clear all events (for testing purposes only)
@@ -586,6 +653,105 @@ mod tests {
         assert_eq!(events.len(), 5);
         assert_eq!(events[0].sequence, 3);
         assert_eq!(events[4].sequence, 7);
+    }
+
+    fn logged_events(count: u64) -> Vec<AuditEvent> {
+        let chain = HashChain::new();
+        for i in 1..=count {
+            chain.append(create_test_event(i)).unwrap();
+        }
+        chain.get_all_events()
+    }
+
+    #[test]
+    fn test_restore_keeps_hashes() {
+        let events = logged_events(5);
+
+        let whole = HashChain::new();
+        for event in &events {
+            whole.restore(event.clone()).unwrap();
+        }
+        assert_eq!(whole.last_hash(), events[4].current_hash);
+
+        let rest = HashChain::resume(3, events[2].current_hash.clone());
+        for event in &events[3..] {
+            rest.restore(event.clone()).unwrap();
+        }
+        assert_eq!(rest.current_sequence(), 5);
+        assert_eq!(rest.last_hash(), whole.last_hash());
+        rest.verify_all().unwrap();
+    }
+
+    #[test]
+    fn test_restore_refuses_changed_events() {
+        let events = logged_events(3);
+        let chain = HashChain::new();
+        chain.restore(events[0].clone()).unwrap();
+
+        let mut changed = events[1].clone();
+        changed.client_id = "somebody_else".to_string();
+        assert!(matches!(
+            chain.restore(changed.clone()),
+            Err(HashChainError::VerificationFailed(2))
+        ));
+
+        // A hash that matches the contents does not help without the link.
+        changed.prev_hash = "0".repeat(64);
+        changed.current_hash = changed.compute_hash();
+        assert!(matches!(
+            chain.restore(changed),
+            Err(HashChainError::VerificationFailed(2))
+        ));
+
+        assert!(matches!(
+            chain.restore(events[2].clone()),
+            Err(HashChainError::SequenceMismatch {
+                expected: 2,
+                actual: 3
+            })
+        ));
+
+        // A refused event leaves the chain as it was.
+        chain.restore(events[1].clone()).unwrap();
+        assert_eq!(chain.current_sequence(), 2);
+    }
+
+    #[test]
+    fn test_forget_oldest() {
+        let chain = HashChain::new();
+        for i in 1..=10 {
+            chain.append(create_test_event(i)).unwrap();
+            chain.forget_oldest(4);
+        }
+
+        assert_eq!(chain.current_sequence(), 10);
+        assert_eq!(chain.len(), 4);
+        assert_eq!(chain.get_event(7).unwrap().sequence, 7);
+        assert!(chain.get_event(6).is_err());
+        assert_eq!(chain.get_events_range(7, 10).unwrap().len(), 4);
+        assert!(chain.get_events_range(6, 10).is_err());
+        chain.verify_all().unwrap();
+        chain.verify(8, 9).unwrap();
+        assert!(chain.verify(1, 10).is_err());
+
+        chain.forget_oldest(0);
+        assert!(chain.is_empty());
+        chain.verify_all().unwrap();
+        chain.append(create_test_event(11)).unwrap();
+        chain.verify_all().unwrap();
+    }
+
+    #[test]
+    fn test_find_events() {
+        let chain = HashChain::new();
+        for i in 1..=10 {
+            chain.append(create_test_event(i)).unwrap();
+        }
+
+        let (found, total) = chain.find_events(2, |event| event.sequence % 3 == 0);
+        let found: Vec<u64> = found.iter().map(|event| event.sequence).collect();
+        assert_eq!(found, [3, 6]);
+        assert_eq!(total, 3);
     }
 
     #[test]

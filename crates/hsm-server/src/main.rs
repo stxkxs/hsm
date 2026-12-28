@@ -32,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use clap::Parser;
 use hsm_metrics::MetricsCollector;
 use prometheus::TextEncoder;
+use secrecy::SecretSlice;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -45,9 +46,14 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use hsm_audit::{AsyncAuditConfig, AsyncAuditLogger, StorageConfig as AuditStorageConfig};
 use hsm_auth::SessionManager;
 use hsm_backup::{recover_master_key, SerializableShare};
+use hsm_crypto_engine::kdf::hkdf;
 use hsm_key_manager::{DefaultKeyManager, KeyFilter, KeyManager};
 use hsm_rest_api::middleware::AppState;
 use hsm_storage::{EncryptedFileStorage, MasterKey, StorageBackend};
+
+/// Sets the key of the audit checkpoint apart from other keys that are derived
+/// from the master key. With another label, the server refuses existing logs.
+const AUDIT_KEY_LABEL: &[u8] = b"hsm-audit-checkpoint-key-v1";
 
 /// Shared state for the metrics/health server
 #[derive(Clone)]
@@ -108,6 +114,9 @@ struct Args {
     session_timeout: i64,
 
     /// Directory for tamper-evident audit logs.
+    ///
+    /// With `HSM_DATA_DIR`, the log is protected by a key that is derived from the
+    /// master key. The server then refuses a log that was written without it.
     #[arg(long, env = "HSM_AUDIT_DIR", default_value = "/data/hsm/audit")]
     audit_dir: String,
 
@@ -160,17 +169,15 @@ struct Args {
 /// Persistence requires a stable 32-byte master key (hex-encoded in
 /// `HSM_MASTER_KEY`) so previously written keys remain decryptable across
 /// restarts; it is a hard error to configure `HSM_DATA_DIR` without it.
-fn build_key_manager(args: &Args) -> Result<DefaultKeyManager> {
-    let Some(data_dir) = args.data_dir.as_deref() else {
+fn build_key_manager(args: &Args, master_key: Option<MasterKey>) -> Result<DefaultKeyManager> {
+    let (Some(data_dir), Some(master_key)) = (args.data_dir.as_deref(), master_key) else {
         warn!(
             "HSM_DATA_DIR is not set: using an in-memory key store. Generated keys \
-             will NOT survive a restart. Set HSM_DATA_DIR (and HSM_MASTER_KEY) to \
-             enable encrypted persistent storage."
+             will NOT survive a restart, and no key protects the audit log. Set \
+             HSM_DATA_DIR (and HSM_MASTER_KEY) to enable encrypted persistent storage."
         );
         return Ok(DefaultKeyManager::new());
     };
-
-    let master_key = load_master_key(args)?;
 
     let storage = EncryptedFileStorage::new(PathBuf::from(data_dir), master_key)
         .context("failed to initialize encrypted key storage")?;
@@ -256,6 +263,32 @@ fn reconstruct_master_key_from_shares(dir: &str) -> Result<MasterKey> {
         .map_err(|e| anyhow::anyhow!("reconstructed master key is invalid: {e}"))
 }
 
+/// Derive the key that protects the audit log from the master key.
+fn audit_checkpoint_key(master_key: &MasterKey) -> Result<SecretSlice<u8>> {
+    let key = hkdf::derive_key(master_key.as_bytes(), &[], AUDIT_KEY_LABEL, 32)
+        .context("failed to derive the key of the audit log")?;
+    Ok(key.into())
+}
+
+/// Open the tamper-evident audit log. This fails if someone changed the log or
+/// wrote it without the key.
+fn open_audit_log(dir: &str, checkpoint_key: Option<SecretSlice<u8>>) -> Result<AsyncAuditLogger> {
+    let log = AsyncAuditLogger::new(AsyncAuditConfig {
+        storage: AuditStorageConfig {
+            base_dir: dir.into(),
+            ..Default::default()
+        },
+        checkpoint_key,
+        ..Default::default()
+    })
+    .with_context(|| format!("Failed to open the audit log in {dir}"))?;
+    info!(
+        "The audit log in {dir} has {} entries",
+        log.current_sequence()
+    );
+    Ok(log)
+}
+
 /// Enforce secure-by-default transport.
 ///
 /// The crypto API must be served over TLS with mutual (client-certificate)
@@ -323,23 +356,21 @@ async fn main() -> Result<()> {
 
     // Initialize components
     let session_manager = Arc::new(SessionManager::new(args.session_timeout));
+    // The master key encrypts stored keys and protects the audit log. It is only
+    // there when HSM_DATA_DIR is configured.
+    let master_key = match args.data_dir {
+        Some(_) => Some(load_master_key(&args)?),
+        None => None,
+    };
+    let audit_key = master_key.as_ref().map(audit_checkpoint_key).transpose()?;
     // Key manager: encrypted-at-rest persistent storage when HSM_DATA_DIR is
     // configured (keys survive restart), in-memory otherwise.
-    let key_manager = Arc::new(build_key_manager(&args)?);
+    let key_manager = Arc::new(build_key_manager(&args, master_key)?);
 
     // Initialize the tamper-evident audit logger. Every mutating/crypto REST
     // operation records an event fail-closed before responding, and the
     // /audit endpoint reads from this same logger.
-    let audit_logger = Arc::new(
-        AsyncAuditLogger::new(AsyncAuditConfig {
-            storage: AuditStorageConfig {
-                base_dir: args.audit_dir.clone().into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .context("Failed to initialize audit logger")?,
-    );
+    let audit_logger = Arc::new(open_audit_log(&args.audit_dir, audit_key)?);
 
     // Create REST API state, wiring the authorization managers (RBAC,
     // namespaces, ACLs are constructed inside AppState) and the audit logger.
@@ -818,6 +849,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hsm_audit::EventType;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -888,6 +920,43 @@ mod tests {
             .expect("write");
         }
         assert!(reconstruct_master_key_from_shares(dir.path().to_str().unwrap()).is_err());
+    }
+
+    /// Anybody can compute the hashes of a log, but not the tag of its checkpoint.
+    #[tokio::test]
+    async fn audit_log_needs_the_key_it_was_written_with() {
+        let key = |byte| {
+            let master_key = MasterKey::from_bytes(vec![byte; 32]).expect("32 bytes");
+            audit_checkpoint_key(&master_key).expect("derive")
+        };
+        for (written_with, accepted) in [
+            (Some(key(0x11)), true),
+            (Some(key(0x22)), false),
+            (None, false),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = dir.path().to_str().expect("UTF-8 path");
+            let log = open_audit_log(dir, written_with).expect("new log");
+            log.log_success(EventType::Sign, "sign", "default", "client-1", None)
+                .await
+                .expect("log");
+            log.shutdown().await;
+
+            assert_eq!(open_audit_log(dir, Some(key(0x11))).is_ok(), accepted);
+        }
+    }
+
+    /// The server refuses its log when this key changes.
+    #[test]
+    fn audit_checkpoint_key_is_fixed() {
+        use secrecy::ExposeSecret;
+
+        let master_key = MasterKey::from_bytes(vec![0x11; 32]).expect("32 bytes");
+        let key = audit_checkpoint_key(&master_key).expect("derive");
+        assert_eq!(
+            hex::encode(key.expose_secret()),
+            "1365cb411a53aa1bb1cdaba2d718e2584a7cf335c7baecd3cc4dae1a101624fd"
+        );
     }
 
     /// Install a rustls crypto provider for the process if one isn't already

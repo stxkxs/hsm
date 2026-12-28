@@ -58,6 +58,9 @@ serde_json = { workspace = true }
 # Master-key decoding (HSM_MASTER_KEY is hex-encoded)
 hex = { workspace = true }
 
+# Keys in memory
+secrecy = { workspace = true }
+
 # CLI
 clap = { version = "4.6", features = ["derive", "env"] }
 

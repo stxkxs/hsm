@@ -63,6 +63,16 @@ spec:
               readOnly: true
             - name: hsm-data
               mountPath: /data/hsm
+          # The server answers nothing until it has read the whole audit log. That
+          # takes seconds, or minutes if the log is full and the node is busy. The
+          # other probes wait for it.
+          startupProbe:
+            httpGet:
+              path: /live
+              port: metrics
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
           # Liveness uses the shallow /live probe: only restart the pod if the
           # process/runtime is actually wedged, not when a backend dependency is
           # temporarily degraded (that is readiness' job).

@@ -40,7 +40,7 @@ This attacker can send any request and choose the next one by the answers to the
 2. The session token, which has to match and must not have expired.
 3. Limits of 100 requests per second for each client and 1,000 for each namespace.
 4. The role of the client (`crates/auth/src/rbac`).
-5. The namespace: a client can only use keys of its own.
+5. The namespace: a client can only use the keys and read the audit entries of its own.
 6. The access list of the key.
 7. The state of the key, its expiry, the number of operations left, and whether it may sign.
 8. An audit entry when a key is created, rotated, deleted or used to sign. It is written before the answer is sent, and the request fails if that is not possible.
@@ -68,11 +68,12 @@ This attacker can read and change the files of the server, but not its memory.
 
 - Stored keys can't be read without the master key.
 - The server refuses to start with a damaged key file, unless its journal still has a good copy. It then repairs the file. It also refuses a key file that was moved to another namespace.
-- The audit log chains its entries with SHA-256, and a checkpoint records the last entry. When the server starts, it compares the two. This finds entries that were cut off at the end.
+- The audit log chains its entries with SHA-256, and a checkpoint holds a hash over all of them. A key derived from the master key protects the checkpoint. The server reads the whole log when it starts, and does not start if entries were changed, removed or added. [audit-log.md](../audit-log.md) has the details.
 
 **Limits**
 
-- The chain and the checkpoint use no secret key, so someone who can write the whole directory can make both match again. To rule that out, send the log to a system that this attacker can't reach.
+- The server starts with an older copy of the whole audit directory, or with an empty one. To notice that, send the log to a system that this attacker can't reach.
+- Without `HSM_DATA_DIR` there is no master key. Someone who can write to the audit directory can then change the log and make the checkpoint match.
 - Names of namespaces and IDs of keys are visible as names of directories and files.
 - Before a key file is removed, it is overwritten with random bytes. The file system or the disk may still keep the old content.
 
