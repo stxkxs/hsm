@@ -16,7 +16,9 @@ When `audit.log` reaches 100 MB, which is about 260,000 entries, the server rena
 
 ## What the server checks when it starts
 
-It reads the whole log, which takes about ten seconds when all files are full. It does not start if
+It reads the whole log, which takes about ten seconds of CPU time when all files are full. Until then, it answers no request. The startup probe in [`statefulset.yaml`](../deploy/kubernetes/statefulset.yaml) allows five minutes for it.
+
+It does not start if
 
 - an entry was changed, removed, added or moved,
 - a file is missing, also when it is `checkpoint.json`, or
