@@ -140,7 +140,25 @@ pub struct CircuitBreaker {
     success_count: Arc<AtomicU64>,
     last_failure_time: Arc<RwLock<Option<Instant>>>,
     config: CircuitBreakerConfig,
+    /// Requests that are running now and were let through in half-open state
     half_open_requests: Arc<AtomicU64>,
+}
+
+/// Counts one request in [`CircuitBreaker::half_open_requests`] until it is dropped, which also
+/// happens if the request panics.
+struct HalfOpenRequest(Arc<AtomicU64>);
+
+impl HalfOpenRequest {
+    fn start(running: &Arc<AtomicU64>) -> Self {
+        running.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(running))
+    }
+}
+
+impl Drop for HalfOpenRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Configuration for circuit breaker behavior.
@@ -253,24 +271,41 @@ impl CircuitBreaker {
     where
         F: FnOnce() -> Result<T, E>,
     {
+        self.call_counting(f, |_| true)
+    }
+
+    /// Like [`call`](Self::call), but only inner errors for which `is_fault` returns true count as
+    /// failures.
+    ///
+    /// Any other error is the fault of the request and says nothing about the service, so it changes
+    /// nothing: it neither opens the circuit, nor resets the failure count, nor helps to close it.
+    pub fn call_counting<F, T, E>(
+        &self,
+        f: F,
+        is_fault: impl FnOnce(&E) -> bool,
+    ) -> Result<Result<T, E>, CircuitBreakerError>
+    where
+        F: FnOnce() -> Result<T, E>,
+    {
         // Check current state and potentially transition
-        self.check_state()?;
+        let _half_open_request = self.check_state()?;
 
         // Execute the call
         let result = f();
         match &result {
             Ok(_) => self.on_success(),
-            Err(_) => self.on_failure(),
+            Err(error) if is_fault(error) => self.on_failure(),
+            Err(_) => {}
         }
         Ok(result)
     }
 
     /// Check and update circuit breaker state
-    fn check_state(&self) -> Result<(), CircuitBreakerError> {
+    fn check_state(&self) -> Result<Option<HalfOpenRequest>, CircuitBreakerError> {
         let mut state = self.state.write();
 
         match *state {
-            CircuitState::Closed => Ok(()),
+            CircuitState::Closed => Ok(None),
 
             CircuitState::Open => {
                 // Check if timeout has elapsed
@@ -281,10 +316,7 @@ impl CircuitBreaker {
                         *state = CircuitState::HalfOpen;
                         self.success_count.store(0, Ordering::Relaxed);
                         self.failure_count.store(0, Ordering::Relaxed);
-                        self.half_open_requests.store(0, Ordering::Relaxed);
-                        drop(state);
-                        drop(last_failure);
-                        Ok(())
+                        Ok(Some(HalfOpenRequest::start(&self.half_open_requests)))
                     } else {
                         Err(CircuitBreakerError::CircuitOpen)
                     }
@@ -299,8 +331,7 @@ impl CircuitBreaker {
                 if current_requests >= self.config.half_open_max_requests as u64 {
                     Err(CircuitBreakerError::TooManyRequests)
                 } else {
-                    self.half_open_requests.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
+                    Ok(Some(HalfOpenRequest::start(&self.half_open_requests)))
                 }
             }
         }
@@ -317,7 +348,6 @@ impl CircuitBreaker {
             }
 
             CircuitState::HalfOpen => {
-                self.half_open_requests.fetch_sub(1, Ordering::Relaxed);
                 let successes = self.success_count.fetch_add(1, Ordering::Relaxed) + 1;
 
                 // Check if we should close the circuit
@@ -354,8 +384,6 @@ impl CircuitBreaker {
             }
 
             CircuitState::HalfOpen => {
-                self.half_open_requests.fetch_sub(1, Ordering::Relaxed);
-
                 // Any failure in half-open immediately opens the circuit
                 drop(state);
                 let mut state = self.state.write();
@@ -393,7 +421,6 @@ impl CircuitBreaker {
         self.failure_count.store(0, Ordering::Relaxed);
         self.success_count.store(0, Ordering::Relaxed);
         *self.last_failure_time.write() = None;
-        self.half_open_requests.store(0, Ordering::Relaxed);
     }
 }
 
@@ -520,18 +547,94 @@ mod tests {
         // Wait for timeout
         std::thread::sleep(Duration::from_millis(150));
 
-        // Successful calls to close circuit - need one more to transition from half-open to closed
+        // One after the other, so never more than `half_open_max_requests` at once
         for _ in 0..3 {
-            let _ = cb.call(|| -> Result<(), ()> { Ok(()) });
+            assert!(cb.call(|| -> Result<(), ()> { Ok(()) }).is_ok());
         }
 
-        // Should be closed now
-        let state = cb.state();
-        assert!(
-            state == CircuitState::Closed || state == CircuitState::HalfOpen,
-            "Expected Closed or HalfOpen, got {:?}",
-            state
-        );
+        assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn test_error_that_is_no_fault_changes_nothing() {
+        let cb = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 2,
+            success_threshold: 2,
+            timeout: Duration::ZERO,
+            half_open_max_requests: 1,
+        });
+        let succeed = || cb.call(|| -> Result<(), ()> { Ok(()) }).unwrap().unwrap();
+        let fail = || {
+            cb.call(|| -> Result<(), ()> { Err(()) })
+                .unwrap()
+                .unwrap_err()
+        };
+        let refuse = || {
+            for _ in 0..5 {
+                let refused = cb.call_counting(|| -> Result<(), ()> { Err(()) }, |_| false);
+                assert!(refused.unwrap().is_err());
+            }
+        };
+
+        // It does not open the circuit, and does not reset the failure count.
+        fail();
+        refuse();
+        assert_eq!(cb.state(), CircuitState::Closed);
+        fail();
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // It does not help to close the circuit, and does not open it again.
+        refuse();
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        succeed();
+        refuse();
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        succeed();
+        assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    /// Returns a circuit breaker that tests recovery with up to two requests at once.
+    fn half_open_breaker() -> CircuitBreaker {
+        let cb = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 2,
+            timeout: Duration::ZERO,
+            half_open_max_requests: 2,
+        });
+        let _ = cb.call(|| -> Result<(), ()> { Err(()) });
+        cb
+    }
+
+    #[test]
+    fn test_half_open_limit_counts_running_requests() {
+        let cb = half_open_breaker();
+
+        let innermost = cb.call(|| -> Result<_, ()> {
+            let second = cb.call(|| -> Result<_, ()> {
+                assert_eq!(cb.state(), CircuitState::HalfOpen);
+                Ok(cb.call(|| -> Result<(), ()> { Ok(()) }))
+            });
+            Ok(second.expect("second request at once").unwrap())
+        });
+
+        let third = innermost.expect("first request").unwrap();
+        assert!(matches!(third, Err(CircuitBreakerError::TooManyRequests)));
+        assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn test_half_open_request_that_panics_makes_room_for_others() {
+        let cb = half_open_breaker();
+
+        for _ in 0..5 {
+            let panicking = || cb.call(|| -> Result<(), ()> { panic!("as expected") });
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(panicking)).is_err());
+        }
+
+        for _ in 0..2 {
+            assert!(cb.call(|| -> Result<(), ()> { Ok(()) }).is_ok());
+        }
+        assert_eq!(cb.state(), CircuitState::Closed);
     }
 
     #[test]

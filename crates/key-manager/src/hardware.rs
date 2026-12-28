@@ -66,7 +66,7 @@ use crate::{
 use async_trait::async_trait;
 use hsm_crypto_engine::{CryptoEngine, DefaultCryptoEngine};
 use hsm_hardware_backend::HardwareBackend;
-use hsm_storage::HardwareStorageBackend;
+use hsm_storage::{HardwareStorageBackend, StorageError};
 use hsm_time::Timestamp;
 use std::sync::Arc;
 
@@ -81,6 +81,14 @@ pub struct HardwareKeyManager {
     /// calls the crypto-engine functions directly. Mirrors `DefaultKeyManager`.
     #[allow(dead_code)]
     crypto_engine: Arc<dyn CryptoEngine>,
+}
+
+/// Keeps an unknown namespace apart from a fault of the storage.
+fn storage_error(error: StorageError) -> Error {
+    match error {
+        StorageError::NamespaceNotFound(namespace) => Error::NamespaceNotFound(namespace),
+        error => Error::StorageError(error.to_string()),
+    }
 }
 
 impl HardwareKeyManager {
@@ -197,26 +205,22 @@ impl HardwareKeyManager {
         self.storage
             .store_key_async(&storage_key_id, &key_bytes, &spec.namespace)
             .await
-            .map_err(|e| Error::StorageError(e.to_string()))?;
+            .map_err(storage_error)?;
 
         Ok(key_id)
     }
 
-    /// Get a key by ID (async version)
-    pub async fn get_key_async(&self, key_id: &KeyId, namespace: &str) -> Result<Arc<Key>> {
-        // Load key from hardware storage (unsealed by TEE)
+    /// Load a key from hardware storage (unsealed by TEE), whatever its state
+    async fn load_key(&self, key_id: &KeyId, namespace: &str) -> Result<Key> {
         let storage_key_id = hsm_storage::KeyId::new(key_id.as_string());
 
         let key_bytes = self
             .storage
             .load_key_async(&storage_key_id, namespace)
             .await
-            .map_err(|e| {
-                if e.to_string().contains("not found") {
-                    Error::KeyNotFound(*key_id)
-                } else {
-                    Error::StorageError(e.to_string())
-                }
+            .map_err(|e| match e {
+                StorageError::KeyNotFound(_) => Error::KeyNotFound(*key_id),
+                e => storage_error(e),
             })?;
 
         // Deserialize key
@@ -231,8 +235,35 @@ impl HardwareKeyManager {
             });
         }
 
+        Ok(key)
+    }
+
+    /// Get a key by ID (async version)
+    pub async fn get_key_async(&self, key_id: &KeyId, namespace: &str) -> Result<Arc<Key>> {
+        let key = self.load_key(key_id, namespace).await?;
+
         // Verify key can be used
         if !key.can_use() {
+            return Err(Error::KeyNotUsable(*key_id));
+        }
+
+        if key.has_reached_max_operations() {
+            return Err(Error::MaxOperationsReached(*key_id));
+        }
+
+        Ok(Arc::new(key))
+    }
+
+    /// Get a key by ID, only to decrypt or verify (async version). See
+    /// [`KeyManager::get_key_to_decrypt_or_verify`].
+    pub async fn get_key_to_decrypt_or_verify_async(
+        &self,
+        key_id: &KeyId,
+        namespace: &str,
+    ) -> Result<Arc<Key>> {
+        let key = self.load_key(key_id, namespace).await?;
+
+        if !key.can_decrypt_or_verify() {
             return Err(Error::KeyNotUsable(*key_id));
         }
 
@@ -279,7 +310,7 @@ impl HardwareKeyManager {
             .storage
             .list_keys_async(namespace)
             .await
-            .map_err(|e| Error::StorageError(e.to_string()))?;
+            .map_err(storage_error)?;
 
         let mut metadata_list = Vec::new();
 
@@ -369,15 +400,7 @@ impl HardwareKeyManager {
         state: KeyState,
     ) -> Result<()> {
         let storage_key_id = hsm_storage::KeyId::new(key_id.as_string());
-
-        let key_bytes = self
-            .storage
-            .load_key_async(&storage_key_id, namespace)
-            .await
-            .map_err(|e| Error::StorageError(e.to_string()))?;
-
-        let mut key: Key = postcard::from_bytes(&key_bytes)
-            .map_err(|e| Error::StorageError(format!("Failed to deserialize key: {}", e)))?;
+        let mut key = self.load_key(key_id, namespace).await?;
 
         key.state = state;
 
@@ -411,15 +434,7 @@ impl HardwareKeyManager {
     /// Increment operation counter (async)
     pub async fn increment_operations_async(&self, key_id: &KeyId, namespace: &str) -> Result<()> {
         let storage_key_id = hsm_storage::KeyId::new(key_id.as_string());
-
-        let key_bytes = self
-            .storage
-            .load_key_async(&storage_key_id, namespace)
-            .await
-            .map_err(|e| Error::StorageError(e.to_string()))?;
-
-        let mut key: Key = postcard::from_bytes(&key_bytes)
-            .map_err(|e| Error::StorageError(format!("Failed to deserialize key: {}", e)))?;
+        let mut key = self.load_key(key_id, namespace).await?;
 
         key.increment_operations();
 
@@ -442,6 +457,11 @@ impl HardwareKeyManager {
 pub trait AsyncKeyManager: Send + Sync {
     async fn generate_key_async(&self, spec: KeySpec) -> Result<KeyId>;
     async fn get_key_async(&self, key_id: &KeyId, namespace: &str) -> Result<Arc<Key>>;
+    async fn get_key_to_decrypt_or_verify_async(
+        &self,
+        key_id: &KeyId,
+        namespace: &str,
+    ) -> Result<Arc<Key>>;
     async fn get_metadata_async(&self, key_id: &KeyId, namespace: &str) -> Result<KeyMetadata>;
     async fn list_keys_async(&self, namespace: &str, filter: KeyFilter)
         -> Result<Vec<KeyMetadata>>;
@@ -472,8 +492,17 @@ impl AsyncKeyManager for HardwareKeyManager {
         self.get_key_async(key_id, namespace).await
     }
 
+    async fn get_key_to_decrypt_or_verify_async(
+        &self,
+        key_id: &KeyId,
+        namespace: &str,
+    ) -> Result<Arc<Key>> {
+        self.get_key_to_decrypt_or_verify_async(key_id, namespace)
+            .await
+    }
+
     async fn get_metadata_async(&self, key_id: &KeyId, namespace: &str) -> Result<KeyMetadata> {
-        let key = self.get_key_async(key_id, namespace).await?;
+        let key = self.load_key(key_id, namespace).await?;
         Ok(KeyMetadata::from_key(&key))
     }
 
@@ -535,8 +564,13 @@ impl KeyManager for HardwareKeyManager {
         tokio::runtime::Handle::current().block_on(self.get_key_async(key_id, namespace))
     }
 
+    fn get_key_to_decrypt_or_verify(&self, key_id: &KeyId, namespace: &str) -> Result<Arc<Key>> {
+        tokio::runtime::Handle::current()
+            .block_on(self.get_key_to_decrypt_or_verify_async(key_id, namespace))
+    }
+
     fn get_metadata(&self, key_id: &KeyId, namespace: &str) -> Result<KeyMetadata> {
-        let key = self.get_key(key_id, namespace)?;
+        let key = tokio::runtime::Handle::current().block_on(self.load_key(key_id, namespace))?;
         Ok(KeyMetadata::from_key(&key))
     }
 

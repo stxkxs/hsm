@@ -112,7 +112,7 @@ pub enum KeyState {
     Pending,
     /// Key is active and can be used
     Active,
-    /// Key is deactivated but not deleted
+    /// Key can decrypt and verify, but not encrypt or sign. This is the old key after a rotation
     Deactivated,
     /// Key is compromised and should not be used
     Compromised,
@@ -122,8 +122,9 @@ pub enum KeyState {
 
 /// Key usage policy
 ///
-/// `KeyManager::get_key` refuses a key that has expired or reached `max_operations`. It cannot know
-/// what the key is wanted for, so its callers check the `can_*` limits before they use the key.
+/// `KeyManager::get_key` and `KeyManager::get_key_to_decrypt_or_verify` refuse a key that has expired
+/// or reached `max_operations`. They cannot know what the key is wanted for, so their callers check the
+/// `can_*` limits before they use the key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyUsagePolicy {
     /// Can be used for signing
@@ -195,8 +196,14 @@ pub struct Key {
 }
 
 impl Key {
+    /// Whether the state and the expiry time allow every use of the key.
     pub fn can_use(&self) -> bool {
         self.state == KeyState::Active && !self.is_expired()
+    }
+
+    /// Whether the state and the expiry time allow decrypting and verifying with the key.
+    pub fn can_decrypt_or_verify(&self) -> bool {
+        matches!(self.state, KeyState::Active | KeyState::Deactivated) && !self.is_expired()
     }
 
     pub fn is_expired(&self) -> bool {

@@ -73,6 +73,9 @@
 //! - `timeout`: Time before attempting recovery (default: 60s)
 //! - `half_open_max_requests`: Concurrent requests in half-open state (default: 1)
 //!
+//! Only faults of the key manager count as failures. Requests that it refuses do not, for example
+//! because the key is deleted, expired or used up.
+//!
 //! See [`circuit_breaker`] module for details.
 //!
 //! # Security Features
@@ -105,7 +108,7 @@
 //! All inputs are validated before processing (see [`validation`] module):
 //!
 //! - **Key ID size**: Max 256 bytes (prevents memory exhaustion)
-//! - **Namespace size**: Max 256 bytes, alphanumeric + hyphens/underscores only
+//! - **Namespace size**: Max 255 bytes, alphanumeric + hyphens/underscores only
 //! - **Message size**: Max 10MB (prevents DoS via large messages)
 //! - **Batch size**: Max 1000 items (prevents unbounded processing)
 //! - **Metadata**: Max 100 entries, 256-byte keys, 1KB values
@@ -235,7 +238,7 @@
 //! // Validate key ID (max 256 bytes)
 //! validate_key_id(b"my-key-123")?;
 //!
-//! // Validate namespace (alphanumeric + hyphens/underscores, max 256 bytes)
+//! // Validate namespace (alphanumeric + hyphens/underscores, max 255 bytes)
 //! validate_namespace("production-keys")?;
 //!
 //! // Validate data size for signing (max 10MB)

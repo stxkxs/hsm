@@ -25,6 +25,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tonic::{Request, Response, Status};
 use tracing::info;
 
+/// The breaker around the key manager tolerates transient failures (10 consecutive errors) and
+/// recovers quickly (30s), so backend hiccups don't cascade into request floods.
+const KEY_MANAGER_BREAKER: CircuitBreakerConfig = CircuitBreakerConfig {
+    failure_threshold: 10,
+    success_threshold: 2,
+    timeout: Duration::from_secs(30),
+    half_open_max_requests: 2,
+};
+
 pub struct SimpleHsmHandler {
     metrics: MetricsCollector,
     key_manager: Arc<dyn KeyManager>,
@@ -46,35 +55,20 @@ impl SimpleHsmHandler {
         Self {
             metrics: MetricsCollector::new(),
             key_manager,
-            key_manager_breaker: Arc::new(CircuitBreaker::new(CircuitBreakerConfig {
-                failure_threshold: 10,
-                success_threshold: 2,
-                timeout: Duration::from_secs(30),
-                half_open_max_requests: 2,
-            })),
+            key_manager_breaker: Arc::new(CircuitBreaker::new(KEY_MANAGER_BREAKER)),
         }
     }
 
     /// Run a key-manager operation through the circuit breaker.
     ///
-    /// Returns `Status::unavailable` when the breaker is open or saturated, otherwise
-    /// propagates the inner Result. The breaker is configured to tolerate transient
-    /// failures (10 consecutive errors) and recover quickly (30s) so backend hiccups
-    /// don't cascade into request floods.
+    /// Returns `Status::unavailable` when the breaker is open and `Status::resource_exhausted` when
+    /// it is saturated, otherwise propagates the inner Result.
     fn run_km<F, T>(&self, op: F) -> std::result::Result<T, Status>
     where
         F: FnOnce() -> std::result::Result<T, KeyManagerError>,
     {
-        // Refusing an expired or inactive key is not a failure of the key manager. If it counted as
-        // one, a client that keeps using such a key would open the breaker for every other client.
-        let op = || match op() {
-            Err(refusal @ KeyManagerError::KeyNotUsable(_)) => Ok(Err(refusal)),
-            result => result.map(Ok),
-        };
-        match self.key_manager_breaker.call(op) {
-            Ok(result) => result
-                .flatten()
-                .map_err(|e| Status::from(ApiError::from(e))),
+        match self.key_manager_breaker.call_counting(op, is_backend_fault) {
+            Ok(result) => result.map_err(|e| Status::from(ApiError::from(e))),
             Err(CircuitBreakerError::CircuitOpen) => Err(Status::unavailable(
                 "key-manager unavailable (circuit breaker open); retry after backoff",
             )),
@@ -182,12 +176,12 @@ impl SimpleHsmHandler {
         // Get key metadata
         let km_metadata = self.run_km(|| self.key_manager.get_metadata(&key_id, &req.namespace))?;
 
-        // Get public key material (best-effort; deactivated keys may not allow get_key).
+        // Get public key material (best-effort; expired and used-up keys don't allow it).
         // Skip the breaker here: this is a best-effort lookup and we don't want a transient
         // failure to count against the breaker's threshold since we'd return an empty key anyway.
         let public_key = self
             .key_manager
-            .get_key(&key_id, &req.namespace)
+            .get_key_to_decrypt_or_verify(&key_id, &req.namespace)
             .ok()
             .and_then(|k| k.public_material.clone())
             .unwrap_or_default();
@@ -390,7 +384,10 @@ impl SimpleHsmHandler {
             .map_err(|_| Status::invalid_argument("Invalid key ID format"))?;
 
         // Get the key
-        let key = self.run_km(|| self.key_manager.get_key(&key_id, &req.namespace))?;
+        let key = self.run_km(|| {
+            self.key_manager
+                .get_key_to_decrypt_or_verify(&key_id, &req.namespace)
+        })?;
 
         // Get public key material
         let public_key = key.public_material.as_ref().ok_or_else(|| {
@@ -493,7 +490,10 @@ impl SimpleHsmHandler {
             .map_err(|_| Status::invalid_argument("Invalid key ID format"))?;
 
         // Get the key
-        let key = self.run_km(|| self.key_manager.get_key(&key_id, &req.namespace))?;
+        let key = self.run_km(|| {
+            self.key_manager
+                .get_key_to_decrypt_or_verify(&key_id, &req.namespace)
+        })?;
 
         // Get key material for decryption
         let key_material = key
@@ -695,6 +695,29 @@ impl SimpleHsmHandler {
 // ============================================================================
 // Helper functions
 // ============================================================================
+
+/// Whether an error means that the key manager is failing, and not that it refused the request.
+///
+/// Only a fault may count for the circuit breaker. If a refusal did, a client that keeps asking for a
+/// deleted key would open the breaker for every other client.
+fn is_backend_fault(error: &KeyManagerError) -> bool {
+    match error {
+        KeyManagerError::KeyNotFound(_)
+        | KeyManagerError::KeyAlreadyExists(_)
+        | KeyManagerError::NamespaceNotFound(_)
+        | KeyManagerError::NamespaceViolation { .. }
+        | KeyManagerError::KeyNotUsable(_)
+        | KeyManagerError::MaxOperationsReached(_)
+        | KeyManagerError::UnsupportedKeyType(_)
+        | KeyManagerError::InvalidKeyData(_)
+        | KeyManagerError::NotImplemented(_) => false,
+        KeyManagerError::KeyGenerationFailed(_)
+        | KeyManagerError::CryptoEngine(_)
+        | KeyManagerError::StorageError(_)
+        | KeyManagerError::HardwareNotAvailable
+        | KeyManagerError::HardwareError(_) => true,
+    }
+}
 
 /// Get current timestamp as seconds since UNIX epoch.
 fn now_timestamp() -> i64 {
@@ -1559,6 +1582,278 @@ mod tests {
             assert!(sign_with(&handler, &encrypts).is_err());
         }
         assert!(sign_with(&handler, &signs).is_ok());
+    }
+
+    fn rotate(handler: &SimpleHsmHandler, key_id: &str) -> String {
+        let response = handler.rotate_key(Request::new(RotateKeyRequest {
+            key_id: key_id.to_string(),
+            namespace: "test-ns".to_string(),
+        }));
+        response.expect("rotate").into_inner().new_key_id
+    }
+
+    fn verify_request(key_id: &str, signature: &[u8]) -> VerifyRequest {
+        VerifyRequest {
+            key_id: key_id.as_bytes().to_vec(),
+            namespace: "test-ns".to_string(),
+            data: b"message".to_vec(),
+            signature: signature.to_vec(),
+            algorithm: String::new(),
+        }
+    }
+
+    fn decrypt_request(key_id: &str, encrypted: &EncryptResponse) -> DecryptRequest {
+        DecryptRequest {
+            key_id: key_id.as_bytes().to_vec(),
+            namespace: "test-ns".to_string(),
+            ciphertext: encrypted.ciphertext.clone(),
+            nonce: encrypted.nonce.clone(),
+            associated_data: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_rotated_key_still_decrypts_and_verifies() {
+        let handler = SimpleHsmHandler::new();
+        let created = generate_with_expiry(&handler, 0).expect("generate");
+        let first = created.key_id;
+        let signed = sign_with(&handler, &first).expect("sign").into_inner();
+        let encrypted = handler.encrypt(Request::new(message_to_encrypt(&first)));
+        let encrypted = encrypted.expect("encrypt").into_inner();
+
+        // The key stays readable after a second rotation, when it is no longer the previous version.
+        let second = rotate(&handler, &first);
+        let current = rotate(&handler, &second);
+
+        let decrypt = decrypt_request(&first, &encrypted);
+        let decrypted = handler.decrypt(Request::new(decrypt.clone()));
+        assert_eq!(
+            decrypted.expect("decrypt").into_inner().plaintext,
+            b"message"
+        );
+        let batch = handler.batch_decrypt(Request::new(BatchDecryptRequest {
+            requests: vec![decrypt],
+            parallel: false,
+        }));
+        let batch = batch.expect("batch decrypt").into_inner();
+        assert_eq!(batch.responses[0].plaintext, b"message");
+
+        let verify = verify_request(&first, &signed.signature);
+        let verified = handler.verify(Request::new(verify.clone()));
+        assert!(verified.expect("verify").into_inner().valid);
+        let batch = handler.batch_verify(Request::new(BatchVerifyRequest {
+            requests: vec![verify],
+            parallel: false,
+        }));
+        assert!(batch.expect("batch verify").into_inner().responses[0].valid);
+
+        let shown = handler.get_key(Request::new(GetKeyRequest {
+            key_id: first.clone(),
+            namespace: "test-ns".to_string(),
+        }));
+        let shown = shown.expect("get").into_inner();
+        assert_eq!(shown.public_key, created.public_key);
+        assert_eq!(
+            shown.metadata.unwrap().state(),
+            crate::proto::hsm::KeyState::Inactive
+        );
+
+        // Only the current version signs and encrypts.
+        for (key_id, expected) in [
+            (&first, Some(tonic::Code::PermissionDenied)),
+            (&second, Some(tonic::Code::PermissionDenied)),
+            (&current, None),
+        ] {
+            let sign = sign_with(&handler, key_id).err();
+            assert_eq!(sign.map(|status| status.code()), expected);
+            let encrypt = handler.encrypt(Request::new(message_to_encrypt(key_id)));
+            assert_eq!(encrypt.err().map(|status| status.code()), expected);
+        }
+    }
+
+    #[test]
+    fn test_usage_limits_hold_for_every_version_of_a_key() {
+        let key_manager = Arc::new(DefaultKeyManager::new());
+        let handler = SimpleHsmHandler::with_key_manager(key_manager.clone());
+
+        for (usages, may_sign, may_encrypt) in [
+            (&[KeyUsage::Sign][..], true, false),
+            (&[KeyUsage::Encrypt], false, true),
+            (&[KeyUsage::Decrypt], false, false),
+        ] {
+            let old = key_with_usages(&key_manager, usages);
+            let new = rotate(&handler, &old);
+            for (key_id, may_sign, may_encrypt) in
+                [(&old, false, false), (&new, may_sign, may_encrypt)]
+            {
+                let sign = sign_with(&handler, key_id).err();
+                let encrypt = handler.encrypt(Request::new(message_to_encrypt(key_id)));
+                for (allowed, refusal) in [(may_sign, sign), (may_encrypt, encrypt.err())] {
+                    let expected = (!allowed).then_some(tonic::Code::PermissionDenied);
+                    assert_eq!(refusal.map(|status| status.code()), expected, "{usages:?}");
+                }
+            }
+        }
+    }
+
+    fn generate_with_max_uses(handler: &SimpleHsmHandler, max_uses: i64) -> String {
+        let response = handler.generate_key(Request::new(GenerateKeyRequest {
+            namespace: "test-ns".to_string(),
+            key_type: 5, // ED25519
+            policy: Some(KeyUsagePolicy {
+                max_uses,
+                ..Default::default()
+            }),
+            metadata: HashMap::new(),
+        }));
+        response.expect("generate").into_inner().key_id
+    }
+
+    #[test]
+    fn test_max_uses_holds_for_every_version_of_a_key() {
+        let handler = SimpleHsmHandler::new();
+        let used_up = Some(tonic::Code::PermissionDenied);
+
+        let old = generate_with_max_uses(&handler, 3);
+        let encrypted = handler.encrypt(Request::new(message_to_encrypt(&old)));
+        let encrypted = encrypted.expect("encrypt").into_inner();
+        let decrypt = || {
+            let response = handler.decrypt(Request::new(decrypt_request(&old, &encrypted)));
+            response.err().map(|status| status.code())
+        };
+
+        // The old key keeps the uses that it has left, and gets no new ones.
+        let new = rotate(&handler, &old);
+        assert_eq!([decrypt(), decrypt(), decrypt()], [None, None, used_up]);
+        rotate(&handler, &old);
+        assert_eq!(decrypt(), used_up);
+
+        // The new key has the same limit.
+        for expected in [None, None, None, used_up] {
+            let sign = sign_with(&handler, &new).err();
+            assert_eq!(sign.map(|status| status.code()), expected);
+        }
+    }
+
+    /// Sends a request 20 times that is refused with `code`, then uses another key. Ten failures in a
+    /// row open the circuit breaker.
+    fn assert_refused_without_blocking<T>(
+        handler: &SimpleHsmHandler,
+        code: tonic::Code,
+        request: impl Fn() -> std::result::Result<T, Status>,
+    ) {
+        for _ in 0..20 {
+            assert_eq!(request().err().map(|status| status.code()), Some(code));
+        }
+        let usable = generate_with_expiry(handler, 0).expect("generate").key_id;
+        assert!(sign_with(handler, &usable).is_ok());
+    }
+
+    #[test]
+    fn test_deleted_key_does_not_block_other_keys() {
+        let handler = SimpleHsmHandler::new();
+        let deleted = generate_with_expiry(&handler, 0).expect("generate").key_id;
+        let delete = || {
+            handler.delete_key(Request::new(DeleteKeyRequest {
+                key_id: deleted.clone(),
+                namespace: "test-ns".to_string(),
+            }))
+        };
+        assert!(delete().is_ok());
+
+        let not_found = tonic::Code::NotFound;
+        assert_refused_without_blocking(&handler, not_found, || sign_with(&handler, &deleted));
+        assert_refused_without_blocking(&handler, not_found, delete);
+    }
+
+    #[test]
+    fn test_used_up_key_does_not_block_other_keys() {
+        let handler = SimpleHsmHandler::new();
+        let used_up = generate_with_max_uses(&handler, 1);
+        assert!(sign_with(&handler, &used_up).is_ok());
+
+        let refused = tonic::Code::PermissionDenied;
+        assert_refused_without_blocking(&handler, refused, || sign_with(&handler, &used_up));
+    }
+
+    #[test]
+    fn test_unsupported_key_type_does_not_block_other_keys() {
+        let handler = SimpleHsmHandler::new();
+        let request = GenerateKeyRequest {
+            namespace: "test-ns".to_string(),
+            key_type: 6, // AES_256, which the key manager cannot generate
+            policy: None,
+            metadata: HashMap::new(),
+        };
+
+        assert_refused_without_blocking(&handler, tonic::Code::InvalidArgument, || {
+            handler.generate_key(Request::new(request.clone()))
+        });
+    }
+
+    fn handler_with_storage(directory: &std::path::Path) -> SimpleHsmHandler {
+        use hsm_storage::{EncryptedFileStorage, MasterKey};
+
+        let master_key = MasterKey::from_bytes(vec![7; 32]).expect("master key");
+        let storage = EncryptedFileStorage::new(directory.to_path_buf(), master_key);
+        let storage = Arc::new(std::sync::Mutex::new(storage.expect("storage")));
+        SimpleHsmHandler::with_key_manager(Arc::new(DefaultKeyManager::with_storage(storage)))
+    }
+
+    #[test]
+    fn test_long_namespace_does_not_block_other_keys() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let handler = handler_with_storage(directory.path());
+        let request = |length| GenerateKeyRequest {
+            namespace: "n".repeat(length),
+            key_type: 5, // ED25519
+            policy: None,
+            metadata: HashMap::new(),
+        };
+
+        let longest = crate::validation::MAX_NAMESPACE_SIZE;
+        assert!(handler.generate_key(Request::new(request(longest))).is_ok());
+        assert_refused_without_blocking(&handler, tonic::Code::InvalidArgument, || {
+            handler.generate_key(Request::new(request(longest + 1)))
+        });
+    }
+
+    #[test]
+    fn test_storage_failure_blocks_requests_until_it_is_over() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut handler = handler_with_storage(directory.path());
+        let timeout = Duration::from_millis(500);
+        handler.key_manager_breaker = Arc::new(CircuitBreaker::new(CircuitBreakerConfig {
+            timeout,
+            ..KEY_MANAGER_BREAKER
+        }));
+        let usable = generate_with_expiry(&handler, 0).expect("generate").key_id;
+        let unknown = KeyId::new().to_string();
+
+        // Keys cannot be written while a file is in the place of their directory.
+        let keys = directory.path().join("namespaces");
+        let moved = directory.path().join("moved");
+        std::fs::rename(&keys, &moved).expect("move the keys away");
+        std::fs::write(&keys, b"").expect("put a file there");
+        for _ in 0..10 {
+            // A request that is refused does not hide the failure.
+            let refused = sign_with(&handler, &unknown).expect_err("refused");
+            assert_eq!(refused.code(), tonic::Code::NotFound);
+            let failed = generate_with_expiry(&handler, 0).expect_err("cannot be stored");
+            assert_eq!(failed.code(), tonic::Code::Internal);
+        }
+        for key_id in [&usable, &unknown] {
+            let blocked = sign_with(&handler, key_id).expect_err("blocked");
+            assert_eq!(blocked.code(), tonic::Code::Unavailable);
+        }
+
+        std::fs::remove_file(&keys).expect("remove the file");
+        std::fs::rename(&moved, &keys).expect("move the keys back");
+        std::thread::sleep(timeout);
+        for _ in 0..5 {
+            assert!(generate_with_expiry(&handler, 0).is_ok());
+            assert!(sign_with(&handler, &usable).is_ok());
+        }
     }
 
     #[test]

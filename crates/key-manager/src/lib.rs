@@ -71,7 +71,9 @@
 //! ## Use Cases
 //!
 //! - **Scheduled Rotation**: Rotate keys on a fixed schedule (e.g., every 90 days)
-//! - **Compromise Recovery**: Rotate immediately if key may be compromised
+//! - **Compromise Recovery**: Rotate immediately if key may be compromised. Decrypt the data of the
+//!   old key, then set it to [`KeyState::Compromised`]: a key that is only deactivated still verifies
+//!   signatures, forged ones included
 //! - **Compliance**: Meet regulatory requirements for key rotation
 //! - **Cryptoperiod Limits**: Limit amount of data encrypted with a single key
 //!
@@ -151,9 +153,11 @@
 //! // Rotate the key (creates new version, deactivates old)
 //! let new_key_id = manager.rotate_key(&old_key_id, "production")?;
 //!
-//! // Old key is now deactivated but can still verify old signatures
-//! let old_key = manager.get_key(&old_key_id, "production")?;
-//! // ^ This will fail because deactivated keys cannot be used
+//! // Old key is now deactivated and cannot be used for new signatures
+//! assert!(manager.get_key(&old_key_id, "production").is_err());
+//!
+//! // It can still verify old signatures
+//! let old_key = manager.get_key_to_decrypt_or_verify(&old_key_id, "production")?;
 //!
 //! // New key is active and should be used for new signatures
 //! let new_key = manager.get_key(&new_key_id, "production")?;
@@ -230,6 +234,13 @@ pub trait KeyManager: Send + Sync {
     /// Get a key by ID (for cryptographic operations). The caller checks that the key's policy
     /// allows the operation.
     fn get_key(&self, key_id: &KeyId, namespace: &str) -> Result<Arc<Key>>;
+
+    /// Get a key by ID, only to decrypt data or verify signatures that already exist. Never encrypt
+    /// or sign with the result.
+    ///
+    /// Unlike [`get_key`](Self::get_key), this also returns a deactivated key, so that data stays
+    /// readable after a rotation. Expiry and `max_operations` apply as in `get_key`.
+    fn get_key_to_decrypt_or_verify(&self, key_id: &KeyId, namespace: &str) -> Result<Arc<Key>>;
 
     /// Get key metadata (without key material)
     fn get_metadata(&self, key_id: &KeyId, namespace: &str) -> Result<KeyMetadata>;
@@ -500,6 +511,20 @@ impl KeyManager for DefaultKeyManager {
         Ok(key)
     }
 
+    fn get_key_to_decrypt_or_verify(&self, key_id: &KeyId, namespace: &str) -> Result<Arc<Key>> {
+        let key = self.store.get(namespace, key_id)?;
+
+        if !key.can_decrypt_or_verify() {
+            return Err(Error::KeyNotUsable(*key_id));
+        }
+
+        if key.has_reached_max_operations() {
+            return Err(Error::MaxOperationsReached(*key_id));
+        }
+
+        Ok(key)
+    }
+
     fn get_metadata(&self, key_id: &KeyId, namespace: &str) -> Result<KeyMetadata> {
         let key = self.store.get(namespace, key_id)?;
         Ok(KeyMetadata::from_key(&key))
@@ -560,8 +585,14 @@ impl KeyManager for DefaultKeyManager {
         // its version/previous_version link has been set.
         self.persist_existing(namespace, &new_key_id)?;
 
-        // Deactivate old key (update_state writes the new state through to storage)
-        self.update_state(key_id, namespace, KeyState::Deactivated)?;
+        // Deactivate old key. A compromised or destroyed key keeps its state: it must not decrypt or
+        // verify, which a deactivated key can.
+        self.store.update(namespace, key_id, |key| {
+            if matches!(key.state, KeyState::Pending | KeyState::Active) {
+                key.state = KeyState::Deactivated;
+            }
+        })?;
+        self.persist_existing(namespace, key_id)?;
 
         Ok(new_key_id)
     }
@@ -989,6 +1020,43 @@ mod tests {
         let loaded = manager.hydrate().expect("hydrate");
         assert_eq!(loaded, 0, "a deleted key must not be recovered on restart");
         assert!(manager.get_key(&key_id, "prod").is_err());
+    }
+
+    /// The old key of a rotation is stored with its key material, so data that it
+    /// protects stays readable after a restart too.
+    #[test]
+    fn test_rotated_key_stays_readable_after_restart() {
+        use hsm_storage::{EncryptedFileStorage, MasterKey};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let start = || {
+            let master_key = MasterKey::from_bytes(vec![0x33u8; 32]).expect("master key");
+            let storage = EncryptedFileStorage::new(dir.path().to_path_buf(), master_key);
+            let storage = Arc::new(Mutex::new(storage.expect("storage")));
+            let manager = DefaultKeyManager::with_storage(storage);
+            (manager.hydrate().expect("hydrate"), manager)
+        };
+
+        let (_, manager) = start();
+        let old_key_id = manager
+            .generate_key(ed25519_spec("prod"))
+            .expect("generate");
+        let before = manager.get_key(&old_key_id, "prod").expect("usable");
+        manager.rotate_key(&old_key_id, "prod").expect("rotate");
+        drop(manager);
+
+        let (loaded, manager) = start();
+        assert_eq!(loaded, 2);
+        assert!(matches!(
+            manager.get_key(&old_key_id, "prod"),
+            Err(Error::KeyNotUsable(_))
+        ));
+        let after = manager.get_key_to_decrypt_or_verify(&old_key_id, "prod");
+        let after = after.expect("readable");
+        assert_eq!(after.state, KeyState::Deactivated);
+        assert_eq!(after.public_material, before.public_material);
+        let private = |key: &Key| key.private_material.as_ref().unwrap().as_bytes().to_vec();
+        assert!(private(&after) == private(&before), "same private key");
     }
 
     /// `hydrate` reads back what `persist_key` wrote, possibly long before, so
