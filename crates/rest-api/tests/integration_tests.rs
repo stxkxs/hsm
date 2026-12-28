@@ -1662,7 +1662,7 @@ async fn test_sign_produces_persisted_audit_record_readable_via_audit_endpoint()
     );
 }
 
-/// Send a JSON request and return the status and the JSON answer.
+/// Send a JSON request and return the status and the JSON answer, null if it is empty.
 async fn call(
     state: &AppState,
     token: &str,
@@ -1678,7 +1678,12 @@ async fn call(
         .body(Body::from(body.to_string()))
         .unwrap();
     let response = create_router(state.clone()).oneshot(request).await.unwrap();
-    (response.status(), body_to_json(response.into_body()).await)
+    let status = response.status();
+    let text = body_to_string(response.into_body()).await;
+    if text.is_empty() {
+        return (status, serde_json::Value::Null);
+    }
+    (status, serde_json::from_str(&text).expect("JSON answer"))
 }
 
 async fn generate_key_for(state: &AppState, token: &str, purpose: &str) -> String {
@@ -1819,4 +1824,111 @@ async fn test_audit_write_failure_fails_the_operation() {
         StatusCode::INTERNAL_SERVER_ERROR,
         "a sign must fail-closed when its audit record cannot be written"
     );
+}
+
+/// A webhook belongs to the namespace of whoever registered it.
+#[tokio::test]
+async fn test_admin_manages_only_webhooks_of_its_own_namespace() {
+    let state = test_app_state();
+    let nothing = serde_json::Value::Null;
+    let admin_a = create_test_session_in_ns(&state, "admin", vec![Role::Admin], "tenant-a");
+    let admin_b = create_test_session_in_ns(&state, "admin", vec![Role::Admin], "tenant-b");
+    let webhook = serde_json::json!({
+        "url": "https://example.com/hook",
+        "events": ["key.created"],
+        "secret": "a-secret-of-tenant-b",
+    });
+    let (status, created) =
+        call(&state, &admin_b, Method::POST, "/webhooks", webhook.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let uri = format!("/webhooks/{}", created["id"].as_str().unwrap());
+
+    let (status, list) = call(&state, &admin_a, Method::GET, "/webhooks", nothing.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list, serde_json::json!([]));
+    for (method, uri) in [
+        (Method::GET, uri.clone()),
+        (Method::PUT, uri.clone()),
+        (Method::POST, format!("{uri}/test")),
+        (Method::DELETE, uri.clone()),
+    ] {
+        let (status, _) = call(&state, &admin_a, method.clone(), &uri, webhook.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+
+    let (_, list) = call(&state, &admin_b, Method::GET, "/webhooks", nothing.clone()).await;
+    assert_eq!(list, serde_json::json!([created]));
+    let (status, _) = call(&state, &admin_b, Method::DELETE, &uri, nothing).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// The server must not send requests to its own network for an admin.
+#[tokio::test]
+async fn test_webhook_needs_a_public_address_and_a_long_secret() {
+    let state = test_app_state();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let webhook = |url: &str, secret: &str| serde_json::json!({ "url": url, "events": ["key.created"], "secret": secret });
+    let good = webhook("https://example.com/hook", "0123456789abcdef");
+    let (status, created) = call(&state, &admin, Method::POST, "/webhooks", good).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let uri = format!("/webhooks/{}", created["id"].as_str().unwrap());
+
+    for bad in [
+        webhook("http://example.com/hook", "0123456789abcdef"),
+        webhook("https://169.254.169.254/latest", "0123456789abcdef"),
+        webhook("https://[::1]:8443/keys", "0123456789abcdef"),
+        webhook("https://localhost./hook", "0123456789abcdef"),
+        webhook("https://example.com/hook", "0123456789abcde"),
+    ] {
+        let (status, _) = call(&state, &admin, Method::POST, "/webhooks", bad.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "create {bad}");
+        let (status, _) = call(&state, &admin, Method::PUT, &uri, bad.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "update {bad}");
+    }
+
+    let nothing = serde_json::Value::Null;
+    let (_, list) = call(&state, &admin, Method::GET, "/webhooks", nothing).await;
+    assert_eq!(list, serde_json::json!([created]));
+}
+
+/// The address is checked again when the server is about to connect.
+#[tokio::test]
+async fn test_webhook_delivery_does_not_reach_an_internal_address() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let state = test_app_state();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let webhook = serde_json::json!({
+        "url": "https://example.com/hook",
+        "events": ["key.created"],
+        "secret": "0123456789abcdef",
+    });
+    let (status, created) = call(&state, &admin, Method::POST, "/webhooks", webhook).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["id"].as_str().unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    for url in [
+        format!("http://127.0.0.1:{port}/hook"),
+        format!("https://127.0.0.1:{port}/hook"),
+        format!("https://[::ffff:127.0.0.1]:{port}/hook"),
+        format!("https://localhost:{port}/hook"),
+    ] {
+        state.webhooks.update(id, |w| w.config.url = url.clone());
+        let uri = format!("/webhooks/{id}/test");
+        let nothing = serde_json::Value::Null;
+        let (status, answer) = call(&state, &admin, Method::POST, &uri, nothing).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer, serde_json::json!({ "success": false }));
+        assert_eq!(connections.load(Ordering::SeqCst), 0, "{url}");
+    }
 }

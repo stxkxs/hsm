@@ -35,6 +35,9 @@ pub struct Webhook {
     pub failure_count: u64,
     /// Owner/creator
     pub owner: String,
+    /// The only namespace whose events are sent, or all if there is none
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 impl Webhook {
@@ -52,7 +55,14 @@ impl Webhook {
             success_count: 0,
             failure_count: 0,
             owner: owner.to_string(),
+            namespace: None,
         }
+    }
+
+    /// Limit the webhook to one namespace
+    pub fn with_namespace(mut self, namespace: &str) -> Self {
+        self.namespace = Some(namespace.to_string());
+        self
     }
 
     /// Set description
@@ -145,6 +155,15 @@ impl WebhookRegistry {
             .collect()
     }
 
+    /// List webhooks of one namespace
+    pub fn list_by_namespace(&self, namespace: &str) -> Vec<Webhook> {
+        self.webhooks
+            .iter()
+            .filter(|w| w.namespace.as_deref() == Some(namespace))
+            .map(|w| w.clone())
+            .collect()
+    }
+
     /// Get enabled webhooks matching an event
     pub fn get_matching(
         &self,
@@ -153,6 +172,7 @@ impl WebhookRegistry {
     ) -> Vec<Webhook> {
         self.webhooks
             .iter()
+            .filter(|w| w.namespace.as_deref().is_none_or(|own| own == namespace))
             .filter(|w| w.config.enabled && w.filter.matches(event_type, namespace))
             .map(|w| w.clone())
             .collect()
@@ -253,6 +273,25 @@ mod tests {
         let deleted = registry.delete(&id);
         assert!(deleted.is_some());
         assert!(registry.get(&id).is_none());
+    }
+
+    #[test]
+    fn test_webhook_of_a_namespace_gets_only_its_events() {
+        let registry = WebhookRegistry::new();
+        let config = WebhookConfig::new("https://example.com/webhook", "secret_key_12345678");
+        registry.register(Webhook::new("a", config.clone(), "admin").with_namespace("tenant-a"));
+        registry.register(Webhook::new("all", config, "admin"));
+        let matching = |namespace| -> Vec<String> {
+            let found = registry.get_matching(crate::WebhookEventType::KeyCreated, namespace);
+            let mut names: Vec<_> = found.into_iter().map(|w| w.name).collect();
+            names.sort();
+            names
+        };
+
+        assert_eq!(matching("tenant-a"), ["a", "all"]);
+        assert_eq!(matching("tenant-b"), ["all"]);
+        assert_eq!(registry.list_by_namespace("tenant-a").len(), 1);
+        assert!(registry.list_by_namespace("tenant-b").is_empty());
     }
 
     #[test]

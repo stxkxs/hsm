@@ -1322,8 +1322,9 @@ pub async fn delete_namespace(
 // ============================================================================
 // Webhook management handlers
 //
-// All webhook routes require the privileged ManageWebhooks permission. The
-// signing secret is never returned; responses expose only a SHA-256 digest.
+// All webhook routes require the privileged ManageWebhooks permission, and reach
+// only webhooks of the caller's own namespace. The signing secret is never
+// returned; responses expose only a SHA-256 digest.
 // ============================================================================
 
 /// SHA-256 hex digest of a webhook signing secret (so the secret is never
@@ -1373,23 +1374,36 @@ fn webhook_response(w: &Webhook) -> WebhookResponse {
     }
 }
 
-/// `GET /webhooks` — list all registered webhooks.
+/// Find a webhook of the caller's namespace. One of another namespace counts as
+/// not found.
+fn find_webhook(state: &AppState, identity: &ClientIdentity, id: &str) -> Result<Webhook> {
+    let namespace = resolve_namespace(state, identity, None)?;
+    state
+        .webhooks
+        .get(id)
+        .filter(|w| w.namespace.as_deref() == Some(namespace.as_str()))
+        .ok_or_else(|| ApiError::NotFound(format!("webhook {} not found", id)))
+}
+
+/// `GET /webhooks` — list the webhooks of the caller's namespace.
 pub async fn list_webhooks(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
 ) -> Result<Json<Vec<WebhookResponse>>> {
     require_rbac(&state, &identity, Permission::ManageWebhooks)?;
-    let out = state.webhooks.list().iter().map(webhook_response).collect();
-    Ok(Json(out))
+    let namespace = resolve_namespace(&state, &identity, None)?;
+    let webhooks = state.webhooks.list_by_namespace(&namespace);
+    Ok(Json(webhooks.iter().map(webhook_response).collect()))
 }
 
-/// `POST /webhooks` — register a new webhook.
+/// `POST /webhooks` — register a new webhook for the caller's namespace.
 pub async fn create_webhook(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
     Json(req): Json<WebhookCreateRequest>,
 ) -> Result<(StatusCode, Json<WebhookResponse>)> {
     require_rbac(&state, &identity, Permission::ManageWebhooks)?;
+    let namespace = resolve_namespace(&state, &identity, None)?;
     if req.url.trim().is_empty() {
         return Err(ApiError::BadRequest("webhook url is required".to_string()));
     }
@@ -1400,7 +1414,10 @@ pub async fn create_webhook(
         .ok_or_else(|| ApiError::BadRequest("webhook secret is required".to_string()))?;
     let filter = events_to_filter(&req.events)?;
     let config = WebhookConfig::new(&req.url, secret);
-    let webhook = Webhook::new(&req.url, config, &identity.common_name).with_filter(filter);
+    config.validate().map_err(ApiError::BadRequest)?;
+    let webhook = Webhook::new(&req.url, config, &identity.common_name)
+        .with_namespace(&namespace)
+        .with_filter(filter);
     let stored = webhook.clone();
     state.webhooks.register(webhook);
     audit_success(
@@ -1422,10 +1439,7 @@ pub async fn get_webhook(
     Path(id): Path<String>,
 ) -> Result<Json<WebhookResponse>> {
     require_rbac(&state, &identity, Permission::ManageWebhooks)?;
-    let webhook = state
-        .webhooks
-        .get(&id)
-        .ok_or_else(|| ApiError::NotFound(format!("webhook {} not found", id)))?;
+    let webhook = find_webhook(&state, &identity, &id)?;
     Ok(Json(webhook_response(&webhook)))
 }
 
@@ -1437,22 +1451,31 @@ pub async fn update_webhook(
     Json(req): Json<WebhookCreateRequest>,
 ) -> Result<Json<WebhookResponse>> {
     require_rbac(&state, &identity, Permission::ManageWebhooks)?;
+    find_webhook(&state, &identity, &id)?;
     // Validate the event list before mutating.
     let filter = events_to_filter(&req.events)?;
+    let mut valid = Ok(());
     let updated = state
         .webhooks
         .update(&id, |w| {
+            let mut config = w.config.clone();
             if !req.url.trim().is_empty() {
-                w.config.url = req.url.clone();
+                config.url = req.url.clone();
             }
+            if let Some(secret) = req.secret.as_deref().filter(|s| !s.is_empty()) {
+                config.secret = secret.to_string();
+            }
+            valid = config.validate();
+            if valid.is_err() {
+                return;
+            }
+            w.config = config;
             if !req.events.is_empty() {
                 w.filter = filter;
             }
-            if let Some(secret) = req.secret.as_deref().filter(|s| !s.is_empty()) {
-                w.config.secret = secret.to_string();
-            }
         })
         .ok_or_else(|| ApiError::NotFound(format!("webhook {} not found", id)))?;
+    valid.map_err(ApiError::BadRequest)?;
     audit_success(
         &state,
         EventType::ConfigChange,
@@ -1472,6 +1495,7 @@ pub async fn delete_webhook(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     require_rbac(&state, &identity, Permission::ManageWebhooks)?;
+    find_webhook(&state, &identity, &id)?;
     state
         .webhooks
         .delete(&id)
@@ -1496,10 +1520,7 @@ pub async fn test_webhook(
     Path(id): Path<String>,
 ) -> Result<Json<TestWebhookResponse>> {
     require_rbac(&state, &identity, Permission::ManageWebhooks)?;
-    let webhook = state
-        .webhooks
-        .get(&id)
-        .ok_or_else(|| ApiError::NotFound(format!("webhook {} not found", id)))?;
+    let webhook = find_webhook(&state, &identity, &id)?;
 
     let event = WebhookEvent::new(
         WebhookEventType::Test,
@@ -1634,7 +1655,7 @@ mod tests {
             Json(WebhookCreateRequest {
                 url: "https://example.com/hook".to_string(),
                 events: vec!["key.created".to_string()],
-                secret: Some("s3cr3t".to_string()),
+                secret: Some("a-long-enough-s3cr3t".to_string()),
             }),
         )
         .await
@@ -1643,7 +1664,7 @@ mod tests {
         assert_eq!(created.0.url, "https://example.com/hook");
         assert_eq!(created.0.events, vec!["key.created".to_string()]);
         // The signing secret must never be returned verbatim.
-        assert_ne!(created.0.secret_hash, "s3cr3t");
+        assert_ne!(created.0.secret_hash, "a-long-enough-s3cr3t");
         assert!(!created.0.secret_hash.is_empty());
         let id = created.0.id.clone();
 
@@ -1659,7 +1680,7 @@ mod tests {
             Json(WebhookCreateRequest {
                 url: "https://example.com/x".to_string(),
                 events: vec!["not.a.real.event".to_string()],
-                secret: Some("x".to_string()),
+                secret: Some("a-long-enough-s3cr3t".to_string()),
             }),
         )
         .await;
@@ -1732,7 +1753,7 @@ mod tests {
             Json(WebhookCreateRequest {
                 url: "".to_string(),
                 events: vec![],
-                secret: Some("s".to_string()),
+                secret: Some("a-long-enough-s3cr3t".to_string()),
             }),
         )
         .await
