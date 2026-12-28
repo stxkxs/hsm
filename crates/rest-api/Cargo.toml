@@ -47,4 +47,5 @@ tower = { version = "0.5", features = ["util"] }
 http = "1"
 http-body-util = "0.1"
 hsm-audit = { path = "../audit" }
+hsm-storage = { path = "../storage" }
 tempfile = "3"

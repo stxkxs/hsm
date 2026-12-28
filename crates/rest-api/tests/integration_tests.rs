@@ -1754,6 +1754,95 @@ async fn generate_key_for(state: &AppState, token: &str, purpose: &str) -> Strin
     key["key_id"].as_str().unwrap().to_string()
 }
 
+/// After a rotation, the old key makes no new signatures. The ones that it made stay valid.
+#[tokio::test]
+async fn test_rotated_key_still_verifies_its_signatures() {
+    let state = test_app_state();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let old_key = generate_key_for(&state, &admin, "SIGN").await;
+    let post = async |key: &str, action: &str, body: serde_json::Value| {
+        let uri = format!("/keys/{key}/{action}");
+        call(&state, &admin, Method::POST, &uri, body).await
+    };
+
+    let data = serde_json::json!({ "data": "c2lnbmVk" });
+    let (_, signed) = post(&old_key, "sign", data.clone()).await;
+    let verify = serde_json::json!({ "data": "c2lnbmVk", "signature": signed["signature"] });
+    let other_data = serde_json::json!({ "data": "b3RoZXI=", "signature": signed["signature"] });
+    let (status, rotated) = post(&old_key, "rotate", serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let new_key = rotated["key_id"].as_str().unwrap();
+
+    let valid = |valid: bool| (StatusCode::OK, serde_json::json!({ "valid": valid }));
+    assert_eq!(post(&old_key, "verify", verify.clone()).await, valid(true));
+    assert_eq!(post(&old_key, "verify", other_data).await, valid(false));
+    assert_eq!(post(new_key, "verify", verify.clone()).await, valid(false));
+    assert_eq!(
+        post(&old_key, "sign", data).await.0,
+        StatusCode::NOT_FOUND,
+        "the old key must not sign"
+    );
+
+    // Nobody knows who made the signatures of a stolen key.
+    let key_id = hsm_key_manager::KeyId::from_string(&old_key).unwrap();
+    let compromised = hsm_key_manager::KeyState::Compromised;
+    let changed = state
+        .key_manager
+        .update_state(&key_id, "default", compromised);
+    changed.unwrap();
+    assert_eq!(
+        post(&old_key, "verify", verify).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// If the storage fails, the key can come back at the next start, so the answer must not be a success
+/// and not "not found" either.
+#[tokio::test]
+async fn test_failed_delete_is_reported_and_can_be_repeated() {
+    use hsm_storage::{EncryptedFileStorage, MasterKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let master_key = MasterKey::from_bytes(vec![0x55; 32]).unwrap();
+    let storage = EncryptedFileStorage::new(dir.path().to_path_buf(), master_key).unwrap();
+    let storage = Arc::new(std::sync::Mutex::new(storage));
+    let (mut state, _logger, _audit_dir) = test_app_state_with_audit();
+    state.key_manager = Arc::new(hsm_key_manager::DefaultKeyManager::with_storage(storage));
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let auditor = create_test_session(&state, "auditor", vec![Role::Auditor]);
+    let key_id = generate_key_for(&state, &admin, "SIGN").await;
+    let uri = format!("/keys/{key_id}");
+    let delete = async || call(&state, &admin, Method::DELETE, &uri, serde_json::json!({})).await;
+
+    let (folder, away) = (dir.path().join("namespaces"), dir.path().join("away"));
+    std::fs::rename(&folder, &away).unwrap();
+    std::fs::write(&folder, b"a file, not a folder").unwrap();
+    assert_eq!(delete().await.0, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let data = serde_json::json!({ "data": "c2lnbmVk" });
+    let sign = format!("{uri}/sign");
+    let (status, _) = call(&state, &admin, Method::POST, &sign, data).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the key must not sign");
+    let null = serde_json::Value::Null;
+    let (_, key) = call(&state, &admin, Method::GET, &uri, null.clone()).await;
+    assert_eq!(key["active"], false);
+
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&away, &folder).unwrap();
+    assert_eq!(delete().await.0, StatusCode::NO_CONTENT);
+    assert_eq!(delete().await.0, StatusCode::NOT_FOUND);
+
+    let (_, log) = call(&state, &auditor, Method::GET, "/audit", null).await;
+    let results: Vec<&str> = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["action"] == "delete_key")
+        .map(|entry| entry["result"].as_str().unwrap())
+        .collect();
+    assert_eq!(results, ["failure", "success", "failure"]);
+}
+
 /// A key that was not made for signing is refused, and the refusal is audited. Signatures that it
 /// already made can still be verified.
 #[tokio::test]

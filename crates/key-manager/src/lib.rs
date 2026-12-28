@@ -45,6 +45,10 @@
 //! metadata state for backends, such as the hardware manager, that retain a
 //! destroyed-key tombstone.)
 //!
+//! If the storage fails, [`DefaultKeyManager`] returns [`Error::StorageError`].
+//! Nobody can use the key any more and it stays listed as `Destroyed`, but it can
+//! come back when the keys are loaded again. Repeat the call until it succeeds.
+//!
 //! See [`KeyState`] for detailed state documentation.
 //!
 //! # Key Rotation Design
@@ -188,9 +192,9 @@
 //! ```
 
 use hsm_crypto_engine::{CryptoEngine, DefaultCryptoEngine};
-use hsm_storage::StorageBackend;
+use hsm_storage::{StorageBackend, StorageError};
 use hsm_time::Timestamp;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod error;
 pub mod hd;
@@ -269,6 +273,9 @@ pub trait KeyManager: Send + Sync {
     fn update_state(&self, key_id: &KeyId, namespace: &str, state: KeyState) -> Result<()>;
 
     /// Delete a key (marks as destroyed and wipes material)
+    ///
+    /// If the storage fails, this returns an error, and the key can still be there
+    /// when the keys are loaded again. Repeat the call until it succeeds.
     fn delete_key(&self, key_id: &KeyId, namespace: &str) -> Result<()>;
 
     /// Increment operation counter
@@ -359,54 +366,56 @@ impl DefaultKeyManager {
         Ok(loaded)
     }
 
-    /// Write a key through to the durable backing store (no-op if none).
-    fn persist_key(&self, namespace: &str, key: &Key) -> Result<()> {
+    /// Lock the durable backing store (`None` if there is none).
+    fn lock_storage(&self) -> Result<Option<MutexGuard<'_, dyn StorageBackend + 'static>>> {
         let Some(storage) = &self.storage else {
-            return Ok(());
+            return Ok(None);
         };
-        let bytes = postcard::to_allocvec(key)
-            .map_err(|e| Error::StorageError(format!("failed to serialize key: {e}")))?;
-        let mut storage = storage
+        let storage = storage
             .lock()
             .map_err(|_| Error::StorageError("storage mutex poisoned".into()))?;
-        // Create the namespace lazily and idempotently before the first write.
-        let exists = storage
-            .list_namespaces()
-            .map_err(|e| Error::StorageError(e.to_string()))?
-            .iter()
-            .any(|n| n == namespace);
-        if !exists {
-            storage
-                .create_namespace(namespace)
-                .map_err(|e| Error::StorageError(e.to_string()))?;
+        Ok(Some(storage))
+    }
+
+    /// Write a key through to the durable backing store (no-op if none).
+    fn persist_key(&self, namespace: &str, key: &Key) -> Result<()> {
+        match self.lock_storage()? {
+            Some(mut storage) => write_key(&mut *storage, namespace, key),
+            None => Ok(()),
         }
-        storage
-            .store_key(&storage_key_id(&key.id), &bytes, namespace)
-            .map_err(|e| Error::StorageError(e.to_string()))
     }
 
     /// Re-persist the current in-memory state of an existing key (no-op if no
     /// storage backend is configured).
     fn persist_existing(&self, namespace: &str, key_id: &KeyId) -> Result<()> {
-        if self.storage.is_none() {
-            return Ok(());
-        }
-        let key = self.store.get(namespace, key_id)?;
-        self.persist_key(namespace, key.as_ref())
-    }
-
-    /// Remove a key from the durable backing store (no-op if none). Removing a
-    /// key that was never persisted is not treated as an error.
-    fn remove_persisted(&self, namespace: &str, key_id: &KeyId) -> Result<()> {
-        let Some(storage) = &self.storage else {
+        let Some(mut storage) = self.lock_storage()? else {
             return Ok(());
         };
-        let mut storage = storage
-            .lock()
-            .map_err(|_| Error::StorageError("storage mutex poisoned".into()))?;
-        let _ = storage.delete_key(&storage_key_id(key_id), namespace);
-        Ok(())
+        // Read the key after locking the storage. An older copy would undo what
+        // another request changed in the meantime, or write back a deleted key.
+        let key = self.store.get(namespace, key_id)?;
+        write_key(&mut *storage, namespace, &key)
     }
+}
+
+/// Write a key to the durable backing store.
+fn write_key(storage: &mut dyn StorageBackend, namespace: &str, key: &Key) -> Result<()> {
+    let bytes = postcard::to_allocvec(key)
+        .map_err(|e| Error::StorageError(format!("failed to serialize key: {e}")))?;
+    // Create the namespace lazily and idempotently before the first write.
+    let exists = storage
+        .list_namespaces()
+        .map_err(|e| Error::StorageError(e.to_string()))?
+        .iter()
+        .any(|n| n == namespace);
+    if !exists {
+        storage
+            .create_namespace(namespace)
+            .map_err(|e| Error::StorageError(e.to_string()))?;
+    }
+    storage
+        .store_key(&storage_key_id(&key.id), &bytes, namespace)
+        .map_err(|e| Error::StorageError(e.to_string()))
 }
 
 /// Map a key-manager [`KeyId`] (a UUID) to the storage layer's string-typed
@@ -605,19 +614,26 @@ impl KeyManager for DefaultKeyManager {
     }
 
     fn delete_key(&self, key_id: &KeyId, namespace: &str) -> Result<()> {
-        // For the in-memory key manager, deletion is the terminal "Destroyed"
-        // transition: removing the entry from the store drops the last `Arc`
-        // reference to the `Key`, which zeroizes the private key material via
-        // its `Drop`/`ZeroizeOnDrop` impl. No metadata tombstone is retained,
-        // so a subsequent `get_key` correctly returns `KeyNotFound`.
-        //
-        // We must NOT follow this with `update_state(.., Destroyed)`: the entry
-        // is already gone, so that call would always fail with `KeyNotFound`
-        // and error-log on every successful delete (the bug this replaces).
-        let _deleted_key = self.store.delete(namespace, key_id)?;
-        // Drop the durable copy too, so a destroyed key does not reappear on
-        // restart. Removing a key that was never persisted is not an error.
-        self.remove_persisted(namespace, key_id)?;
+        // Nobody can use the key from here on, and its key material is wiped, even if
+        // the storage fails. The key then stays listed as destroyed, so that the
+        // caller can delete it again.
+        self.store.update(namespace, key_id, |key| {
+            key.state = KeyState::Destroyed;
+            key.private_material = None;
+        })?;
+
+        // Keep the storage locked until the key is gone from memory too: a state
+        // change that waits for the storage must not find a key to write back.
+        let mut storage = self.lock_storage()?;
+        if let Some(storage) = &mut storage {
+            match storage.delete_key(&storage_key_id(key_id), namespace) {
+                Ok(()) => {}
+                // There is no file that could bring the key back.
+                Err(StorageError::KeyNotFound(_) | StorageError::NamespaceNotFound(_)) => {}
+                Err(e) => return Err(Error::StorageError(e.to_string())),
+            }
+        }
+        self.store.delete(namespace, key_id)?;
         Ok(())
     }
 
@@ -1020,6 +1036,127 @@ mod tests {
         let loaded = manager.hydrate().expect("hydrate");
         assert_eq!(loaded, 0, "a deleted key must not be recovered on restart");
         assert!(manager.get_key(&key_id, "prod").is_err());
+    }
+
+    /// A manager that reads the keys in `directory`, like the server does when it
+    /// starts, and its storage
+    fn start_with_storage(
+        directory: &std::path::Path,
+    ) -> (DefaultKeyManager, Arc<Mutex<dyn StorageBackend>>) {
+        use hsm_storage::{EncryptedFileStorage, MasterKey};
+
+        let master_key = MasterKey::from_bytes(vec![0x44u8; 32]).expect("master key");
+        let storage = EncryptedFileStorage::new(directory.to_path_buf(), master_key);
+        let storage: Arc<Mutex<dyn StorageBackend>> =
+            Arc::new(Mutex::new(storage.expect("storage")));
+        let manager = DefaultKeyManager::with_storage(storage.clone());
+        manager.hydrate().expect("hydrate");
+        (manager, storage)
+    }
+
+    /// If the storage fails, the key can come back at the next start. The caller
+    /// must learn that, and nobody may use the key any more until then.
+    #[test]
+    fn test_failed_delete_is_reported_and_can_be_repeated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (manager, _) = start_with_storage(dir.path());
+        let key_id = manager
+            .generate_key(ed25519_spec("prod"))
+            .expect("generate");
+
+        let (folder, away) = (dir.path().join("namespaces"), dir.path().join("away"));
+        std::fs::rename(&folder, &away).expect("rename");
+        std::fs::write(&folder, b"a file, not a folder").expect("write");
+        assert!(matches!(
+            manager.delete_key(&key_id, "prod"),
+            Err(Error::StorageError(_))
+        ));
+
+        assert!(matches!(
+            manager.get_key(&key_id, "prod"),
+            Err(Error::KeyNotUsable(_))
+        ));
+        assert!(matches!(
+            manager.get_key_to_decrypt_or_verify(&key_id, "prod"),
+            Err(Error::KeyNotUsable(_))
+        ));
+        let key = manager.store.get("prod", &key_id).expect("still known");
+        assert_eq!(key.state, KeyState::Destroyed);
+        assert!(key.private_material.is_none());
+
+        std::fs::remove_file(&folder).expect("remove");
+        std::fs::rename(&away, &folder).expect("rename");
+        manager.delete_key(&key_id, "prod").expect("delete");
+        assert!(matches!(
+            manager.get_metadata(&key_id, "prod"),
+            Err(Error::KeyNotFound(_))
+        ));
+        drop(manager);
+
+        let (manager, _) = start_with_storage(dir.path());
+        assert!(matches!(
+            manager.get_metadata(&key_id, "prod"),
+            Err(Error::KeyNotFound(_))
+        ));
+    }
+
+    /// A key whose file is already gone has nothing left to remove.
+    #[test]
+    fn test_key_without_a_file_can_be_deleted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (manager, storage) = start_with_storage(dir.path());
+        for namespace_is_gone in [false, true] {
+            let key_id = manager
+                .generate_key(ed25519_spec("prod"))
+                .expect("generate");
+            let mut storage = storage.lock().expect("storage");
+            if namespace_is_gone {
+                storage.delete_namespace("prod").expect("delete files");
+            } else {
+                let file = storage_key_id(&key_id);
+                storage.delete_key(&file, "prod").expect("delete file");
+            }
+            drop(storage);
+
+            manager.delete_key(&key_id, "prod").expect("delete");
+            assert!(manager.get_metadata(&key_id, "prod").is_err());
+        }
+    }
+
+    /// A state change that waits for the storage while the key is deleted must not
+    /// write the key back.
+    #[test]
+    fn test_state_change_does_not_restore_a_deleted_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (manager, storage) = start_with_storage(dir.path());
+        let key_id = manager
+            .generate_key(ed25519_spec("prod"))
+            .expect("generate");
+
+        std::thread::scope(|scope| {
+            // While the storage is locked, the change reaches the memory and then waits.
+            let mut locked = storage.lock().expect("storage");
+            let change =
+                scope.spawn(|| manager.update_state(&key_id, "prod", KeyState::Deactivated));
+            let state = || manager.store.get("prod", &key_id).expect("known").state;
+            while state() != KeyState::Deactivated {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+
+            let file = storage_key_id(&key_id);
+            locked.delete_key(&file, "prod").expect("delete file");
+            manager.store.delete("prod", &key_id).expect("delete");
+            drop(locked);
+
+            assert!(matches!(
+                change.join().expect("no panic"),
+                Err(Error::KeyNotFound(_))
+            ));
+        });
+
+        let storage = storage.lock().expect("storage");
+        assert!(storage.list_keys("prod").expect("list").is_empty());
     }
 
     /// The old key of a rotation is stored with its key material, so data that it
