@@ -186,7 +186,9 @@
 //!
 //! ## Security Considerations
 //!
-//! - **Use HTTPS**: Always use HTTPS endpoints for webhook delivery
+//! - **Use HTTPS**: Only HTTPS endpoints are accepted for webhook delivery
+//! - **Public Endpoints**: Endpoints in private networks are refused, also when a
+//!   name leads there. Redirects are not followed, and proxy settings are ignored
 //! - **Verify Signatures**: Always verify HMAC signatures before processing
 //! - **Check Timestamps**: Reject events older than 5 minutes (replay protection)
 //! - **Secret Rotation**: Rotate webhook secrets periodically

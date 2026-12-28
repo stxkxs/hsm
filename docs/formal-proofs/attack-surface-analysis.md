@@ -68,7 +68,14 @@ The server takes its settings from command-line options and environment variable
 
 ## Outgoing requests
 
-`POST /webhooks/{id}/test` sends a signed request to the address that an `admin` entered. No other operation sends one: the server does not deliver events yet. `deploy/kubernetes/networkpolicy.yaml` limits outgoing traffic to ports 53 and 443.
+`POST /webhooks/{id}/test` sends a signed request to the address that an `admin` entered. No other operation sends one: the server does not deliver events yet.
+
+- A webhook belongs to the namespace of the client that registered it. Clients of other namespaces can't see, change or test it.
+- The address has to begin with `https://` and lead to the public internet. The server checks this when a webhook is registered or changed, and again for the address that it connects to. So a name can't lead to a private network, to the server itself or to the metadata service of a cloud.
+- The server follows no redirects and ignores the proxy settings of its environment.
+- The client learns whether the request was accepted, and nothing else about the answer.
+
+`deploy/kubernetes/networkpolicy.yaml` limits outgoing traffic to ports 53 and 443.
 
 ## Memory
 

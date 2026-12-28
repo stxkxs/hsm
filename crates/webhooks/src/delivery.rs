@@ -1,11 +1,14 @@
 //! Webhook HTTP delivery
 
+use crate::config::{is_private_ip, validate_url};
 use crate::{signature::WebhookSigner, WebhookEvent};
 use dashmap::DashMap;
 use hsm_time::Timestamp;
 use rand::Rng;
-use reqwest::Client;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::{redirect, Client};
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -28,6 +31,9 @@ pub enum DeliveryError {
     /// Circuit breaker open
     #[error("Circuit breaker open for URL: {0}")]
     CircuitBreakerOpen(String),
+    /// The URL is not one that webhooks may use
+    #[error("Webhook URL refused: {0}")]
+    UrlRefused(String),
 }
 
 /// Delivery status
@@ -91,7 +97,30 @@ const CIRCUIT_BREAKER_COOLDOWN_SECS: i64 = 60;
 /// long retry chain cannot grow the wait without limit.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
+/// Finds the addresses of a name and leaves out those that are not public. The
+/// client connects to what this returns, so a name cannot pass the check and
+/// then lead somewhere else.
+struct PublicResolver;
+
+impl Resolve for PublicResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            // The client puts the port of the URL in place of 0.
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            let public: Vec<SocketAddr> = found.filter(|a| !is_private_ip(&a.ip())).collect();
+            if public.is_empty() {
+                return Err(format!("{} has no public address", name.as_str()).into());
+            }
+            Ok(Box::new(public.into_iter()) as Addrs)
+        })
+    }
+}
+
 /// HTTP webhook deliverer
+///
+/// It sends requests to the public internet only. It does not follow redirects,
+/// and it ignores proxy settings of the environment, because a proxy would look
+/// up the name itself.
 pub struct WebhookDeliverer {
     client: Client,
     circuit_breaker: Arc<DashMap<String, CircuitState>>,
@@ -100,16 +129,7 @@ pub struct WebhookDeliverer {
 impl WebhookDeliverer {
     /// Create a new deliverer
     pub fn new() -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent("HSM-Webhook/1.0")
-            .build()
-            .expect("Failed to create HTTP client");
-
-        Self {
-            client,
-            circuit_breaker: Arc::new(DashMap::new()),
-        }
+        Self::with_timeout(Duration::from_secs(30))
     }
 
     /// Create with custom timeout
@@ -117,6 +137,9 @@ impl WebhookDeliverer {
         let client = Client::builder()
             .timeout(timeout)
             .user_agent("HSM-Webhook/1.0")
+            .redirect(redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(PublicResolver))
             .build()
             .expect("Failed to create HTTP client");
 
@@ -161,6 +184,18 @@ impl WebhookDeliverer {
 
     /// Deliver an event to a webhook
     pub async fn deliver(
+        &self,
+        url: &str,
+        event: &WebhookEvent,
+        signer: &WebhookSigner,
+        headers: &std::collections::HashMap<String, String>,
+    ) -> Result<DeliveryResult, DeliveryError> {
+        // The resolver only sees names, so an address is checked here.
+        validate_url(url).map_err(DeliveryError::UrlRefused)?;
+        self.send(url, event, signer, headers).await
+    }
+
+    async fn send(
         &self,
         url: &str,
         event: &WebhookEvent,
@@ -257,7 +292,7 @@ impl WebhookDeliverer {
                 Err(e) => {
                     self.record_failure(url);
 
-                    if attempt >= max_retries {
+                    if attempt >= max_retries || matches!(e, DeliveryError::UrlRefused(_)) {
                         return DeliveryResult {
                             webhook_id: String::new(),
                             event_id: event.id.clone(),
@@ -339,6 +374,57 @@ mod tests {
 
         let deliverer_with_timeout = WebhookDeliverer::with_timeout(Duration::from_secs(60));
         assert!(!deliverer_with_timeout.is_circuit_open("https://example.com/webhook"));
+    }
+
+    /// A name can lead to an internal address, and a public server can send the
+    /// client on to one.
+    #[tokio::test]
+    async fn test_requests_stay_on_the_public_internet() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let redirect = ResponseTemplate::new(307).insert_header("Location", "/internal");
+        Mock::given(any())
+            .respond_with(redirect)
+            .mount(&server)
+            .await;
+        let port = server.address().port();
+        let deliverer = WebhookDeliverer::new();
+        let event = WebhookEvent::new(crate::WebhookEventType::Test, "default", json!({}));
+        let signer = WebhookSigner::new("secret_key_12345678");
+        let headers = Default::default();
+
+        let url = format!("http://localhost:{port}/hook");
+        let result = deliverer.send(&url, &event, &signer, &headers).await;
+        assert!(matches!(result, Err(DeliveryError::Http(e)) if e.is_connect()));
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+
+        let url = format!("http://127.0.0.1:{port}/hook");
+        let result = deliverer.send(&url, &event, &signer, &headers).await;
+        assert!(matches!(
+            result,
+            Err(DeliveryError::InvalidResponse { status: 307, .. })
+        ));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        let url = format!("https://127.0.0.1:{port}/hook");
+        let delay = Duration::from_secs(60);
+        let result = deliverer
+            .deliver_with_retries(&url, &event, &signer, &headers, 5, delay)
+            .await;
+        assert_eq!((result.status, result.attempt), (DeliveryStatus::Failed, 1));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Addresses are looked up without a name server.
+    #[tokio::test]
+    async fn test_resolver_keeps_public_addresses() {
+        let resolve = |name: &str| PublicResolver.resolve(name.parse().unwrap());
+
+        let found: Vec<_> = resolve("93.184.215.14").await.unwrap().collect();
+        assert_eq!(found, ["93.184.215.14:0".parse().unwrap()]);
+        assert!(resolve("10.0.0.1").await.is_err());
     }
 
     #[test]

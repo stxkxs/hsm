@@ -274,6 +274,9 @@ export default function WebhooksPage() {
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
               />
+              <p className="text-xs text-muted-foreground">
+                An https address that can be reached from the internet
+              </p>
             </div>
 
             <div className="space-y-2">
@@ -286,7 +289,7 @@ export default function WebhooksPage() {
                 onChange={(e) => setSecret(e.target.value)}
               />
               <p className="text-xs text-muted-foreground">
-                Used to sign webhook payloads for verification
+                At least 16 characters. Used to sign webhook payloads for verification
               </p>
             </div>
 
