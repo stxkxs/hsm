@@ -40,7 +40,7 @@ This attacker can send any request and choose the next one by the answers to the
 2. The session token, which has to match and must not have expired.
 3. Limits of 100 requests per second for each client and 1,000 for each namespace.
 4. The role of the client (`crates/auth/src/rbac`).
-5. The namespace: a client can only use keys of its own.
+5. The namespace: a client can only use the keys and read the audit entries of its own.
 6. The access list of the key.
 7. The state of the key, its expiry, the number of operations left, and whether it may sign.
 8. An audit entry when a key is created, rotated, deleted or used to sign. It is written before the answer is sent, and the request fails if that is not possible.

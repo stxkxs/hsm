@@ -1085,6 +1085,8 @@ pub async fn decrypt_data(
 /// Query parameters for audit log
 #[derive(Debug, Deserialize)]
 pub struct AuditLogQuery {
+    /// Namespace to read; the caller's own if absent
+    pub namespace: Option<String>,
     /// Start time filter (RFC 3339)
     pub start: Option<String>,
     /// End time filter (RFC 3339)
@@ -1104,8 +1106,8 @@ pub struct AuditLogQuery {
 /// Requires the `ViewAuditLogs` permission (Admin or Auditor roles). Searches
 /// the newest 100,000 tamper-evident events recorded by the
 /// [`AsyncAuditLogger`](hsm_audit::AsyncAuditLogger) and returns, oldest first,
-/// those that match the optional query parameters. Events before them are only
-/// in the log files.
+/// those of the caller's namespace that match the optional query parameters.
+/// Events before them are only in the log files.
 pub async fn get_audit_log(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
@@ -1117,8 +1119,10 @@ pub async fn get_audit_log(
         "Fetching audit log"
     );
 
-    // Authorization: only Auditor/Admin may read the audit trail.
+    // Authorization: only Auditor/Admin may read the audit trail, and only the
+    // part that belongs to their namespace.
     require_rbac(&state, &identity, Permission::ViewAuditLogs)?;
+    let namespace = resolve_namespace(&state, &identity, query.namespace.as_deref())?;
 
     // Without an attached logger there is nothing to read.
     let Some(audit) = state.audit.as_ref() else {
@@ -1135,10 +1139,11 @@ pub async fn get_audit_log(
 
     let limit = query.limit.unwrap_or(100) as usize;
     let (events, total) = audit.find_events(limit, |event| {
-        query
-            .event_type
-            .as_ref()
-            .is_none_or(|event_type| event_type_name(&event.event_type) == *event_type)
+        event.namespace == namespace
+            && query
+                .event_type
+                .as_ref()
+                .is_none_or(|event_type| event_type_name(&event.event_type) == *event_type)
             && query
                 .actor
                 .as_ref()

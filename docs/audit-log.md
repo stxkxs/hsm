@@ -12,7 +12,7 @@ The server writes an entry to `HSM_AUDIT_DIR` when a key is created, rotated, de
 
 When `audit.log` reaches 100 MB, which is about 260,000 entries, the server renames it and begins a new one. It keeps ten old files. When there is one more, it deletes the oldest. To keep entries longer, copy the files to another place before that. Don't move or delete them yourself: the server does not start if one is missing.
 
-`GET /audit` searches the latest 100,000 entries. Older ones are only in the files.
+`GET /audit` searches the latest 100,000 entries and returns those of the client's own namespace. Older entries, and the entries of all namespaces together, are only in the files.
 
 ## What the server checks when it starts
 
