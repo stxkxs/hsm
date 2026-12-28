@@ -14,6 +14,7 @@ use crate::logger::AuditError;
 use crate::merkle_tree::MerkleTree;
 use crate::storage::{AuditStorage, StorageConfig, StorageError};
 use parking_lot::RwLock;
+use secrecy::SecretSlice;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -83,7 +84,7 @@ pub struct AsyncAuditConfig {
     /// Optional key for checkpoint integrity tags (HMAC-SHA256). See
     /// [`crate::checkpoint`] for the tamper-evidence model. `None` falls back
     /// to a keyless hash usable only for dev/test.
-    pub checkpoint_key: Option<Vec<u8>>,
+    pub checkpoint_key: Option<SecretSlice<u8>>,
 }
 
 impl Default for AsyncAuditConfig {

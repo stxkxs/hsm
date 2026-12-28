@@ -49,6 +49,9 @@ pub enum CheckpointError {
     #[error("checkpoint integrity tag mismatch (corrupted or forged checkpoint)")]
     IntegrityMismatch,
 
+    #[error("the checkpoint was written without the key that protects it")]
+    WithoutKey,
+
     #[error(
         "log tip is behind the checkpoint: checkpoint sequence {checkpoint}, live tip {live} (possible tail truncation)"
     )]
@@ -172,12 +175,20 @@ impl Checkpoint {
     ///
     /// Uses a constant-time comparison so a corrupted/forged checkpoint cannot
     /// be distinguished by timing. Returns `Err(IntegrityMismatch)` if the tag
-    /// does not match the other fields under `key`.
+    /// does not match the other fields under `key`, or `Err(WithoutKey)` if it
+    /// is the one that anybody can compute.
     pub fn verify_integrity(&self, key: Option<&[u8]>) -> Result<(), CheckpointError> {
-        let expected = self.compute_tag(key);
         // Constant-time-ish comparison via byte-equal length check then fold.
-        if ct_eq(expected.as_bytes(), self.integrity_tag.as_bytes()) {
+        let has_tag = |key| {
+            ct_eq(
+                self.compute_tag(key).as_bytes(),
+                self.integrity_tag.as_bytes(),
+            )
+        };
+        if has_tag(key) {
             Ok(())
+        } else if key.is_some() && has_tag(None) {
+            Err(CheckpointError::WithoutKey)
         } else {
             Err(CheckpointError::IntegrityMismatch)
         }
@@ -282,6 +293,15 @@ mod tests {
     fn test_wrong_key_rejected() {
         let cp = Checkpoint::new(10, "root10", Some(b"key-a"));
         assert!(cp.verify_integrity(Some(b"key-b")).is_err());
+    }
+
+    #[test]
+    fn test_checkpoint_without_key_rejected() {
+        let cp = Checkpoint::new(10, "root10", None);
+        assert!(matches!(
+            cp.verify_integrity(Some(b"key")),
+            Err(CheckpointError::WithoutKey)
+        ));
     }
 
     #[test]

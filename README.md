@@ -53,8 +53,8 @@ HSM_ALLOW_INSECURE_TRANSPORT=true cargo run --bin hsm-server
 #     cargo run --bin hsm-server
 #
 # For encrypted persistent storage that survives restarts, also provide a data
-# directory and a master key. The master key may be supplied three ways, in
-# decreasing order of security:
+# directory and a master key. The master key also protects the audit log. It may
+# be supplied three ways, in decreasing order of security:
 #   HSM_MASTER_KEY_SHARES_DIR  Shamir K-of-N shares (full key never at rest)
 #   HSM_MASTER_KEY_FILE        hex key in a file (e.g. a KMS-mounted secret)
 #   HSM_MASTER_KEY             hex key in the environment (least secure; warns)
@@ -181,7 +181,7 @@ grpcurl -plaintext -d '{
 #### Audit Trail
 - **Hash Chain**: Every audit event links to the previous event via cryptographic hash
 - **Merkle Tree**: One root covers all events, and a checkpoint on disk keeps it
-- **Tamper Detection**: The server checks the whole log on startup and refuses one that was changed
+- **Tamper Detection**: The server checks the whole log on startup and refuses one that was changed. A key derived from the master key protects the checkpoint
 - **Log Rotation**: Files of 100 MB, of which the latest ten are kept
 
 [docs/audit-log.md](docs/audit-log.md) says what the check finds and what to do when it fails.

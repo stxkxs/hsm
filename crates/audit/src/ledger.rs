@@ -28,6 +28,7 @@ use crate::merkle_tree::MerkleTree;
 use crate::storage::{AuditStorage, StorageConfig};
 use hsm_time::Timestamp;
 use parking_lot::{Mutex, RwLock};
+use secrecy::{ExposeSecret, SecretSlice};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
@@ -39,7 +40,7 @@ pub(crate) struct Ledger {
     pub(crate) hash_chain: Arc<HashChain>,
     pub(crate) merkle_tree: Arc<RwLock<MerkleTree>>,
     pub(crate) storage: Arc<AuditStorage>,
-    checkpoint_key: Option<Vec<u8>>,
+    checkpoint_key: Option<SecretSlice<u8>>,
     events_in_memory: usize,
     /// Locked while an event is logged, so that there is one writer at a time
     files: Mutex<LogFiles>,
@@ -60,7 +61,7 @@ impl Ledger {
     /// Open a log, reading back what it holds if `restore` is set.
     pub(crate) fn open(
         storage: StorageConfig,
-        checkpoint_key: Option<Vec<u8>>,
+        checkpoint_key: Option<SecretSlice<u8>>,
         restore: bool,
         events_in_memory: usize,
     ) -> Result<Self, AuditError> {
@@ -84,7 +85,7 @@ impl Ledger {
         let mut files = LogFiles::default();
 
         if let Some(checkpoint) = &checkpoint {
-            checkpoint.verify_integrity(self.checkpoint_key.as_deref())?;
+            checkpoint.verify_integrity(self.checkpoint_key())?;
             if let Some(start) = &checkpoint.log_start {
                 let tree = MerkleTree::resume(start.sequence, &start.merkle_peaks)
                     .map_err(CheckpointError::from)?;
@@ -105,7 +106,7 @@ impl Ledger {
 
         let live = self.hash_chain.current_sequence();
         if let Some(checkpoint) = &checkpoint {
-            checkpoint.verify_against_live(live, None, self.checkpoint_key.as_deref())?;
+            checkpoint.verify_against_live(live, None, self.checkpoint_key())?;
             files.checkpoint = checkpoint.sequence;
         }
         if live > files.checkpoint + 1 {
@@ -114,6 +115,13 @@ impl Ledger {
                 live,
             }
             .into());
+        }
+        if live > files.checkpoint {
+            tracing::warn!(
+                sequence = live,
+                "The latest audit event has no checkpoint. Either the server was \
+                 stopped while logging it, or someone added it."
+            );
         }
 
         *self.files.get_mut() = files;
@@ -154,11 +162,7 @@ impl Ledger {
             return Ok(());
         }
         let root = self.merkle_tree.read().get_root().ok();
-        checkpoint.verify_against_live(
-            checkpoint.sequence,
-            root.as_deref(),
-            self.checkpoint_key.as_deref(),
-        )
+        checkpoint.verify_against_live(checkpoint.sequence, root.as_deref(), self.checkpoint_key())
     }
 
     /// Log an event and return its sequence number.
@@ -235,7 +239,7 @@ impl Ledger {
             self.hash_chain.current_sequence(),
             self.merkle_root()?,
             files.start.clone(),
-            self.checkpoint_key.as_deref(),
+            self.checkpoint_key(),
         );
         self.storage.write_checkpoint(&checkpoint)?;
         files.checkpoint = checkpoint.sequence;
@@ -247,6 +251,10 @@ impl Ledger {
             .read()
             .get_root()
             .map_err(|_| AuditError::EventBuild("Merkle tree is empty"))
+    }
+
+    fn checkpoint_key(&self) -> Option<&[u8]> {
+        self.checkpoint_key.as_ref().map(|key| key.expose_secret())
     }
 
     /// The place after the latest event.

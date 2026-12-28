@@ -18,22 +18,31 @@ When `audit.log` reaches 100 MB, which is about 260,000 entries, the server rena
 
 It reads the whole log, which takes about ten seconds when all files are full. It does not start if
 
-- an entry was changed, removed, added or moved, or
-- a file is missing, also when it is `checkpoint.json`.
+- an entry was changed, removed, added or moved,
+- a file is missing, also when it is `checkpoint.json`, or
+- the checkpoint was written without the key of this server.
 
-Two things are allowed, because they happen when the server is stopped in the middle of a write: an incomplete entry at the end, and one entry that the checkpoint does not cover yet. An incomplete entry does not count, and the next one takes its place. No client got an answer for it.
+The server derives this key from the master key, so it has one only if `HSM_DATA_DIR` is set. Without a key, anyone who can write to the directory can change the log and replace the checkpoint with one that matches.
 
-The server can't notice that
+Two things are allowed, because they happen when the server is stopped in the middle of a write: an incomplete entry at the end, and one entry that the checkpoint does not cover yet. An incomplete entry does not count, and the next one takes its place. No client got an answer for it. The server writes a warning to its output in both cases.
 
-- someone added one entry at the end,
-- someone replaced the log and the checkpoint with others that match, or
-- someone put back an older copy of the whole directory.
+The server can't refuse a log if someone
 
-To find these too, send the entries to a system that people with access to the disk can't change.
+- added one entry at the end. This looks like the second case above, with the same warning.
+- put back an older copy of the whole directory, or emptied it. To find this, compare the number of entries, which the server writes to its output when it starts.
+
+To find every change, send the entries to a system that people with access to the disk can't change.
 
 ## When the server refuses to start
 
-The error names the directory and what is wrong, for example `Hash chain verification failed at sequence 4`. The server can't tell whether somebody changed the log or the disk damaged it, so treat it as an incident.
+The error names the directory and what is wrong, for example `Hash chain verification failed at sequence 4`. Two errors are expected after a change that you made yourself:
+
+- `the checkpoint was written without the key that protects it`: the log is from before you set `HSM_DATA_DIR`, or from a version of the server that did not use a key.
+- `checkpoint integrity tag mismatch`: the master key is a new one, or you removed `HSM_DATA_DIR`.
+
+The log is then as good as before, but this server can't continue it. Steps 1 and 2 are enough.
+
+Otherwise the server can't tell whether somebody changed the log or the disk damaged it, so treat it as an incident.
 
 1. Leave the directory as it is. It is evidence.
 2. Set `HSM_AUDIT_DIR` to a new directory and start the server. It begins a new log there. Keys are not affected.

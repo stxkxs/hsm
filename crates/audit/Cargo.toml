@@ -17,6 +17,7 @@ hsm-time = { path = "../time" }
 sha2 = "0.10"
 hmac = { workspace = true }
 hex = "0.4"
+secrecy = { workspace = true }
 thiserror = "2.0"
 parking_lot = "0.13"
 tokio = { version = "1.53", features = ["sync", "rt", "time", "macros"] }

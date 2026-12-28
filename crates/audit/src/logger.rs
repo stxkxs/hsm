@@ -5,6 +5,7 @@ use crate::ledger::{Ledger, EVENTS_IN_MEMORY};
 use crate::merkle_tree::MerkleTree;
 use crate::storage::{AuditStorage, StorageConfig, StorageError};
 use parking_lot::RwLock;
+use secrecy::SecretSlice;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -44,7 +45,7 @@ pub struct AuditConfig {
     /// and naive truncation but is not secure against an attacker who can
     /// rewrite the checkpoint file. Provision a key (e.g. derived from the HSM
     /// master key) for any deployment with a real threat model.
-    pub checkpoint_key: Option<Vec<u8>>,
+    pub checkpoint_key: Option<SecretSlice<u8>>,
 }
 
 impl Default for AuditConfig {
@@ -419,7 +420,7 @@ mod tests {
                 },
                 enabled: true,
                 rebuild_merkle_on_start: false,
-                checkpoint_key: Some(key.clone()),
+                checkpoint_key: Some(key.clone().into()),
             };
             let logger = AuditLogger::new(config).unwrap();
             for i in 1..=10 {
@@ -452,7 +453,7 @@ mod tests {
             },
             enabled: true,
             rebuild_merkle_on_start: true,
-            checkpoint_key: Some(key.clone()),
+            checkpoint_key: Some(key.into()),
         };
         let result = AuditLogger::new(config);
         assert!(

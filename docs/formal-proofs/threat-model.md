@@ -68,11 +68,12 @@ This attacker can read and change the files of the server, but not its memory.
 
 - Stored keys can't be read without the master key.
 - The server refuses to start with a damaged key file, unless its journal still has a good copy. It then repairs the file. It also refuses a key file that was moved to another namespace.
-- The audit log chains its entries with SHA-256, and a checkpoint holds a hash over all of them. The server reads the whole log when it starts, and does not start if entries were changed, removed or added. [audit-log.md](../audit-log.md) has the details.
+- The audit log chains its entries with SHA-256, and a checkpoint holds a hash over all of them. A key derived from the master key protects the checkpoint. The server reads the whole log when it starts, and does not start if entries were changed, removed or added. [audit-log.md](../audit-log.md) has the details.
 
 **Limits**
 
-- The chain and the checkpoint use no secret key, so someone who can write the whole directory can make both match again. To rule that out, send the log to a system that this attacker can't reach.
+- The server starts with an older copy of the whole audit directory, or with an empty one. To notice that, send the log to a system that this attacker can't reach.
+- Without `HSM_DATA_DIR` there is no master key. Someone who can write to the audit directory can then change the log and make the checkpoint match.
 - Names of namespaces and IDs of keys are visible as names of directories and files.
 - Before a key file is removed, it is overwritten with random bytes. The file system or the disk may still keep the old content.
 
