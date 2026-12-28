@@ -11,7 +11,8 @@ zk-proofs = []
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# Events are hashed again after reading, so their numbers must not change
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 hsm-time = { path = "../time" }
 sha2 = "0.10"
 hmac = { workspace = true }

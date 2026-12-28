@@ -1,5 +1,9 @@
 use hsm_time::Timestamp;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Precedes the fields of an event in its hash.
+const HASH_DOMAIN: &[u8] = b"hsm-audit-event-v2";
 
 /// Types of events that can be audited
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,9 +89,33 @@ impl AuditEvent {
     }
 
     /// Compute hash of this event (excluding current_hash field)
+    ///
+    /// It covers a JSON array of the fields. An array shows where each of them
+    /// ends, so a character cannot move from one to the next unnoticed.
     pub fn compute_hash(&self) -> String {
-        use sha2::{Digest, Sha256};
+        let fields = (
+            &self.timestamp,
+            self.sequence,
+            &self.event_type,
+            &self.operation,
+            &self.namespace,
+            &self.client_id,
+            &self.key_id,
+            &self.result,
+            &self.prev_hash,
+            &self.metadata,
+        );
+        let fields = serde_json::to_vec(&fields).expect("an event can be written as JSON");
 
+        let mut hasher = Sha256::new();
+        hasher.update(HASH_DOMAIN);
+        hasher.update(fields);
+        hex::encode(hasher.finalize())
+    }
+
+    /// The hash of events that were logged without [`HASH_DOMAIN`]. It does not
+    /// notice when a character moves from one field to the next.
+    fn undelimited_hash(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(self.timestamp.to_rfc3339().as_bytes());
         hasher.update(self.sequence.to_le_bytes());
@@ -122,9 +150,12 @@ impl AuditEvent {
         hex::encode(hasher.finalize())
     }
 
-    /// Verify that the current_hash matches the computed hash
+    /// Verify that the current_hash matches the contents of the event
+    ///
+    /// For events in older logs, this can be another hash than the one from
+    /// [`compute_hash`](Self::compute_hash).
     pub fn verify_hash(&self) -> bool {
-        self.current_hash == self.compute_hash()
+        self.current_hash == self.compute_hash() || self.current_hash == self.undelimited_hash()
     }
 }
 
@@ -275,23 +306,74 @@ mod tests {
         assert_eq!(event.current_hash.len(), 64); // SHA256 hex = 64 chars
     }
 
-    /// The hash covers the text of the timestamp, so a logged event keeps
-    /// verifying only while both of the timestamp's encodings stay as they are.
+    /// A logged event keeps verifying only while its encoding stays as it is.
     #[test]
     fn test_logged_event_encoding_is_fixed() {
-        let line = concat!(
-            r#"{"timestamp":"2026-01-15T10:30:45.120Z","sequence":7,"event_type":"sign","#,
-            r#""operation":"sign_data","namespace":"production","client_id":"client-1","#,
-            r#""key_id":"key-1","result":{"failure":{"reason":"denied"}},"#,
-            r#""prev_hash":"0000000000000000000000000000000000000000000000000000000000000000","#,
-            r#""current_hash":"71cf175d8a4092cc578c074eb7fe1758a8168acacdbe2aa7abeddc595a669b36","#,
-            r#""metadata":{"attempt":2}}"#,
-        );
+        let hash = "bed96261abfcaa60f8f38a49c435682f5c3b5ebbe74f818e522d2e98792f664a";
+        let undelimited_hash = "71cf175d8a4092cc578c074eb7fe1758a8168acacdbe2aa7abeddc595a669b36";
+        for current_hash in [hash, undelimited_hash] {
+            let line = [
+                r#"{"timestamp":"2026-01-15T10:30:45.120Z","sequence":7,"event_type":"sign","#,
+                r#""operation":"sign_data","namespace":"production","client_id":"client-1","#,
+                r#""key_id":"key-1","result":{"failure":{"reason":"denied"}},"#,
+                r#""prev_hash":"0000000000000000000000000000000000000000000000000000000000000000","#,
+                r#""current_hash":""#,
+                current_hash,
+                r#"","metadata":{"attempt":2}}"#,
+            ]
+            .concat();
 
-        let event: AuditEvent = serde_json::from_str(line).unwrap();
+            let event: AuditEvent = serde_json::from_str(&line).unwrap();
 
+            assert!(event.verify_hash());
+            assert_eq!(event.compute_hash(), hash);
+            assert_eq!(serde_json::to_string(&event).unwrap(), line);
+        }
+    }
+
+    /// The same characters in other fields are another event.
+    #[test]
+    fn test_hash_covers_where_fields_end() {
+        let event = AuditEvent::builder()
+            .sequence(1)
+            .event_type(EventType::Sign)
+            .operation("sign")
+            .namespace("default")
+            .client_id("client_1")
+            .key_id("2f")
+            .success()
+            .build()
+            .unwrap();
         assert!(event.verify_hash());
-        assert_eq!(serde_json::to_string(&event).unwrap(), line);
+
+        type Change = fn(&mut AuditEvent);
+        let changes: [Change; 5] = [
+            |event| {
+                event.client_id = "client_12".to_string();
+                event.key_id = Some("f".to_string());
+            },
+            |event| {
+                event.client_id = "client_12f".to_string();
+                event.key_id = None;
+            },
+            |event| {
+                event.client_id = "client_12f".to_string();
+                event.key_id = Some(String::new());
+            },
+            |event| {
+                event.namespace = String::new();
+                event.client_id = "defaultclient_1".to_string();
+            },
+            |event| {
+                event.operation = "signdef".to_string();
+                event.namespace = "ault".to_string();
+            },
+        ];
+        for change in changes {
+            let mut changed = event.clone();
+            change(&mut changed);
+            assert!(!changed.verify_hash(), "{changed:?}");
+        }
     }
 
     #[test]

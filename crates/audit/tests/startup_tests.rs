@@ -113,6 +113,25 @@ async fn test_changed_event_is_refused_by_async_logger() {
     assert!(error.to_string().contains("sequence 4"), "{error}");
 }
 
+/// Whose key it was must not become unclear by moving a character.
+#[test]
+fn test_moved_character_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let key_id = "2f0c1d5e".to_string();
+    open(storage(dir.path()))
+        .unwrap()
+        .log_success(EventType::Sign, "sign", "default", "client_1", Some(key_id))
+        .unwrap();
+
+    let path = dir.path().join("audit.log");
+    let mut events = read_events(&path);
+    events[0].client_id = "client_12".to_string();
+    events[0].key_id = Some("f0c1d5e".to_string());
+    write_events(&path, &events);
+
+    assert!(open(storage(dir.path())).is_err());
+}
+
 #[test]
 fn test_removed_event_is_refused() {
     let dir = TempDir::new().unwrap();
@@ -313,6 +332,33 @@ fn test_incomplete_last_event_is_ignored() {
 
     write_log(storage(dir.path()), 1);
     assert_eq!(open(storage(dir.path())).unwrap().current_sequence(), 6);
+}
+
+/// The hash is computed again from what the file says, so writing and reading an
+/// event must not change it.
+#[test]
+fn test_metadata_is_the_same_after_reading() {
+    let dir = TempDir::new().unwrap();
+    let logger = open(storage(dir.path())).unwrap();
+    let numbers: Vec<f64> = (1..1_000).map(|n| 1.0 / f64::from(n)).collect();
+    let metadata = [
+        serde_json::json!({ "b": [1.0, -0.0, 1e300], "a": { "ü\n": u64::MAX } }),
+        serde_json::json!(numbers),
+        serde_json::Value::Null,
+    ];
+    for metadata in metadata {
+        let event = AuditEvent::builder()
+            .event_type(EventType::Sign)
+            .operation("sign")
+            .namespace("default")
+            .client_id("client_1")
+            .success()
+            .metadata(metadata);
+        logger.log(event).unwrap();
+    }
+    drop(logger);
+
+    assert_eq!(open(storage(dir.path())).unwrap().current_sequence(), 3);
 }
 
 /// A log that is refused may be evidence.

@@ -279,12 +279,11 @@ impl TamperDetector {
     /// Verify each event's hash
     fn verify_event_hashes(events: &[AuditEvent], report: &mut IntegrityReport) {
         for event in events {
-            let computed_hash = event.compute_hash();
-            if computed_hash != event.current_hash {
+            if !event.verify_hash() {
                 report.add_violation(Violation::HashMismatch {
                     sequence: event.sequence,
                     expected: event.current_hash.clone(),
-                    actual: computed_hash,
+                    actual: event.compute_hash(),
                 });
             }
         }

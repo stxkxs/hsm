@@ -394,12 +394,11 @@ impl AuditVerifier {
             let event = &events[i];
 
             // Verify event hash
-            let computed_hash = event.compute_hash();
-            if computed_hash != event.current_hash {
+            if !event.verify_hash() {
                 return Err(VerificationError::HashMismatch {
                     sequence: event.sequence,
                     expected: event.current_hash.clone(),
-                    actual: computed_hash,
+                    actual: event.compute_hash(),
                 });
             }
 
@@ -473,12 +472,11 @@ impl AuditVerifier {
             let event = &range_events[i];
 
             // Verify event hash
-            let computed_hash = event.compute_hash();
-            if computed_hash != event.current_hash {
+            if !event.verify_hash() {
                 return Err(VerificationError::HashMismatch {
                     sequence: event.sequence,
                     expected: event.current_hash.clone(),
-                    actual: computed_hash,
+                    actual: event.compute_hash(),
                 });
             }
 
