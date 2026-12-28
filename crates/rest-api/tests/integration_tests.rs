@@ -1541,6 +1541,67 @@ async fn test_cross_namespace_list_is_rejected() {
     );
 }
 
+/// An admin manages its own namespace and learns nothing about the others.
+#[tokio::test]
+async fn test_admin_manages_only_its_own_namespace() {
+    let state = test_app_state();
+    let nothing = serde_json::Value::Null;
+    let admin_a = create_test_session_in_ns(&state, "admin", vec![Role::Admin], "tenant-a");
+    let admin_b = create_test_session_in_ns(&state, "admin", vec![Role::Admin], "tenant-b");
+    let create = |name: &str| serde_json::json!({ "name": name });
+    let names = |list: serde_json::Value| -> Vec<String> {
+        let list = list.as_array().unwrap().iter();
+        list.map(|n| n["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    for (admin, name) in [(&admin_a, "tenant-a"), (&admin_b, "tenant-b")] {
+        let (status, _) = call(&state, admin, Method::POST, "/namespaces", create(name)).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    for name in ["tenant-b", "new"] {
+        let (status, _) = call(&state, &admin_a, Method::POST, "/namespaces", create(name)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "create {name}");
+        for method in [Method::GET, Method::DELETE] {
+            let uri = format!("/namespaces/{name}");
+            let (status, _) = call(&state, &admin_a, method.clone(), &uri, nothing.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {name}");
+        }
+    }
+
+    for (admin, name) in [(&admin_a, "tenant-a"), (&admin_b, "tenant-b")] {
+        let (status, list) = call(&state, admin, Method::GET, "/namespaces", nothing.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(list), [name]);
+
+        let uri = format!("/namespaces/{name}");
+        let (status, _) = call(&state, admin, Method::GET, &uri, nothing.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(&state, admin, Method::DELETE, &uri, nothing.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+}
+
+/// Deleting a namespace also deletes the list of clients that may use it. An
+/// admin who is not on that list must not get in that way.
+#[tokio::test]
+async fn test_admin_without_access_cannot_delete_its_namespace() {
+    let state = test_app_state();
+    let nothing = serde_json::Value::Null;
+    let admin = create_test_session_in_ns(&state, "admin", vec![Role::Admin], "tenant-a");
+    state.namespaces.grant_access("tenant-a", "other").unwrap();
+
+    for (method, uri) in [
+        (Method::DELETE, "/namespaces/tenant-a"),
+        (Method::GET, "/namespaces"),
+        (Method::GET, "/keys"),
+    ] {
+        let (status, _) = call(&state, &admin, method.clone(), uri, nothing.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+}
+
 /// (d) An admin/operator allowed op still succeeds: operator in tenant-a can
 /// generate, then list, keys in their OWN namespace.
 #[tokio::test]
@@ -1662,7 +1723,7 @@ async fn test_sign_produces_persisted_audit_record_readable_via_audit_endpoint()
     );
 }
 
-/// Send a JSON request and return the status and the JSON answer.
+/// Send a JSON request and return the status and the JSON answer, null if it is empty.
 async fn call(
     state: &AppState,
     token: &str,
@@ -1678,7 +1739,12 @@ async fn call(
         .body(Body::from(body.to_string()))
         .unwrap();
     let response = create_router(state.clone()).oneshot(request).await.unwrap();
-    (response.status(), body_to_json(response.into_body()).await)
+    let status = response.status();
+    let text = body_to_string(response.into_body()).await;
+    if text.is_empty() {
+        return (status, serde_json::Value::Null);
+    }
+    (status, serde_json::from_str(&text).expect("JSON answer"))
 }
 
 async fn generate_key_for(state: &AppState, token: &str, purpose: &str) -> String {

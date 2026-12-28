@@ -1207,9 +1207,9 @@ fn audit_event_to_entry(event: hsm_audit::AuditEvent) -> AuditEntry {
 // ============================================================================
 // Namespace management handlers
 //
-// Namespaces are the multi-tenancy isolation boundary. Listing returns only the
-// namespaces the caller can access; creating and deleting require the
-// privileged ManageNamespaces permission.
+// Namespaces are the multi-tenancy isolation boundary. All of this requires the
+// privileged ManageNamespaces permission, and reaches only the caller's own
+// namespace.
 // ============================================================================
 
 /// Build the API view of a namespace, computing the live key count from the key
@@ -1234,27 +1234,22 @@ fn namespace_response(state: &AppState, name: &str) -> NamespaceResponse {
     }
 }
 
-/// `GET /namespaces` — list all namespaces (admin management view).
-///
-/// Namespace management is an administrative operation gated by the
-/// `ManageNamespaces` permission, distinct from the per-tenant isolation that
-/// governs key and crypto operations.
+/// `GET /namespaces` — list the caller's namespace, if it was created.
 pub async fn list_namespaces(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
 ) -> Result<Json<Vec<NamespaceResponse>>> {
     require_rbac(&state, &identity, Permission::ManageNamespaces)?;
-    let out = state
-        .namespaces
-        .list_namespaces()
-        .iter()
-        .map(|name| namespace_response(&state, name))
-        .collect();
-    Ok(Json(out))
+    let name = resolve_namespace(&state, &identity, None)?;
+    let created = state.namespaces.created_at(&name).is_some();
+    let out = created.then(|| namespace_response(&state, &name));
+    Ok(Json(out.into_iter().collect()))
 }
 
-/// `POST /namespaces` — create a namespace (privileged) and grant the caller
-/// access to it.
+/// `POST /namespaces` — create the caller's namespace.
+///
+/// Its clients can use it without this. Creating it records the date and lists
+/// it for its admins.
 pub async fn create_namespace(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
@@ -1267,42 +1262,45 @@ pub async fn create_namespace(
             "namespace name cannot be empty".to_string(),
         ));
     }
+    let name = resolve_namespace(&state, &identity, Some(name))?;
     state
         .namespaces
-        .create_namespace(name)
+        .create_namespace(&name)
         .map_err(|e| ApiError::Conflict(e.to_string()))?;
     audit_success(
         &state,
         EventType::ConfigChange,
         "create_namespace",
-        name,
+        &name,
         &identity.common_name,
         None,
     )
     .await?;
-    Ok((StatusCode::CREATED, Json(namespace_response(&state, name))))
+    Ok((StatusCode::CREATED, Json(namespace_response(&state, &name))))
 }
 
-/// `GET /namespaces/{name}` — fetch a single namespace (admin management view).
+/// `GET /namespaces/{name}` — fetch the caller's namespace.
 pub async fn get_namespace(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
     Path(name): Path<String>,
 ) -> Result<Json<NamespaceResponse>> {
     require_rbac(&state, &identity, Permission::ManageNamespaces)?;
+    let name = resolve_namespace(&state, &identity, Some(&name))?;
     if state.namespaces.created_at(&name).is_none() {
         return Err(ApiError::NotFound(format!("namespace {} not found", name)));
     }
     Ok(Json(namespace_response(&state, &name)))
 }
 
-/// `DELETE /namespaces/{name}` — delete a namespace (privileged).
+/// `DELETE /namespaces/{name}` — delete the caller's namespace. Its keys stay.
 pub async fn delete_namespace(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
     Path(name): Path<String>,
 ) -> Result<StatusCode> {
     require_rbac(&state, &identity, Permission::ManageNamespaces)?;
+    let name = resolve_namespace(&state, &identity, Some(&name))?;
     state
         .namespaces
         .delete_namespace(&name)
@@ -1591,32 +1589,32 @@ mod tests {
             State(state.clone()),
             Extension(admin.clone()),
             Json(CreateNamespaceRequest {
-                name: "team-a".to_string(),
+                name: "default".to_string(),
             }),
         )
         .await
         .expect("create_namespace should succeed");
         assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(created.0.name, "team-a");
+        assert_eq!(created.0.name, "default");
 
         let listed = list_namespaces(State(state.clone()), Extension(admin.clone()))
             .await
             .expect("list_namespaces");
-        assert!(listed.0.iter().any(|n| n.name == "team-a"));
+        assert!(listed.0.iter().any(|n| n.name == "default"));
 
         let got = get_namespace(
             State(state.clone()),
             Extension(admin.clone()),
-            Path("team-a".to_string()),
+            Path("default".to_string()),
         )
         .await
         .expect("get_namespace");
-        assert_eq!(got.0.name, "team-a");
+        assert_eq!(got.0.name, "default");
 
         let deleted = delete_namespace(
             State(state.clone()),
             Extension(admin),
-            Path("team-a".to_string()),
+            Path("default".to_string()),
         )
         .await
         .expect("delete_namespace");
