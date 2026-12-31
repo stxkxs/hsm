@@ -491,10 +491,29 @@ impl HashChain {
         limit: usize,
         matches: impl Fn(&AuditEvent) -> bool,
     ) -> (Vec<AuditEvent>, usize) {
-        let events = self.events.read();
+        Self::find_first(self.events.read().iter(), limit, matches)
+    }
+
+    /// Search the events held in memory, beginning with the newest.
+    ///
+    /// Returns the `limit` newest events that match, and how many match in all.
+    pub fn find_newest_events(
+        &self,
+        limit: usize,
+        matches: impl Fn(&AuditEvent) -> bool,
+    ) -> (Vec<AuditEvent>, usize) {
+        Self::find_first(self.events.read().iter().rev(), limit, matches)
+    }
+
+    /// The first `limit` events that match, and how many match in all
+    fn find_first<'a>(
+        events: impl Iterator<Item = &'a AuditEvent>,
+        limit: usize,
+        matches: impl Fn(&AuditEvent) -> bool,
+    ) -> (Vec<AuditEvent>, usize) {
         let mut found = Vec::new();
         let mut total = 0;
-        for event in events.iter().filter(|event| matches(event)) {
+        for event in events.filter(|event| matches(event)) {
             if found.len() < limit {
                 found.push(event.clone());
             }
@@ -748,10 +767,15 @@ mod tests {
             chain.append(create_test_event(i)).unwrap();
         }
 
-        let (found, total) = chain.find_events(2, |event| event.sequence % 3 == 0);
-        let found: Vec<u64> = found.iter().map(|event| event.sequence).collect();
-        assert_eq!(found, [3, 6]);
-        assert_eq!(total, 3);
+        let sequences = |(found, total): (Vec<AuditEvent>, usize)| {
+            let found: Vec<u64> = found.iter().map(|event| event.sequence).collect();
+            (found, total)
+        };
+        let every_third = |event: &AuditEvent| event.sequence.is_multiple_of(3);
+        let oldest = chain.find_events(2, every_third);
+        assert_eq!(sequences(oldest), (vec![3, 6], 3));
+        let newest = chain.find_newest_events(2, every_third);
+        assert_eq!(sequences(newest), (vec![9, 6], 3));
     }
 
     #[test]
