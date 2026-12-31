@@ -391,6 +391,14 @@ fn test_failed_new_key_does_not_appear_after_a_restart() {
     storage.store_key(&new, b"data", "test").unwrap_err();
     assert_eq!(fs::read(&journal_path).unwrap(), journal);
     fs::remove_file(&keys).unwrap();
+
+    // The folder is missing, so nobody knows which keys are new.
+    let error = storage.store_key(&existing, b"new", "test").unwrap_err();
+    assert!(
+        matches!(error, StorageError::NamespaceNotFound(_)),
+        "{error}"
+    );
+    assert_eq!(fs::read(&journal_path).unwrap(), journal);
     fs::rename(&away, &keys).unwrap();
 
     // A folder is in the place of the second file, so only the first one is written.
@@ -414,6 +422,41 @@ fn test_failed_new_key_does_not_appear_after_a_restart() {
     let storage = EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]).unwrap();
     assert!(!storage.key_exists(&new, "test").unwrap());
     assert_eq!(storage.load_key(&existing, "test").unwrap(), b"changed");
+}
+
+/// In a new folder, the keys of the missing one would not be found, so deleting them would look
+/// like a success. And new keys in there would be lost as soon as the old folder is back.
+#[test]
+fn test_missing_folder_is_not_created_again() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("known").unwrap();
+    let away = temp_dir.path().join("away");
+    let namespaces = temp_dir.path().join("namespaces");
+    let known = namespaces.join("known");
+
+    for restart in [false, true] {
+        if restart {
+            let path = temp_dir.path().to_path_buf();
+            storage = EncryptedFileStorage::open(path, &[42u8; 32]).unwrap();
+        }
+        for folder in [&namespaces, &known] {
+            fs::rename(folder, &away).unwrap();
+            storage.create_namespace("known").unwrap_err();
+            storage
+                .store_key(&KeyId::new("key"), b"data", "known")
+                .unwrap_err();
+            if folder == &namespaces {
+                storage.list_namespaces().unwrap_err();
+                storage.create_namespace("new").unwrap_err();
+            }
+            assert!(!folder.exists());
+            fs::rename(&away, folder).unwrap();
+        }
+    }
+
+    // The folder of a deleted namespace is not missing.
+    storage.delete_namespace("known").unwrap();
+    storage.create_namespace("known").unwrap();
 }
 
 /// If a folder can't be read, or is missing because its disk is not mounted, the key may still be there.
@@ -498,6 +541,10 @@ fn test_interrupted_delete_is_not_forgotten() {
         fs::remove_file(&folder).unwrap();
         fs::rename(&away, &folder).unwrap();
     }
+    let keys = namespace.join("keys");
+    fs::rename(&keys, &away).unwrap();
+    assert!(start().is_err());
+    fs::rename(&away, &keys).unwrap();
     let storage = start().unwrap();
     assert!(!storage.key_exists(&key_id, "test").unwrap());
 }

@@ -380,7 +380,7 @@ impl DefaultKeyManager {
     /// Write a key through to the durable backing store (no-op if none).
     fn persist_key(&self, namespace: &str, key: &Key) -> Result<()> {
         match self.lock_storage()? {
-            Some(mut storage) => self.write_key(&mut *storage, namespace, key),
+            Some(mut storage) => write_key(&mut *storage, namespace, key),
             None => Ok(()),
         }
     }
@@ -394,41 +394,28 @@ impl DefaultKeyManager {
         // Read the key after locking the storage. An older copy would undo what
         // another request changed in the meantime, or write back a deleted key.
         let key = self.store.get(namespace, key_id)?;
-        self.write_key(&mut *storage, namespace, &key)
+        write_key(&mut *storage, namespace, &key)
     }
+}
 
-    /// Write a key to the durable backing store.
-    fn write_key(
-        &self,
-        storage: &mut dyn StorageBackend,
-        namespace: &str,
-        key: &Key,
-    ) -> Result<()> {
-        let bytes = postcard::to_allocvec(key)
-            .map_err(|e| Error::StorageError(format!("failed to serialize key: {e}")))?;
-        // Create the namespace lazily and idempotently before the first write.
-        let exists = storage
-            .list_namespaces()
-            .map_err(|e| Error::StorageError(e.to_string()))?
-            .iter()
-            .any(|n| n == namespace);
-        if !exists {
-            // The namespace has keys, so it was there before, and its folder is missing
-            // now. In a new folder, the storage would not find those keys, and deleting
-            // them would look like a success.
-            if !self.store.list(namespace)?.is_empty() {
-                return Err(Error::StorageError(format!(
-                    "the storage of namespace {namespace} is missing"
-                )));
-            }
-            storage
-                .create_namespace(namespace)
-                .map_err(|e| Error::StorageError(e.to_string()))?;
-        }
+/// Write a key to the durable backing store.
+fn write_key(storage: &mut dyn StorageBackend, namespace: &str, key: &Key) -> Result<()> {
+    let bytes = postcard::to_allocvec(key)
+        .map_err(|e| Error::StorageError(format!("failed to serialize key: {e}")))?;
+    // Create the namespace lazily and idempotently before the first write.
+    let exists = storage
+        .list_namespaces()
+        .map_err(|e| Error::StorageError(e.to_string()))?
+        .iter()
+        .any(|n| n == namespace);
+    if !exists {
         storage
-            .store_key(&storage_key_id(&key.id), &bytes, namespace)
-            .map_err(|e| Error::StorageError(e.to_string()))
+            .create_namespace(namespace)
+            .map_err(|e| Error::StorageError(e.to_string()))?;
     }
+    storage
+        .store_key(&storage_key_id(&key.id), &bytes, namespace)
+        .map_err(|e| Error::StorageError(e.to_string()))
 }
 
 /// Map a key-manager [`KeyId`] (a UUID) to the storage layer's string-typed
@@ -1139,9 +1126,8 @@ mod tests {
         assert!(manager.get_metadata(&key_id, "prod").is_err());
     }
 
-    /// The folder of a namespace with keys is missing. In a new folder, the storage would
-    /// not find those keys, so deleting them would look like a success. And new keys in
-    /// there would be lost as soon as the old folder is back.
+    /// If the folder of a namespace is missing, new keys must not get a new folder: they
+    /// would be lost as soon as the old one is back.
     #[test]
     fn test_missing_namespace_folder_is_not_replaced() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1169,6 +1155,15 @@ mod tests {
 
         std::fs::rename(&away, &folder).expect("rename");
         manager.delete_key(&key_id, "prod").expect("delete");
+
+        // The same if the namespace has no keys any more.
+        std::fs::rename(&folder, &away).expect("rename");
+        assert!(matches!(
+            manager.generate_key(ed25519_spec("prod")),
+            Err(Error::StorageError(_))
+        ));
+        assert!(!folder.exists());
+        std::fs::rename(&away, &folder).expect("rename");
         drop(manager);
 
         let (manager, _) = start_with_storage(dir.path());

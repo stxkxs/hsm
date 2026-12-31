@@ -158,6 +158,7 @@ pub trait StorageBackend: Send + Sync {
     ///
     /// Returns an error if:
     /// - Namespace already exists
+    /// - Namespace existed before, and its folder is missing
     /// - IO error occurs
     fn create_namespace(&mut self, namespace: &str) -> StorageResult<()>;
 

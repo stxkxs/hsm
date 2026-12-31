@@ -583,6 +583,21 @@ mod tests {
         assert!(journal.replay().unwrap().is_empty());
     }
 
+    /// Whoever takes a journal that can't be read for an empty one loses its operations.
+    #[test]
+    #[cfg(unix)]
+    fn test_unreadable_journal_is_not_empty() {
+        let temp_dir = TempDir::new().unwrap();
+        let journal_path = temp_dir.path().join("journal.log");
+        let mut journal = WriteAheadLog::new(journal_path.clone()).unwrap();
+
+        // A link to itself can't be followed.
+        std::os::unix::fs::symlink(&journal_path, &journal_path).unwrap();
+        journal.replay().unwrap_err();
+        journal.truncate().unwrap_err();
+        assert!(WriteAheadLog::new(journal_path).is_err());
+    }
+
     /// Whoever asked for the operation was told that it failed, so it must not
     /// happen at the next start.
     #[test]
