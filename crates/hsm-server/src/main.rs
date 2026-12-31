@@ -367,18 +367,18 @@ async fn main() -> Result<()> {
     // configured (keys survive restart), in-memory otherwise.
     let key_manager = Arc::new(build_key_manager(&args, master_key)?);
 
-    // Initialize the tamper-evident audit logger. Every mutating/crypto REST
-    // operation records an event fail-closed before responding, and the
-    // /audit endpoint reads from this same logger.
+    // Initialize the tamper-evident audit logger. The REST API records an event
+    // before each change and before it returns a signature, and refuses the
+    // request if that fails. The /audit endpoint reads from this same logger.
     let audit_logger = Arc::new(open_audit_log(&args.audit_dir, audit_key)?);
 
     // Create REST API state, wiring the authorization managers (RBAC,
     // namespaces, ACLs are constructed inside AppState) and the audit logger.
     let app_state = AppState::with_key_manager(session_manager.clone(), key_manager.clone())
-        .with_audit_logger(audit_logger.clone());
+        .with_audit_logger(audit_logger);
 
     // Build REST API router
-    let rest_app = hsm_rest_api::create_router(app_state);
+    let rest_app = hsm_rest_api::create_router(app_state.clone());
 
     // Build metrics/health router with real metrics
     let server_state = ServerState {
@@ -469,8 +469,9 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Flush and stop the audit writer so no buffered events are lost on exit.
-    audit_logger.shutdown().await;
+    // Complete the changes that are under way, so that the audit log gets their
+    // results, then flush and stop the audit writer.
+    app_state.shutdown().await;
 
     info!("HSM Server stopped");
     Ok(())

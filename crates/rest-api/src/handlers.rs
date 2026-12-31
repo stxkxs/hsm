@@ -17,7 +17,7 @@ use axum::{
     Extension, Json,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use hsm_audit::EventType;
+use hsm_audit::{AuditEvent, AuditEventBuilder, EventType};
 use hsm_auth::{ClientIdentity, Permission};
 use hsm_crypto_engine::asymmetric::{ecdsa, ed25519, rsa};
 use hsm_key_manager::{
@@ -97,9 +97,9 @@ fn require_acl(
 /// Record an audit event fail-closed.
 ///
 /// If an audit logger is attached and the write fails, the operation is failed
-/// (`ApiError::Internal`) so that no crypto or key-lifecycle action completes
-/// without a durable, tamper-evident record. When no logger is attached (unit
-/// tests), this is a no-op.
+/// (`ApiError::Internal`) so that no signature is returned without a durable,
+/// tamper-evident record. When no logger is attached (unit tests), this is a
+/// no-op. A change needs more than this, see [`audited_change`].
 async fn audit_success(
     state: &AppState,
     event_type: EventType,
@@ -153,22 +153,118 @@ async fn audit_failure(
     }
 }
 
-/// Run a blocking key-manager operation on the dedicated blocking thread pool,
-/// off the async runtime workers.
+/// A change of a key, a namespace or a webhook, as the audit log names it.
+struct Change {
+    event_type: EventType,
+    operation: &'static str,
+    /// Who makes the change, and what is changed
+    entry: AuditEventBuilder,
+}
+
+impl Change {
+    /// `id` is what is changed, or `None` if the change creates it.
+    fn new(
+        event_type: EventType,
+        operation: &'static str,
+        namespace: &str,
+        identity: &ClientIdentity,
+        id: Option<String>,
+    ) -> Self {
+        let entry = AuditEvent::builder()
+            .namespace(namespace)
+            .client_id(&identity.common_name);
+        let entry = match id {
+            Some(id) => entry.key_id(id),
+            None => entry,
+        };
+        Self {
+            event_type,
+            operation,
+            entry,
+        }
+    }
+}
+
+/// Make a change that must not be missing in the audit log.
 ///
-/// Key generation/rotation are CPU-bound (RSA) and persistence does blocking
-/// disk I/O; executing them on a runtime worker would block every other request
-/// scheduled on that worker. The closure's own `Result` is returned unchanged so
-/// callers can still branch on it (e.g. to emit a failure audit event); only a
-/// task panic is mapped to `ApiError::Internal`.
-async fn spawn_km<T, F>(f: F) -> Result<T>
+/// An `authorization` entry comes first. If it cannot be written, the request
+/// fails and nothing changes. An entry with the result follows the change. Its
+/// metadata has the number of the first one, and its ID is the one that `new_id`
+/// returns, if the change made something new.
+///
+/// The `Result` of `make` is returned as it is, with one exception: if the change
+/// is made but its result cannot be logged, that is an error.
+///
+/// All of this runs in a task of its own, which goes on if the client closes the
+/// connection or the request takes too long. `make` runs on the blocking thread
+/// pool. Key generation is CPU-bound (RSA can take hundreds of ms) and persistence
+/// does blocking disk I/O, which would stall every other request on the same
+/// runtime worker.
+async fn audited_change<T, E>(
+    state: &AppState,
+    change: Change,
+    make: impl FnOnce() -> std::result::Result<T, E> + Send + 'static,
+    new_id: fn(&T) -> Option<String>,
+) -> Result<std::result::Result<T, E>>
 where
-    F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
+    E: std::fmt::Display + Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| ApiError::Internal(format!("key-manager task panicked: {}", e)))
+    let running = state.begin_change()?;
+    let audit = state.audit.clone();
+    let task = tokio::spawn(async move {
+        let _running = running;
+        let log = async |entry: AuditEventBuilder| match &audit {
+            Some(audit) => audit.log(entry).await.map(Some),
+            None => Ok(None),
+        };
+        let audit_error = |e| ApiError::Internal(format!("audit write failed: {}", e));
+
+        let authorization = change.entry.clone();
+        let authorization = authorization
+            .event_type(EventType::Authorization)
+            .operation(format!("authorize_{}", change.operation))
+            .success();
+        let number = log(authorization).await.map_err(audit_error)?;
+
+        let made = tokio::task::spawn_blocking(make).await;
+        let new_id = match &made {
+            Ok(Ok(made)) => new_id(made),
+            _ => None,
+        };
+        let result = match &new_id {
+            Some(id) => change.entry.key_id(id),
+            None => change.entry,
+        };
+        let result = match &made {
+            Ok(Ok(_)) => result.success(),
+            Ok(Err(e)) => result.failure(e.to_string()),
+            Err(_) => result.failure("internal error, the change may have been made"),
+        };
+        let result = result
+            .event_type(change.event_type)
+            .operation(change.operation)
+            .metadata(serde_json::json!({ "authorization": number }));
+        let logged = log(result).await;
+        if let Err(e) = &logged {
+            tracing::error!(
+                error = %e,
+                authorization = number,
+                operation = change.operation,
+                made = matches!(made, Ok(Ok(_))),
+                new_id,
+                "The audit log may have no result of this change"
+            );
+        }
+
+        let made = made.map_err(|e| ApiError::Internal(format!("the change panicked: {}", e)))?;
+        if made.is_ok() {
+            logged.map_err(audit_error)?;
+        }
+        Ok(made)
+    });
+    task.await
+        .map_err(|e| ApiError::Internal(format!("the task of a change panicked: {}", e)))?
 }
 
 // ============================================================================
@@ -445,50 +541,34 @@ pub async fn generate_key(
         labels: request.labels.clone(),
     };
 
-    // Generate the key on the blocking thread pool. Key generation is CPU-bound
-    // (RSA can take hundreds of ms) and write-through persistence does blocking
-    // disk I/O; running either on the async runtime workers would stall every
-    // other in-flight request on that worker.
+    let change = Change::new(
+        EventType::KeyGeneration,
+        "generate_key",
+        &namespace,
+        &identity,
+        None,
+    );
     let km = state.key_manager.clone();
-    let gen_result = spawn_km(move || km.generate_key(spec)).await?;
-    let key_id = match gen_result {
-        Ok(id) => id,
-        Err(e) => {
-            audit_failure(
-                &state,
-                EventType::KeyGeneration,
-                "generate_key",
-                &namespace,
-                &identity.common_name,
-                None,
-                &e.to_string(),
-            )
-            .await;
-            return Err(ApiError::Internal(format!("Key generation failed: {}", e)));
-        }
+    let acls = state.acls.clone();
+    let generate = move || {
+        let key_id = km.generate_key(spec)?;
+        // Create a per-key ACL row so subsequent operations are governed by layer 3.
+        // Created unrestricted (any client with the right RBAC permission and
+        // namespace access may use it); operators can later restrict it.
+        acls.create_acl(key_id.to_string(), false);
+        Ok(key_id)
     };
+    let key_id = audited_change(&state, change, generate, |key_id| Some(key_id.to_string()))
+        .await?
+        .map_err(|e: KeyManagerError| {
+            ApiError::Internal(format!("Key generation failed: {}", e))
+        })?;
 
     // Get the key to retrieve public key
     let key = state
         .key_manager
         .get_key(&key_id, &namespace)
         .map_err(|e| ApiError::Internal(format!("Failed to retrieve key: {}", e)))?;
-
-    // Create a per-key ACL row so subsequent operations are governed by layer 3.
-    // Created unrestricted (any client with the right RBAC permission and
-    // namespace access may use it); operators can later restrict it.
-    state.acls.create_acl(key_id.to_string(), false);
-
-    // Audit fail-closed BEFORE returning success.
-    audit_success(
-        &state,
-        EventType::KeyGeneration,
-        "generate_key",
-        &namespace,
-        &identity.common_name,
-        Some(key_id.to_string()),
-    )
-    .await?;
 
     // Encode public key
     let public_key = key.public_material.as_ref().map(|pk| BASE64.encode(pk));
@@ -587,44 +667,32 @@ pub async fn delete_key(
         Permission::DeleteKey,
     )?;
 
-    // Delete strictly within the caller's namespace (blocking pool: disk I/O).
+    // Delete strictly within the caller's namespace.
+    let change = Change::new(
+        EventType::KeyDeletion,
+        "delete_key",
+        &namespace,
+        &identity,
+        Some(key_id.to_string()),
+    );
     let km = state.key_manager.clone();
-    let delete_ns = namespace.clone();
-    let delete_result = spawn_km(move || km.delete_key(&key_id, &delete_ns)).await?;
-    if let Err(e) = delete_result {
-        audit_failure(
-            &state,
-            EventType::KeyDeletion,
-            "delete_key",
-            &namespace,
-            &identity.common_name,
-            Some(key_id.to_string()),
-            &e.to_string(),
-        )
-        .await;
-        return Err(match e {
+    let acls = state.acls.clone();
+    let delete = move || {
+        km.delete_key(&key_id, &namespace)?;
+        // Drop the per-key ACL row now that the key is gone.
+        acls.delete_acl(&key_id.to_string());
+        Ok(())
+    };
+    audited_change(&state, change, delete, |_| None)
+        .await?
+        .map_err(|e| match e {
             KeyManagerError::KeyNotFound(_)
             | KeyManagerError::NamespaceNotFound(_)
             | KeyManagerError::NamespaceViolation { .. } => {
                 ApiError::NotFound(format!("Key not found: {}", e))
             }
             _ => ApiError::Internal(format!("Key deletion failed: {}", e)),
-        });
-    }
-
-    // Drop the per-key ACL row now that the key is gone.
-    state.acls.delete_acl(&key_id.to_string());
-
-    // Audit fail-closed before returning success.
-    audit_success(
-        &state,
-        EventType::KeyDeletion,
-        "delete_key",
-        &namespace,
-        &identity.common_name,
-        Some(key_id.to_string()),
-    )
-    .await?;
+        })?;
 
     metrics::counter!("rest_api.keys.deleted").increment(1);
 
@@ -665,46 +733,31 @@ pub async fn rotate_key(
         .get_metadata(&key_id_parsed, &namespace)
         .map_err(|e| ApiError::NotFound(format!("Key not found: {}", e)))?;
 
-    // Rotate key on the blocking pool (generates a fresh key + persists).
+    let change = Change::new(
+        EventType::KeyRotation,
+        "rotate_key",
+        &namespace,
+        &identity,
+        Some(key_id_parsed.to_string()),
+    );
     let km = state.key_manager.clone();
+    let acls = state.acls.clone();
     let rotate_ns = namespace.clone();
-    let rotate_result = spawn_km(move || km.rotate_key(&key_id_parsed, &rotate_ns)).await?;
-    let new_key_id = match rotate_result {
-        Ok(id) => id,
-        Err(e) => {
-            audit_failure(
-                &state,
-                EventType::KeyRotation,
-                "rotate_key",
-                &namespace,
-                &identity.common_name,
-                Some(key_id_parsed.to_string()),
-                &e.to_string(),
-            )
-            .await;
-            return Err(ApiError::Internal(format!("Key rotation failed: {}", e)));
-        }
+    let rotate = move || {
+        let new_key_id = km.rotate_key(&key_id_parsed, &rotate_ns)?;
+        // Provision an ACL row for the new key version.
+        acls.create_acl(new_key_id.to_string(), false);
+        Ok(new_key_id)
     };
+    let new_key_id = audited_change(&state, change, rotate, |key_id| Some(key_id.to_string()))
+        .await?
+        .map_err(|e: KeyManagerError| ApiError::Internal(format!("Key rotation failed: {}", e)))?;
 
     // Get the new key
     let new_key = state
         .key_manager
         .get_key(&new_key_id, &namespace)
         .map_err(|e| ApiError::Internal(format!("Failed to retrieve rotated key: {}", e)))?;
-
-    // Provision an ACL row for the new key version.
-    state.acls.create_acl(new_key_id.to_string(), false);
-
-    // Audit fail-closed before returning success.
-    audit_success(
-        &state,
-        EventType::KeyRotation,
-        "rotate_key",
-        &namespace,
-        &identity.common_name,
-        Some(new_key_id.to_string()),
-    )
-    .await?;
 
     let public_key = new_key.public_material.as_ref().map(|pk| BASE64.encode(pk));
 
@@ -1262,19 +1315,19 @@ pub async fn create_namespace(
         ));
     }
     let name = resolve_namespace(&state, &identity, Some(name))?;
-    state
-        .namespaces
-        .create_namespace(&name)
-        .map_err(|e| ApiError::Conflict(e.to_string()))?;
-    audit_success(
-        &state,
+    let change = Change::new(
         EventType::ConfigChange,
         "create_namespace",
         &name,
-        &identity.common_name,
+        &identity,
         None,
-    )
-    .await?;
+    );
+    let namespaces = state.namespaces.clone();
+    let new_name = name.clone();
+    let create = move || namespaces.create_namespace(&new_name);
+    audited_change(&state, change, create, |_| None)
+        .await?
+        .map_err(|e| ApiError::Conflict(e.to_string()))?;
     Ok((StatusCode::CREATED, Json(namespace_response(&state, &name))))
 }
 
@@ -1300,19 +1353,19 @@ pub async fn delete_namespace(
 ) -> Result<StatusCode> {
     require_rbac(&state, &identity, Permission::ManageNamespaces)?;
     let name = resolve_namespace(&state, &identity, Some(&name))?;
-    state
-        .namespaces
-        .delete_namespace(&name)
-        .map_err(|_| ApiError::NotFound(format!("namespace {} not found", name)))?;
-    audit_success(
-        &state,
+    let change = Change::new(
         EventType::ConfigChange,
         "delete_namespace",
         &name,
-        &identity.common_name,
+        &identity,
         None,
-    )
-    .await?;
+    );
+    let namespaces = state.namespaces.clone();
+    let old_name = name.clone();
+    let delete = move || namespaces.delete_namespace(&old_name);
+    audited_change(&state, change, delete, |_| None)
+        .await?
+        .map_err(|_| ApiError::NotFound(format!("namespace {} not found", name)))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1416,16 +1469,16 @@ pub async fn create_webhook(
         .with_namespace(&namespace)
         .with_filter(filter);
     let stored = webhook.clone();
-    state.webhooks.register(webhook);
-    audit_success(
-        &state,
+    let change = Change::new(
         EventType::ConfigChange,
         "create_webhook",
-        &identity.namespace,
-        &identity.common_name,
+        &namespace,
+        &identity,
         Some(stored.id.clone()),
-    )
-    .await?;
+    );
+    let webhooks = state.webhooks.clone();
+    let create = move || Ok::<_, ApiError>(webhooks.register(webhook));
+    audited_change(&state, change, create, |_| None).await??;
     Ok((StatusCode::CREATED, Json(webhook_response(&stored))))
 }
 
@@ -1448,40 +1501,37 @@ pub async fn update_webhook(
     Json(req): Json<WebhookCreateRequest>,
 ) -> Result<Json<WebhookResponse>> {
     require_rbac(&state, &identity, Permission::ManageWebhooks)?;
-    find_webhook(&state, &identity, &id)?;
-    // Validate the event list before mutating.
+    let mut webhook = find_webhook(&state, &identity, &id)?;
     let filter = events_to_filter(&req.events)?;
-    let mut valid = Ok(());
-    let updated = state
-        .webhooks
-        .update(&id, |w| {
-            let mut config = w.config.clone();
-            if !req.url.trim().is_empty() {
-                config.url = req.url.clone();
-            }
-            if let Some(secret) = req.secret.as_deref().filter(|s| !s.is_empty()) {
-                config.secret = secret.to_string();
-            }
-            valid = config.validate();
-            if valid.is_err() {
-                return;
-            }
-            w.config = config;
-            if !req.events.is_empty() {
-                w.filter = filter;
-            }
-        })
-        .ok_or_else(|| ApiError::NotFound(format!("webhook {} not found", id)))?;
-    valid.map_err(ApiError::BadRequest)?;
-    audit_success(
-        &state,
+    let apply = move |w: &mut Webhook| {
+        if !req.url.trim().is_empty() {
+            w.config.url = req.url.clone();
+        }
+        if let Some(secret) = req.secret.as_deref().filter(|s| !s.is_empty()) {
+            w.config.secret = secret.to_string();
+        }
+        if !req.events.is_empty() {
+            w.filter = filter.clone();
+        }
+    };
+    // Validate a copy before mutating.
+    apply(&mut webhook);
+    webhook.config.validate().map_err(ApiError::BadRequest)?;
+
+    let change = Change::new(
         EventType::ConfigChange,
         "update_webhook",
         &identity.namespace,
-        &identity.common_name,
-        Some(id),
-    )
-    .await?;
+        &identity,
+        Some(id.clone()),
+    );
+    let webhooks = state.webhooks.clone();
+    let update = move || {
+        webhooks
+            .update(&id, apply)
+            .ok_or_else(|| ApiError::NotFound(format!("webhook {} not found", id)))
+    };
+    let updated = audited_change(&state, change, update, |_| None).await??;
     Ok(Json(webhook_response(&updated)))
 }
 
@@ -1493,19 +1543,20 @@ pub async fn delete_webhook(
 ) -> Result<StatusCode> {
     require_rbac(&state, &identity, Permission::ManageWebhooks)?;
     find_webhook(&state, &identity, &id)?;
-    state
-        .webhooks
-        .delete(&id)
-        .ok_or_else(|| ApiError::NotFound(format!("webhook {} not found", id)))?;
-    audit_success(
-        &state,
+    let change = Change::new(
         EventType::ConfigChange,
         "delete_webhook",
         &identity.namespace,
-        &identity.common_name,
-        Some(id),
-    )
-    .await?;
+        &identity,
+        Some(id.clone()),
+    );
+    let webhooks = state.webhooks.clone();
+    let delete = move || {
+        webhooks
+            .delete(&id)
+            .ok_or_else(|| ApiError::NotFound(format!("webhook {} not found", id)))
+    };
+    audited_change(&state, change, delete, |_| None).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1557,6 +1608,7 @@ pub struct TestWebhookResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hsm_audit::{AsyncAuditConfig, AsyncAuditLogger, OperationResult, StorageConfig};
 
     #[test]
     fn test_health_response_serialization() {
@@ -1698,11 +1750,73 @@ mod tests {
             .is_err());
     }
 
+    /// A state with an audit log in a directory of its own.
+    fn test_state_with_audit() -> (
+        AppState,
+        std::sync::Arc<AsyncAuditLogger>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = AsyncAuditConfig {
+            storage: StorageConfig {
+                base_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let logger = std::sync::Arc::new(AsyncAuditLogger::new(config).expect("audit logger"));
+        (test_state().with_audit_logger(logger.clone()), logger, dir)
+    }
+
+    fn test_change() -> Change {
+        let id = Some("a-key".to_string());
+        let admin = admin_identity();
+        Change::new(EventType::KeyDeletion, "delete_key", "default", &admin, id)
+    }
+
+    #[tokio::test]
+    async fn a_change_that_panics_is_logged_as_a_failure() {
+        let (state, logger, _dir) = test_state_with_audit();
+        let make = || -> Result<()> { panic!("a bug") };
+        let made = audited_change(&state, test_change(), make, |_| None).await;
+
+        assert!(matches!(made, Err(ApiError::Internal(_))));
+        let entry = logger.get_event(2).expect("the result");
+        assert_eq!(entry.event_type, EventType::KeyDeletion);
+        assert_eq!(entry.key_id.as_deref(), Some("a-key"));
+        assert!(matches!(entry.result, OperationResult::Failure { .. }));
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_change_says_why_even_if_the_log_has_no_result() {
+        let (state, logger, _dir) = test_state_with_audit();
+        let (close, closed) = std::sync::mpsc::channel();
+        let make = move || -> Result<()> {
+            closed.recv().expect("the log is closed");
+            Err(ApiError::NotFound("a-key".to_string()))
+        };
+        let close_the_log = async {
+            while logger.current_sequence() < 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            logger.shutdown().await;
+            close.send(()).expect("the change is under way");
+        };
+        let made = audited_change(&state, test_change(), make, |_| None);
+        let both = async { tokio::join!(made, close_the_log) };
+        let limit = std::time::Duration::from_secs(10);
+        let (made, ()) = tokio::time::timeout(limit, both).await.expect("in time");
+
+        assert!(matches!(made, Ok(Err(ApiError::NotFound(_)))));
+        assert_eq!(logger.current_sequence(), 1);
+    }
+
     #[tokio::test]
     async fn generate_key_handler_succeeds_via_blocking_pool() {
-        // Exercises the full generate path now that key generation runs on the
-        // blocking thread pool (RBAC -> namespace -> spawn_blocking generate ->
-        // ACL -> audit -> response).
+        // Exercises the full generate path, with key generation on the blocking
+        // thread pool (RBAC -> namespace -> spawn_blocking generate -> ACL ->
+        // audit -> response).
         let state = test_state();
         let admin = admin_identity();
 

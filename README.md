@@ -179,6 +179,7 @@ grpcurl -plaintext -d '{
 - **Namespace Isolation**: Complete logical separation between tenants
 
 #### Audit Trail
+- **Changes**: Each change of a key, a namespace or a webhook over the REST API has an event before it is made and one with its result. Without the first, nothing changes
 - **Hash Chain**: Every audit event links to the previous event via cryptographic hash
 - **Merkle Tree**: One root covers all events, and a checkpoint on disk keeps it
 - **Tamper Detection**: The server checks the whole log on startup and refuses one that was changed. A key derived from the master key protects the checkpoint

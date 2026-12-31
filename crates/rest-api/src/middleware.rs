@@ -17,6 +17,7 @@ use hsm_auth::{
 use hsm_key_manager::{DefaultKeyManager, KeyManager};
 use hsm_webhooks::WebhookRegistry;
 use std::sync::Arc;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 /// Application state shared across handlers
 #[derive(Clone)]
@@ -36,11 +37,13 @@ pub struct AppState {
     /// Webhook registry — stores event-notification registrations served by the
     /// `/webhooks` routes and consulted by the dispatcher on lifecycle events.
     pub webhooks: Arc<WebhookRegistry>,
-    /// Tamper-evident audit logger. When present, every crypto and
-    /// key-lifecycle operation is logged fail-closed before the response is
-    /// returned. `None` only in lightweight unit tests that do not exercise
-    /// the audit path.
+    /// Tamper-evident audit logger. When present, every change has an entry
+    /// before it is made and one with its result, and every signature has one
+    /// before it is returned. `None` only in lightweight unit tests that do not
+    /// exercise the audit path.
     pub audit: Option<Arc<AsyncAuditLogger>>,
+    /// Each change holds this for reading until its result is logged.
+    changes: Arc<RwLock<()>>,
     /// Start time for uptime calculation
     pub start_time: std::time::Instant,
 }
@@ -57,6 +60,7 @@ impl AppState {
             acls: Arc::new(AclManager::new()),
             webhooks: Arc::new(WebhookRegistry::new()),
             audit: None,
+            changes: Arc::default(),
             start_time: std::time::Instant::now(),
         }
     }
@@ -75,6 +79,7 @@ impl AppState {
             acls: Arc::new(AclManager::new()),
             webhooks: Arc::new(WebhookRegistry::new()),
             audit: None,
+            changes: Arc::default(),
             start_time: std::time::Instant::now(),
         }
     }
@@ -86,6 +91,22 @@ impl AppState {
     pub fn with_audit_logger(mut self, audit: Arc<AsyncAuditLogger>) -> Self {
         self.audit = Some(audit);
         self
+    }
+
+    /// Begin a change. [`Self::shutdown`] waits until the result is dropped.
+    pub(crate) fn begin_change(&self) -> Result<OwnedRwLockReadGuard<()>, ApiError> {
+        let changes = self.changes.clone();
+        changes
+            .try_read_owned()
+            .map_err(|_| ApiError::ServiceUnavailable)
+    }
+
+    /// Complete the running changes, begin no others, and close the audit log.
+    pub async fn shutdown(&self) {
+        let _no_changes = self.changes.write().await;
+        if let Some(audit) = &self.audit {
+            audit.shutdown().await;
+        }
     }
 }
 

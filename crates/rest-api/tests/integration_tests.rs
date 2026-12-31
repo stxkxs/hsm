@@ -1683,8 +1683,8 @@ async fn test_sign_produces_persisted_audit_record_readable_via_audit_endpoint()
     // The hash chain must contain both the key-generation and the sign events,
     // and the chain must verify (tamper-evident).
     assert!(
-        logger.current_sequence() >= 2,
-        "expected at least key-generation + sign events, got {}",
+        logger.current_sequence() >= 3,
+        "expected at least two key-generation events and a sign event, got {}",
         logger.current_sequence()
     );
     assert!(logger.verify_integrity().is_ok());
@@ -1708,7 +1708,7 @@ async fn test_sign_produces_persisted_audit_record_readable_via_audit_endpoint()
     let json = body_to_json(response.into_body()).await;
     let entries = json["entries"].as_array().expect("entries array");
     assert!(
-        json["total"].as_u64().unwrap() >= 2,
+        json["total"].as_u64().unwrap() >= 3,
         "audit endpoint should report the persisted events"
     );
 
@@ -1962,8 +1962,8 @@ async fn test_audit_log_shows_only_the_callers_namespace() {
         for uri in ["/audit", "/audit?namespace=tenant-a"] {
             let (status, log) = call(&state, &token, Method::GET, uri, nothing.clone()).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(log["total"], 1, "{uri}: {log}");
-            assert_eq!(log["entries"][0]["resource"], key_ids[0], "{uri}: {log}");
+            assert_eq!(log["total"], 2, "{uri}: {log}");
+            assert_eq!(log["entries"][1]["resource"], key_ids[0], "{uri}: {log}");
         }
 
         let uri = "/audit?namespace=tenant-b";
@@ -2008,6 +2008,354 @@ async fn test_audit_write_failure_fails_the_operation() {
     );
 }
 
+// =============================================================================
+// Changes and their audit entries
+// =============================================================================
+
+type SharedStorage = Arc<std::sync::Mutex<hsm_storage::EncryptedFileStorage>>;
+
+/// Like [`test_app_state_with_audit`], with keys that are stored in files.
+fn test_app_state_with_files() -> (
+    AppState,
+    Arc<AsyncAuditLogger>,
+    SharedStorage,
+    [tempfile::TempDir; 2],
+) {
+    use hsm_storage::{EncryptedFileStorage, MasterKey};
+
+    let (mut state, logger, audit_dir) = test_app_state_with_audit();
+    let dir = tempfile::tempdir().unwrap();
+    let master_key = MasterKey::from_bytes(vec![0x55; 32]).unwrap();
+    let storage = EncryptedFileStorage::new(dir.path().to_path_buf(), master_key).unwrap();
+    let storage = Arc::new(std::sync::Mutex::new(storage));
+    let key_manager = hsm_key_manager::DefaultKeyManager::with_storage(storage.clone());
+    state.key_manager = Arc::new(key_manager);
+    (state, logger, storage, [audit_dir, dir])
+}
+
+/// Let no change of a key finish until the result is dropped.
+fn hold(storage: &SharedStorage) -> std::sync::mpsc::Sender<()> {
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let storage = storage.clone();
+    std::thread::spawn(move || {
+        let _storage = storage.lock().unwrap();
+        held.send(()).unwrap();
+        let _ = released.recv();
+    });
+    is_held.recv().unwrap();
+    release
+}
+
+/// Type, operation, key ID, result and metadata of the entries after the first `skip` ones, once
+/// there are `count` of them.
+async fn entries(
+    logger: &AsyncAuditLogger,
+    skip: u64,
+    count: u64,
+) -> Vec<(String, String, Option<String>, String, serde_json::Value)> {
+    let last = skip + count;
+    let written = async {
+        while logger.current_sequence() < last {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let limit = std::time::Duration::from_secs(10);
+    let written = tokio::time::timeout(limit, written).await;
+    let found = logger.current_sequence() - skip;
+    assert!(written.is_ok(), "{found} entries instead of {count}");
+
+    let entries = logger.get_events_range(skip + 1, last).unwrap();
+    let text = |value: serde_json::Value| match value {
+        serde_json::Value::String(text) => text,
+        value => value["failure"]["reason"].as_str().unwrap().to_string(),
+    };
+    let entries = entries.into_iter().map(|entry| {
+        let event_type = text(serde_json::to_value(&entry.event_type).unwrap());
+        let result = text(serde_json::to_value(&entry.result).unwrap());
+        let metadata = entry.metadata.unwrap_or_default();
+        (event_type, entry.operation, entry.key_id, result, metadata)
+    });
+    entries.collect()
+}
+
+/// If the audit log cannot be written, the answer is an error and everything is as before.
+#[tokio::test]
+async fn test_nothing_changes_without_an_audit_entry() {
+    let (state, logger, _storage, _dirs) = test_app_state_with_files();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let nothing = serde_json::Value::Null;
+    let webhook = serde_json::json!({
+        "url": "https://example.com/hook",
+        "events": ["key.created"],
+        "secret": "0123456789abcdef",
+    });
+    let other_webhook = serde_json::json!({
+        "url": "https://example.com/other",
+        "events": ["key.deleted"],
+        "secret": "fedcba9876543210",
+    });
+    let key_id = generate_key_for(&state, &admin, "SIGN").await;
+    let (_, created) = call(&state, &admin, Method::POST, "/webhooks", webhook.clone()).await;
+    let key = format!("/keys/{key_id}");
+    let hook = format!("/webhooks/{}", created["id"].as_str().unwrap());
+    let everything = async || {
+        let mut answers = Vec::new();
+        for uri in ["/keys", "/namespaces", "/webhooks"] {
+            answers.push(call(&state, &admin, Method::GET, uri, nothing.clone()).await);
+        }
+        answers
+    };
+
+    logger.shutdown().await;
+    let entries = logger.current_sequence();
+    let refused = async |method: Method, uri: &str, body: &serde_json::Value| {
+        let before = everything().await;
+        let (status, _) = call(&state, &admin, method.clone(), uri, body.clone()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method} {uri}");
+        assert_eq!(everything().await, before, "{method} {uri}");
+    };
+    let spec = serde_json::json!({ "algorithm": "ED25519", "purpose": "SIGN" });
+    let namespace = serde_json::json!({ "name": "default" });
+    refused(Method::POST, "/keys", &spec).await;
+    refused(Method::POST, &format!("{key}/rotate"), &nothing).await;
+    refused(Method::DELETE, &key, &nothing).await;
+    refused(Method::POST, "/webhooks", &webhook).await;
+    refused(Method::PUT, &hook, &other_webhook).await;
+    refused(Method::DELETE, &hook, &nothing).await;
+    refused(Method::POST, "/namespaces", &namespace).await;
+    state.namespaces.create_namespace("default").unwrap();
+    refused(Method::DELETE, "/namespaces/default", &nothing).await;
+    assert_eq!(logger.current_sequence(), entries);
+}
+
+/// The entry before a change says who may change what, and the one after it what came of it.
+#[tokio::test]
+async fn test_each_change_has_an_entry_before_it_and_one_with_its_result() {
+    let (state, logger, _dir) = test_app_state_with_audit();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+
+    // A webhook gets its ID before it is registered, so both entries have it.
+    let webhook = serde_json::json!({
+        "url": "https://example.com/hook",
+        "events": ["key.created"],
+        "secret": "0123456789abcdef",
+    });
+    let (_, created) = call(&state, &admin, Method::POST, "/webhooks", webhook.clone()).await;
+    let webhook_id = created["id"].as_str().unwrap();
+    let log = entries(&logger, 0, 2).await;
+    let names = [&log[0], &log[1]].map(|entry| (entry.0.as_str(), entry.1.as_str()));
+    let authorization = ("authorization", "authorize_create_webhook");
+    assert_eq!(names, [authorization, ("config_change", "create_webhook")]);
+    for entry in &log {
+        assert_eq!(
+            (entry.2.as_deref(), entry.3.as_str()),
+            (Some(webhook_id), "success")
+        );
+    }
+    assert_eq!(log[1].4, serde_json::json!({ "authorization": 1 }));
+
+    let mut skip = 2;
+    // `before` is the ID in the first entry. The second one has the same, unless something new was made.
+    let mut check = async |method: Method,
+                           uri: String,
+                           body: serde_json::Value,
+                           names: [&str; 2],
+                           before: Option<&str>,
+                           result: &str| {
+        let (status, answer) = call(&state, &admin, method, &uri, body).await;
+        let [event_type, operation] = names;
+        assert_eq!(status.is_success(), result == "success", "{operation}");
+        let log = entries(&logger, skip, 2).await;
+        let id = before.map(str::to_string);
+        let new_id = answer["key_id"].as_str().map(str::to_string);
+        let authorization = (
+            "authorization".to_string(),
+            format!("authorize_{operation}"),
+            id.clone(),
+            "success".to_string(),
+            serde_json::Value::Null,
+        );
+        assert_eq!(log[0], authorization);
+        let made = (
+            event_type.to_string(),
+            operation.to_string(),
+            new_id.or(id),
+            result.to_string(),
+            serde_json::json!({ "authorization": skip + 1 }),
+        );
+        assert_eq!(log[1], made);
+        skip += 2;
+        assert_eq!(logger.current_sequence(), skip);
+        answer
+    };
+
+    let nothing = serde_json::Value::Null;
+    let spec = serde_json::json!({ "algorithm": "ED25519", "purpose": "SIGN" });
+    let names = ["key_generation", "generate_key"];
+    let uri = "/keys".to_string();
+    let key = check(Method::POST, uri, spec, names, None, "success").await;
+    let old = key["key_id"].as_str().unwrap();
+
+    let names = ["key_rotation", "rotate_key"];
+    let uri = format!("/keys/{old}/rotate");
+    let body = nothing.clone();
+    let key = check(Method::POST, uri, body, names, Some(old), "success").await;
+    let new = key["key_id"].as_str().unwrap();
+    assert_ne!(new, old);
+
+    let names = ["key_deletion", "delete_key"];
+    let uri = format!("/keys/{new}");
+    let not_found = format!("Key not found: {new}");
+    for result in ["success", not_found.as_str()] {
+        let body = nothing.clone();
+        check(Method::DELETE, uri.clone(), body, names, Some(new), result).await;
+    }
+
+    let names = ["config_change", "create_namespace"];
+    let body = serde_json::json!({ "name": "default" });
+    let exists = "Internal error: Namespace default already exists";
+    for result in ["success", exists] {
+        let uri = "/namespaces".to_string();
+        check(Method::POST, uri, body.clone(), names, None, result).await;
+    }
+    let names = ["config_change", "delete_namespace"];
+    let missing = "Internal error: Namespace default does not exist";
+    for result in ["success", missing] {
+        let uri = "/namespaces/default".to_string();
+        check(Method::DELETE, uri, nothing.clone(), names, None, result).await;
+    }
+
+    let names = ["config_change", "update_webhook"];
+    let uri = format!("/webhooks/{webhook_id}");
+    check(
+        Method::PUT,
+        uri.clone(),
+        webhook,
+        names,
+        Some(webhook_id),
+        "success",
+    )
+    .await;
+    let names = ["config_change", "delete_webhook"];
+    check(
+        Method::DELETE,
+        uri,
+        nothing,
+        names,
+        Some(webhook_id),
+        "success",
+    )
+    .await;
+}
+
+/// Neither a closed connection nor a timeout keeps the result of a change out of the log.
+#[tokio::test]
+async fn test_a_change_is_completed_and_logged_without_its_client() {
+    let (state, logger, storage, dirs) = test_app_state_with_files();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let spec = serde_json::json!({ "algorithm": "ED25519", "purpose": "SIGN" });
+    let keys = async || {
+        let null = serde_json::Value::Null;
+        call(&state, &admin, Method::GET, "/keys", null).await.1["keys"].clone()
+    };
+
+    let mut key_id = String::new();
+    for (number, operation) in ["generate_key", "rotate_key", "delete_key"]
+        .iter()
+        .enumerate()
+    {
+        let (method, uri) = match number {
+            0 => (Method::POST, "/keys".to_string()),
+            1 => (Method::POST, format!("/keys/{key_id}/rotate")),
+            _ => (Method::DELETE, format!("/keys/{key_id}")),
+        };
+        let release = hold(&storage);
+        let request = call(&state, &admin, method, &uri, spec.clone());
+        let limit = std::time::Duration::from_millis(200);
+        let answer = tokio::time::timeout(limit, request).await;
+        assert!(
+            answer.is_err(),
+            "{operation}: the client is gone before the answer"
+        );
+
+        // The change is still under way, and its first entry is on the disk.
+        let skip = 2 * number as u64;
+        let first = entries(&logger, skip, 1).await.remove(0);
+        assert_eq!(first.1, format!("authorize_{operation}"));
+        let log = std::fs::read_to_string(dirs[0].path().join("audit.log")).unwrap();
+        assert_eq!(log.lines().count() as u64, skip + 1);
+
+        drop(release);
+        let result = entries(&logger, skip, 2).await.remove(1);
+        assert_eq!(
+            (result.1.as_str(), result.3.as_str()),
+            (*operation, "success")
+        );
+        key_id = result.2.unwrap();
+        // The access list of the key changes with it.
+        let has_access_list = state.acls.get_acl(&key_id).is_some();
+        assert_eq!(has_access_list, *operation != "delete_key", "{operation}");
+    }
+    let keys = keys().await;
+    assert_eq!(keys.as_array().unwrap().len(), 1, "{keys}");
+    assert_eq!(keys[0]["active"], false, "the old key of the rotation");
+}
+
+/// The client learns if the log has no result of its change. The entry before the change is there.
+#[tokio::test]
+async fn test_a_change_without_a_logged_result_is_no_success() {
+    let (state, logger, storage, _dirs) = test_app_state_with_files();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let spec = serde_json::json!({ "algorithm": "ED25519", "purpose": "SIGN" });
+
+    let release = hold(&storage);
+    let request = call(&state, &admin, Method::POST, "/keys", spec);
+    let end_of_the_log = async {
+        let log = entries(&logger, 0, 1).await;
+        assert_eq!(log[0].1, "authorize_generate_key");
+        logger.shutdown().await;
+        drop(release);
+    };
+    let ((status, _), ()) = tokio::join!(request, end_of_the_log);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(logger.current_sequence(), 1);
+}
+
+/// Before the server stops, the running changes are completed and logged. It begins no others.
+#[tokio::test]
+async fn test_shutdown_completes_the_running_changes() {
+    let (state, logger, storage, _dirs) = test_app_state_with_files();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let spec = serde_json::json!({ "algorithm": "ED25519", "purpose": "SIGN" });
+    let create = async || {
+        call(&state, &admin, Method::POST, "/keys", spec.clone())
+            .await
+            .0
+    };
+
+    let release = hold(&storage);
+    let stop = async {
+        entries(&logger, 0, 1).await;
+        let mut shutdown = Box::pin(state.shutdown());
+        let limit = std::time::Duration::from_millis(200);
+        let stopped = tokio::time::timeout(limit, &mut shutdown).await;
+        assert!(stopped.is_err(), "a change is still running");
+        assert_eq!(create().await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            logger.current_sequence(),
+            1,
+            "nothing about the refused change"
+        );
+        drop(release);
+        shutdown.await;
+        logger.current_sequence()
+    };
+    let (status, entries) = tokio::join!(create(), stop);
+    assert_eq!((status, entries), (StatusCode::CREATED, 2));
+    assert_eq!(create().await, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
 /// A webhook belongs to the namespace of whoever registered it.
 #[tokio::test]
 async fn test_admin_manages_only_webhooks_of_its_own_namespace() {
@@ -2042,6 +2390,44 @@ async fn test_admin_manages_only_webhooks_of_its_own_namespace() {
     assert_eq!(list, serde_json::json!([created]));
     let (status, _) = call(&state, &admin_b, Method::DELETE, &uri, nothing).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// An update changes what it contains and nothing else.
+#[tokio::test]
+async fn test_webhook_update_changes_only_what_it_contains() {
+    let state = test_app_state();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let webhook = serde_json::json!({
+        "url": "https://example.com/hook",
+        "events": ["key.created"],
+        "secret": "0123456789abcdef",
+    });
+    let (_, created) = call(&state, &admin, Method::POST, "/webhooks", webhook).await;
+    let uri = format!("/webhooks/{}", created["id"].as_str().unwrap());
+    let mut expected = created;
+    for (field, update) in [
+        (
+            "url",
+            serde_json::json!({ "url": "https://example.com/other" }),
+        ),
+        (
+            "events",
+            serde_json::json!({ "url": "", "events": ["key.deleted"] }),
+        ),
+        (
+            "secret_hash",
+            serde_json::json!({ "url": "", "secret": "fedcba9876543210" }),
+        ),
+    ] {
+        let (status, updated) = call(&state, &admin, Method::PUT, &uri, update).await;
+        assert_eq!(status, StatusCode::OK, "{field}");
+        assert_ne!(updated[field], expected[field]);
+        expected[field] = updated[field].clone();
+        assert_eq!(updated, expected, "only {field} changes");
+        let nothing = serde_json::Value::Null;
+        let (_, stored) = call(&state, &admin, Method::GET, &uri, nothing).await;
+        assert_eq!(stored, expected);
+    }
 }
 
 /// The server must not send requests to its own network for an admin.
