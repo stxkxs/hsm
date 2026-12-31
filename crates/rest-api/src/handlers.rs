@@ -1162,19 +1162,34 @@ pub struct AuditLogQuery {
     pub event_type: Option<String>,
     /// Actor filter
     pub actor: Option<String>,
+    /// Which entries come first, and so which are left out if more than `limit` match
+    #[serde(default)]
+    pub order: AuditLogOrder,
     /// Maximum results per page
     pub limit: Option<u32>,
     /// Pagination cursor
     pub cursor: Option<String>,
 }
 
+/// The order of audit log entries
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditLogOrder {
+    /// The oldest first
+    #[default]
+    Asc,
+    /// The newest first
+    Desc,
+}
+
 /// Get audit log
 ///
 /// Requires the `ViewAuditLogs` permission (Admin or Auditor roles). Searches
 /// the newest 100,000 tamper-evident events recorded by the
-/// [`AsyncAuditLogger`](hsm_audit::AsyncAuditLogger) and returns, oldest first,
-/// those of the caller's namespace that match the optional query parameters.
-/// Events before them are only in the log files.
+/// [`AsyncAuditLogger`](hsm_audit::AsyncAuditLogger) and returns those of the
+/// caller's namespace that match the optional query parameters, oldest first
+/// unless the query has `order=desc`. Events before them are only in the log
+/// files.
 pub async fn get_audit_log(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
@@ -1205,7 +1220,7 @@ pub async fn get_audit_log(
     let (start, end) = (parse(&query.start), parse(&query.end));
 
     let limit = query.limit.unwrap_or(100) as usize;
-    let (events, total) = audit.find_events(limit, |event| {
+    let matches = |event: &hsm_audit::AuditEvent| {
         event.namespace == namespace
             && query
                 .event_type
@@ -1217,7 +1232,11 @@ pub async fn get_audit_log(
                 .is_none_or(|actor| event.client_id == *actor)
             && start.is_none_or(|start| event.timestamp >= start)
             && end.is_none_or(|end| event.timestamp <= end)
-    });
+    };
+    let (events, total) = match query.order {
+        AuditLogOrder::Asc => audit.find_events(limit, matches),
+        AuditLogOrder::Desc => audit.find_newest_events(limit, matches),
+    };
     let entries = events.into_iter().map(audit_event_to_entry).collect();
 
     Ok(Json(AuditLogResponse {

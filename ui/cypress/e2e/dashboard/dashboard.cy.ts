@@ -33,8 +33,8 @@ describe('Dashboard', () => {
       cy.contains('Active Keys').should('exist')
     })
 
-    it('displays Operations Today stat', () => {
-      cy.contains('Operations Today').should('exist')
+    it('displays Events Today stat', () => {
+      cy.contains('Events Today').should('exist')
     })
 
     it('displays Namespaces stat', () => {

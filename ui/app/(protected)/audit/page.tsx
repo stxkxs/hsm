@@ -1,10 +1,11 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
 import { motion } from "framer-motion";
 import { RefreshCw, Download, Filter } from "lucide-react";
 import { Header } from "@/components/layout/header";
 import { PageContainer } from "@/components/layout/page-container";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -25,52 +26,71 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { hsmApi } from "@/lib/api";
-import { formatDate, truncateMiddle } from "@/lib/utils";
+import { formatDate, toCsv, truncateMiddle } from "@/lib/utils";
+import { AUDIT_EVENT_TYPES } from "@/lib/types";
 import type { AuditEntry, AuditParams } from "@/lib/types";
 
-export default function AuditPage() {
-  const [entries, setEntries] = useState<AuditEntry[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [cursor, setCursor] = useState<string | undefined>();
-  const [hasMore, setHasMore] = useState(false);
-  const [filters, setFilters] = useState<AuditParams>({
-    limit: 50,
-  });
-  const [showFilters, setShowFilters] = useState(false);
+const PAGE_SIZE = 50;
 
-  const fetchAuditLog = useCallback(async (append = false) => {
-    setIsLoading(true);
-    try {
-      const params: AuditParams = {
-        ...filters,
-        cursor: append ? cursor : undefined,
-      };
-      const response = await hsmApi.getAuditLog(params);
-      if (response.data) {
-        setEntries((prev) =>
-          append ? [...prev, ...response.data!.entries] : response.data!.entries
-        );
-        setCursor(response.data.next_cursor);
-        setHasMore(!!response.data.next_cursor);
-      }
-    } catch (err) {
-      console.error("Failed to fetch audit log:", err);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [filters, cursor]);
+interface Answer {
+  /** The query that this answers */
+  query?: AuditParams;
+  entries: AuditEntry[];
+  total: number;
+  error?: string;
+}
+
+const EMPTY: Answer = { entries: [], total: 0 };
+
+export default function AuditPage() {
+  const [query, setQuery] = useState<AuditParams>({ order: "desc", limit: PAGE_SIZE });
+  const [answer, setAnswer] = useState(EMPTY);
+  const [showFilters, setShowFilters] = useState(false);
+  const { entries, total, error } = answer;
+  const isLoading = answer.query !== query;
 
   useEffect(() => {
-    fetchAuditLog(false);
-  }, [filters]);
+    let outdated = false;
+    hsmApi.getAuditLog(query).then(({ data, error }) => {
+      if (outdated) return;
+      setAnswer((shown) => {
+        if (data) return { query, entries: data.entries, total: data.total };
+        // The events on the page stay, unless they don't match the filters.
+        const sameFilters =
+          shown.query?.event_type === query.event_type && shown.query?.actor === query.actor;
+        return { ...(sameFilters ? shown : EMPTY), query, error: error?.message ?? "" };
+      });
+    });
+    return () => {
+      outdated = true;
+    };
+  }, [query]);
+
+  const filter = (change: AuditParams) =>
+    setQuery({ ...query, ...change, end: undefined, limit: PAGE_SIZE });
+
+  // Events that are new since the first page would push the older ones out of the list.
+  const loadMore = () =>
+    setQuery({
+      ...query,
+      end: query.end ?? entries[0].timestamp,
+      limit: entries.length + PAGE_SIZE,
+    });
 
   const handleExport = () => {
-    const csv = [
-      ["Timestamp", "Operation", "Actor", "Resource", "Status", "Hash"].join(","),
-      ...entries.map((e) =>
-        [e.timestamp, e.operation, e.actor, `${e.resource_type}:${e.resource_id}`, e.status, e.hash].join(",")
-      ),
-    ].join("\n");
+    const csv = toCsv([
+      ["Number", "Timestamp", "Type", "Operation", "Actor", "Resource", "Result", "Details"],
+      ...entries.map((e) => [
+        e.id,
+        e.timestamp,
+        e.event_type,
+        e.action,
+        e.actor,
+        e.resource ?? "",
+        e.result,
+        e.details ?? "",
+      ]),
+    ]);
 
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
@@ -85,7 +105,7 @@ export default function AuditPage() {
     <>
       <Header
         title="Audit Log"
-        description="Tamper-evident security audit trail with hash chain verification"
+        description="The latest events of your namespace. Older ones are in the log files of the server."
         action={
           <div className="flex items-center gap-2">
             <Button
@@ -99,6 +119,8 @@ export default function AuditPage() {
               variant="ghost"
               icon={<Download className="h-4 w-4" />}
               onClick={handleExport}
+              disabled={isLoading || entries.length === 0}
+              title="Save the events below as a CSV file"
             >
               Export
             </Button>
@@ -111,59 +133,40 @@ export default function AuditPage() {
             <CardContent className="pt-4">
               <div className="grid gap-4 md:grid-cols-4">
                 <div className="space-y-2">
-                  <label className="text-sm font-medium">Operation</label>
-                  <Input
-                    placeholder="e.g., key.created"
-                    value={filters.operation || ""}
-                    onChange={(e) =>
-                      setFilters({ ...filters, operation: e.target.value || undefined })
-                    }
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Actor</label>
-                  <Input
-                    placeholder="Username"
-                    value={filters.actor || ""}
-                    onChange={(e) =>
-                      setFilters({ ...filters, actor: e.target.value || undefined })
-                    }
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium">Status</label>
+                  <label className="text-sm font-medium" id="type-filter">Type</label>
                   <Select
-                    value={filters.status || "all"}
-                    onValueChange={(v) =>
-                      setFilters({
-                        ...filters,
-                        status: v === "all" ? undefined : (v as "success" | "failure"),
-                      })
-                    }
+                    value={query.event_type ?? "all"}
+                    onValueChange={(v) => filter({ event_type: v === "all" ? undefined : v })}
                   >
-                    <SelectTrigger>
+                    <SelectTrigger aria-labelledby="type-filter">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="all">All</SelectItem>
-                      <SelectItem value="success">Success</SelectItem>
-                      <SelectItem value="failure">Failure</SelectItem>
+                      {AUDIT_EVENT_TYPES.map((type) => (
+                        <SelectItem key={type} value={type}>{type}</SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
                 <div className="space-y-2">
-                  <label className="text-sm font-medium">Resource ID</label>
+                  <label className="text-sm font-medium" htmlFor="actor-filter">Actor</label>
                   <Input
-                    placeholder="Resource ID"
-                    value={filters.resource_id || ""}
-                    onChange={(e) =>
-                      setFilters({ ...filters, resource_id: e.target.value || undefined })
-                    }
+                    id="actor-filter"
+                    placeholder="Exact name"
+                    value={query.actor ?? ""}
+                    onChange={(e) => filter({ actor: e.target.value || undefined })}
                   />
                 </div>
               </div>
             </CardContent>
           </Card>
+        )}
+
+        {error !== undefined && (
+          <Alert variant="destructive" className="mb-4">
+            <AlertDescription>Can&apos;t show the audit log: {error}</AlertDescription>
+          </Alert>
         )}
 
         <Card>
@@ -172,7 +175,7 @@ export default function AuditPage() {
             <Button
               variant="ghost"
               size="icon"
-              onClick={() => fetchAuditLog(false)}
+              onClick={() => setQuery({ ...query, end: undefined })}
               disabled={isLoading}
             >
               <RefreshCw className={`h-4 w-4 ${isLoading ? "animate-spin" : ""}`} />
@@ -186,11 +189,12 @@ export default function AuditPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead scope="col">Timestamp</TableHead>
+                  <TableHead scope="col">Type</TableHead>
                   <TableHead scope="col">Operation</TableHead>
                   <TableHead scope="col">Actor</TableHead>
                   <TableHead scope="col">Resource</TableHead>
-                  <TableHead scope="col">Status</TableHead>
-                  <TableHead scope="col">Hash</TableHead>
+                  <TableHead scope="col">Result</TableHead>
+                  <TableHead scope="col">Details</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -210,40 +214,51 @@ export default function AuditPage() {
                     <TableCell className="text-muted-foreground whitespace-nowrap">
                       {formatDate(entry.timestamp)}
                     </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{entry.event_type}</TableCell>
                     <TableCell>
-                      <Badge variant="outline">{entry.operation}</Badge>
+                      <Badge variant="outline">{entry.action}</Badge>
                     </TableCell>
-                    <TableCell>{entry.actor}</TableCell>
-                    <TableCell>
-                      <span className="text-xs text-muted-foreground">{entry.resource_type}:</span>
-                      <code className="ml-1 text-xs font-mono">
-                        {truncateMiddle(entry.resource_id, 16)}
-                      </code>
+                    <TableCell className="max-w-48 break-words">
+                      <div className="line-clamp-3" title={entry.actor}>{entry.actor}</div>
                     </TableCell>
                     <TableCell>
-                      <Badge variant={entry.status === "success" ? "success" : "destructive"}>
-                        {entry.status}
+                      {entry.resource && (
+                        <code className="text-xs font-mono" title={entry.resource}>
+                          {truncateMiddle(entry.resource, 16)}
+                        </code>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant={entry.result === "success" ? "success" : "destructive"}>
+                        {entry.result}
                       </Badge>
                     </TableCell>
-                    <TableCell>
-                      <code className="text-xs font-mono text-muted-foreground">
-                        {truncateMiddle(entry.hash, 12)}
-                      </code>
+                    <TableCell className="max-w-80 break-words text-xs text-muted-foreground">
+                      <div className="line-clamp-3" title={entry.details}>{entry.details}</div>
                     </TableCell>
                   </motion.tr>
                 ))}
               </TableBody>
             </Table>
 
-            {hasMore && (
-              <div className="mt-4 flex justify-center">
-                <Button
-                  variant="ghost"
-                  onClick={() => fetchAuditLog(true)}
-                  loading={isLoading}
-                >
-                  Load More
-                </Button>
+            {!isLoading && error === undefined && total === 0 && (
+              <p className="py-8 text-center text-sm text-muted-foreground">No events</p>
+            )}
+
+            {total > 0 && (
+              <div className="mt-4 flex flex-col items-center gap-2">
+                <p className="text-xs text-muted-foreground">
+                  {entries.length} of {total} events
+                </p>
+                {entries.length < total && (
+                  <Button
+                    variant="ghost"
+                    onClick={loadMore}
+                    loading={isLoading}
+                  >
+                    Load More
+                  </Button>
+                )}
               </div>
             )}
           </CardContent>

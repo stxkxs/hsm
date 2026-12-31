@@ -1972,6 +1972,47 @@ async fn test_audit_log_shows_only_the_callers_namespace() {
     }
 }
 
+/// Whoever wants to know what happened last asks for the newest entries.
+#[tokio::test]
+async fn test_audit_log_can_begin_with_the_newest_entries() {
+    let (state, _logger, _dir) = test_app_state_with_audit();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let sign = format!(
+        "/keys/{}/sign",
+        generate_key_for(&state, &admin, "SIGN").await
+    );
+    for _ in 0..3 {
+        let data = serde_json::json!({ "data": "c2lnbmVk" });
+        let (status, _) = call(&state, &admin, Method::POST, &sign, data).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let ids = async |query: &str| -> Vec<u64> {
+        let uri = format!("/audit?event_type=sign{query}");
+        let nothing = serde_json::Value::Null;
+        let (status, log) = call(&state, &admin, Method::GET, &uri, nothing).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(log["total"], 3, "{query}: {log}");
+        let entries = log["entries"].as_array().unwrap().iter();
+        let ids = entries.map(|entry| entry["id"].as_str().unwrap().parse().unwrap());
+        ids.collect()
+    };
+    let all = ids("").await;
+    assert!(all.len() == 3 && all.is_sorted(), "{all:?}");
+    assert_eq!(ids("&limit=2").await, all[..2]);
+    assert_eq!(ids("&limit=2&order=asc").await, all[..2]);
+    assert_eq!(ids("&limit=2&order=desc").await, [all[2], all[1]]);
+    assert!(ids("&limit=0&order=desc").await.is_empty());
+
+    let unknown_order = Request::builder()
+        .uri("/audit?order=newest")
+        .header(header::AUTHORIZATION, format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = create_router(state).oneshot(unknown_order).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
 /// (c continued) A failing audit write must fail the operation (fail-closed).
 /// We force this by shutting the logger's writer down before issuing a sign,
 /// so the channel send fails and the handler must surface an error rather than

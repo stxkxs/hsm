@@ -20,65 +20,53 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAuth } from "@/context/auth-context";
 import { hsmApi } from "@/lib/api";
+import { hasRole } from "@/lib/auth";
 import { formatDate } from "@/lib/utils";
-import type { Key as KeyType, AuditEntry } from "@/lib/types";
+import type { AuditEntry } from "@/lib/types";
+
+interface Stats {
+  totalKeys?: number;
+  activeKeys?: number;
+  eventsToday?: number;
+  namespaces?: number;
+}
 
 export default function DashboardPage() {
-  const [stats, setStats] = useState({
-    totalKeys: 0,
-    activeKeys: 0,
-    operationsToday: 0,
-    namespaces: 0,
-  });
-  const [recentActivity, setRecentActivity] = useState<AuditEntry[]>([]);
+  const { user } = useAuth();
+  // Admins have these roles too. The server refuses the requests of everyone else.
+  const canReadAuditLog = hasRole(user, "auditor");
+  const canListNamespaces = hasRole(user, "admin");
+  const [stats, setStats] = useState<Stats>({});
+  const [recentActivity, setRecentActivity] = useState<AuditEntry[]>();
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
     const fetchData = async () => {
-      try {
-        const [keysRes, auditRes, namespacesRes] = await Promise.all([
-          hsmApi.listKeys(),
-          hsmApi.getAuditLog({ limit: 5 }),
-          hsmApi.listNamespaces(),
-        ]);
+      const midnight = new Date();
+      midnight.setHours(0, 0, 0, 0);
+      const [keys, recent, today, namespaces] = await Promise.all([
+        hsmApi.listKeys(),
+        canReadAuditLog ? hsmApi.getAuditLog({ order: "desc", limit: 5 }) : undefined,
+        canReadAuditLog
+          ? hsmApi.getAuditLog({ start: midnight.toISOString(), limit: 0 })
+          : undefined,
+        canListNamespaces ? hsmApi.listNamespaces() : undefined,
+      ]);
 
-        if (keysRes.data) {
-          const keys = keysRes.data.keys;
-          setStats((prev) => ({
-            ...prev,
-            totalKeys: keysRes.data!.total,
-            activeKeys: keys.filter((k) => k.active).length,
-          }));
-        }
-
-        if (auditRes.data) {
-          setRecentActivity(auditRes.data.entries);
-          const today = new Date().toDateString();
-          const todayOps = auditRes.data.entries.filter(
-            (e) => new Date(e.timestamp).toDateString() === today
-          ).length;
-          setStats((prev) => ({
-            ...prev,
-            operationsToday: todayOps,
-          }));
-        }
-
-        if (namespacesRes.data) {
-          setStats((prev) => ({
-            ...prev,
-            namespaces: namespacesRes.data!.length,
-          }));
-        }
-      } catch (error) {
-        console.error("Failed to fetch dashboard data:", error);
-      } finally {
-        setIsLoading(false);
-      }
+      setStats({
+        totalKeys: keys.data?.total,
+        activeKeys: keys.data?.keys.filter((k) => k.active).length,
+        eventsToday: today?.data?.total,
+        namespaces: namespaces?.data?.length,
+      });
+      setRecentActivity(recent?.data?.entries);
+      setIsLoading(false);
     };
 
     fetchData();
-  }, []);
+  }, [canReadAuditLog, canListNamespaces]);
 
   const statCards = [
     {
@@ -96,8 +84,8 @@ export default function DashboardPage() {
       color: "text-success",
     },
     {
-      title: "Operations Today",
-      value: stats.operationsToday,
+      title: "Events Today",
+      value: stats.eventsToday,
       icon: Activity,
       href: "/audit",
       color: "text-chart-4",
@@ -138,7 +126,7 @@ export default function DashboardPage() {
                       {isLoading ? (
                         <Skeleton className="h-8 w-16" />
                       ) : (
-                        <p className="text-2xl font-semibold tabular-nums">{stat.value}</p>
+                        <p className="text-2xl font-semibold tabular-nums">{stat.value ?? "–"}</p>
                       )}
                     </div>
                   </CardContent>
@@ -195,6 +183,12 @@ export default function DashboardPage() {
                       </div>
                     ))}
                   </div>
+                ) : !recentActivity ? (
+                  <p className="py-8 text-center text-sm text-muted-foreground">
+                    {canReadAuditLog
+                      ? "Can't show the audit log"
+                      : "Only admins and auditors can read the audit log"}
+                  </p>
                 ) : recentActivity.length === 0 ? (
                   <div className="flex flex-col items-center justify-center py-8 text-center">
                     <div className="flex h-10 w-10 items-center justify-center rounded-full bg-muted mb-3">
@@ -213,26 +207,26 @@ export default function DashboardPage() {
                         className="flex items-center gap-3 rounded-lg p-2 -mx-1"
                       >
                         <div className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
-                          entry.status === "success"
+                          entry.result === "success"
                             ? "bg-success/10 text-success"
                             : "bg-destructive/10 text-destructive"
                         }`}>
-                          {entry.status === "success" ? (
+                          {entry.result === "success" ? (
                             <CheckCircle className="h-4 w-4" />
                           ) : (
                             <XCircle className="h-4 w-4" />
                           )}
                         </div>
                         <div className="flex-1 min-w-0">
-                          <p className="text-sm font-medium truncate">{entry.operation}</p>
-                          <p className="text-xs text-muted-foreground">{entry.actor}</p>
+                          <p className="text-sm font-medium truncate">{entry.action}</p>
+                          <p className="text-xs text-muted-foreground truncate">{entry.actor}</p>
                         </div>
                         <div className="flex flex-col items-end shrink-0">
                           <Badge
-                            variant={entry.status === "success" ? "success" : "destructive"}
+                            variant={entry.result === "success" ? "success" : "destructive"}
                             className="text-[10px] px-1.5 py-0"
                           >
-                            {entry.status}
+                            {entry.result}
                           </Badge>
                           <span className="text-[10px] text-muted-foreground/60 mt-0.5">
                             {formatDate(entry.timestamp)}

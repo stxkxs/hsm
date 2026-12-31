@@ -319,6 +319,17 @@ impl AsyncAuditLogger {
         self.ledger.hash_chain.find_events(limit, matches)
     }
 
+    /// Search the events held in memory, beginning with the newest.
+    ///
+    /// Returns the `limit` newest events that match, and how many match in all.
+    pub fn find_newest_events(
+        &self,
+        limit: usize,
+        matches: impl Fn(&AuditEvent) -> bool,
+    ) -> (Vec<AuditEvent>, usize) {
+        self.ledger.hash_chain.find_newest_events(limit, matches)
+    }
+
     /// Get the current sequence number
     pub fn current_sequence(&self) -> u64 {
         self.ledger.hash_chain.current_sequence()

@@ -23,6 +23,21 @@ export function truncateMiddle(str: string, maxLength: number = 16): string {
   return `${str.slice(0, start)}...${str.slice(-end)}`;
 }
 
+/**
+ * Make a CSV file from rows of text.
+ *
+ * The text can come from anyone, and spreadsheets run a cell that begins like a formula.
+ * So an apostrophe goes in front of what would be one, also after a semicolon, a tab or a
+ * line break, where some spreadsheets begin a new cell. They skip spaces, quotes and
+ * control characters before a formula, so this does too.
+ */
+export function toCsv(rows: string[][]): string {
+  const formula = /(?:^|[;\t\r\n])(?:(?![\t\r\n])[\s"\p{Cc}])*(?=[=+\-@＝＋－＠])/gu;
+  const cell = (text: string) =>
+    `"${text.replace(formula, "$&'").replace(/"/g, '""')}"`;
+  return rows.map((row) => row.map(cell).join(",")).join("\n");
+}
+
 export function copyToClipboard(text: string): Promise<void> {
   return navigator.clipboard.writeText(text);
 }

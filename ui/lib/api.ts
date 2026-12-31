@@ -58,7 +58,7 @@ class ApiClient {
       if (!response.ok) {
         const error: ApiError = await response.json().catch(() => ({
           code: "UNKNOWN",
-          message: response.statusText,
+          message: response.statusText || `HTTP ${response.status}`,
         }));
         return { error };
       }

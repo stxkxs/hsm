@@ -163,34 +163,47 @@ export interface AddressResponse {
 }
 
 // Audit types
+export const AUDIT_EVENT_TYPES = [
+  "key_generation",
+  "key_rotation",
+  "key_deletion",
+  "sign",
+  "verify",
+  "config_change",
+  "authentication",
+  "authorization",
+  "access_denied",
+] as const;
+
 export interface AuditEntry {
   id: string;
   timestamp: string;
-  operation: string;
+  event_type: string;
   actor: string;
-  resource_type: string;
-  resource_id: string;
-  status: "success" | "failure";
-  details?: Record<string, unknown>;
-  hash: string;
-  previous_hash: string;
+  /** ID of the key or webhook */
+  resource?: string;
+  action: string;
+  result: "success" | "failure";
+  /** Why it failed */
+  details?: string;
 }
 
 export interface AuditParams {
-  start_time?: string;
-  end_time?: string;
-  operation?: string;
+  start?: string;
+  /** Only events up to this time */
+  end?: string;
+  event_type?: string;
+  /** The exact name */
   actor?: string;
-  resource_id?: string;
-  status?: "success" | "failure";
+  /** "desc" for the newest first */
+  order?: "asc" | "desc";
   limit?: number;
-  cursor?: string;
 }
 
 export interface AuditResponse {
   entries: AuditEntry[];
-  next_cursor?: string;
-  total_count: number;
+  /** How many match, which can be more than `limit` */
+  total: number;
 }
 
 // Webhook types
