@@ -9,7 +9,10 @@ use hsm_hardware_backend::{
     AttestationReport, BackendType, HardwareBackend, HardwareError, PlaintextKey, SealedKey,
     SealedKeyMetadata, TeeMeasurements,
 };
-use hsm_key_manager::{HardwareKeyManager, KeyFilter, KeySpec, KeyState, KeyType, KeyUsagePolicy};
+use hsm_key_manager::{
+    AsyncKeyManager, Error, HardwareKeyManager, KeyFilter, KeyId, KeyManager, KeySpec, KeyState,
+    KeyType, KeyUsagePolicy,
+};
 use hsm_storage::HardwareStorageBackend;
 use std::collections::HashMap;
 use tempfile::TempDir;
@@ -63,7 +66,9 @@ impl HardwareBackend for MockHardwareBackend {
 
     async fn unseal_key(&self, sealed: &SealedKey) -> Result<PlaintextKey, HardwareError> {
         if self.fail_unseal {
-            return Err(HardwareError::UnsealingFailed("Mocked failure".to_string()));
+            // The text must not make this look like a missing key.
+            let message = "Mocked failure: sealing key not found";
+            return Err(HardwareError::UnsealingFailed(message.to_string()));
         }
 
         Ok(PlaintextKey::new(sealed.ciphertext.clone()))
@@ -291,6 +296,81 @@ async fn test_hardware_key_manager_key_rotation() {
     // Verify old key is deactivated (loading it should fail)
     let old_key_result = manager.get_key_async(&old_key_id, "test").await;
     assert!(old_key_result.is_err()); // Should fail because key is deactivated
+
+    // It can still decrypt and verify, through both interfaces
+    let old_key = manager.get_key_to_decrypt_or_verify_async(&old_key_id, "test");
+    let old_key = old_key.await.unwrap();
+    assert_eq!(old_key.state, KeyState::Deactivated);
+    assert!(old_key.private_material.is_some());
+    let metadata = manager.get_metadata_async(&old_key_id, "test").await;
+    assert_eq!(metadata.unwrap().state, KeyState::Deactivated);
+    let blocking = tokio::task::spawn_blocking(move || {
+        let old_key = manager.get_key_to_decrypt_or_verify(&old_key_id, "test");
+        let metadata = manager.get_metadata(&old_key_id, "test");
+        (old_key.unwrap().state, metadata.unwrap().state)
+    });
+    let states = blocking.await.unwrap();
+    assert_eq!(states, (KeyState::Deactivated, KeyState::Deactivated));
+}
+
+#[tokio::test]
+async fn test_hardware_key_manager_tells_missing_keys_from_faults() {
+    let temp_dir = TempDir::new().unwrap();
+    let open = |fail_unseal| {
+        let mock = move || MockHardwareBackend {
+            fail_unseal,
+            ..MockHardwareBackend::new()
+        };
+        let path = temp_dir.path().to_path_buf();
+        async move {
+            let storage = HardwareStorageBackend::new(path, Box::new(mock())).await;
+            let manager = HardwareKeyManager::new(storage.unwrap(), Box::new(mock())).await;
+            manager.unwrap()
+        }
+    };
+    let spec = |namespace: &str| KeySpec {
+        key_type: KeyType::Ed25519,
+        namespace: namespace.to_string(),
+        policy: KeyUsagePolicy::default(),
+        labels: HashMap::new(),
+    };
+
+    let manager = open(false).await;
+    manager.create_namespace_async("test").await.unwrap();
+    let key_id = manager.generate_key_async(spec("test")).await.unwrap();
+
+    let missing = KeyId::new();
+    for error in [
+        manager.get_key_async(&missing, "test").await.err(),
+        manager.get_metadata_async(&missing, "test").await.err(),
+        manager.rotate_key_async(&missing, "test").await.err(),
+        manager.delete_key_async(&missing, "test").await.err(),
+        manager
+            .increment_operations_async(&missing, "test")
+            .await
+            .err(),
+    ] {
+        assert!(matches!(error, Some(Error::KeyNotFound(id)) if id == missing));
+    }
+    for error in [
+        manager.generate_key_async(spec("unknown")).await.err(),
+        manager
+            .list_keys_async("unknown", KeyFilter::default())
+            .await
+            .err(),
+    ] {
+        assert!(
+            matches!(error, Some(Error::NamespaceNotFound(namespace)) if namespace == "unknown")
+        );
+    }
+
+    let manager = open(true).await;
+    for error in [
+        manager.get_key_async(&key_id, "test").await.err(),
+        manager.delete_key_async(&key_id, "test").await.err(),
+    ] {
+        assert!(matches!(error, Some(Error::StorageError(_))));
+    }
 }
 
 #[tokio::test]

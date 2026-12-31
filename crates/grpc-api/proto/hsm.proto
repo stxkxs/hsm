@@ -62,6 +62,7 @@ enum KeyUsage {
 enum KeyState {
   KEY_STATE_UNSPECIFIED = 0;
   KEY_STATE_ACTIVE = 1;
+  // The old key after RotateKey. It can decrypt and verify, but not encrypt or sign.
   KEY_STATE_INACTIVE = 2;
   KEY_STATE_COMPROMISED = 3;
   KEY_STATE_DESTROYED = 4;
@@ -134,6 +135,11 @@ message DeleteKeyResponse {
 }
 
 // Rotate Key Request/Response
+//
+// The new key takes over the policy and gets its own key_id. Data and signatures stay with the old
+// key: pass its key_id to Decrypt and Verify. Delete the old key only when nothing needs it any
+// more, because its data cannot be decrypted after that. If it was stolen, decrypt its data and
+// then delete it soon: until then, Verify accepts what the thief signs with it.
 message RotateKeyRequest {
   string key_id = 1;
   string namespace = 2;

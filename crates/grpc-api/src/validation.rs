@@ -29,14 +29,15 @@ use tonic::Status;
 /// - Limits attack surface for parser vulnerabilities
 pub const MAX_KEY_ID_SIZE: usize = 256;
 
-/// Maximum size for namespace names (256 bytes).
+/// Maximum size for namespace names (255 bytes).
 ///
 /// # Security Rationale
 ///
 /// - Prevents memory exhaustion from large namespace strings
+/// - Keys are stored in a directory with the name of the namespace, and file systems allow no more
 /// - Allows reasonable naming like "production-us-west-2-payment-service"
 /// - Enforced character set (alphanumeric + hyphens/underscores) prevents injection
-pub const MAX_NAMESPACE_SIZE: usize = 256;
+pub const MAX_NAMESPACE_SIZE: usize = 255;
 
 /// Maximum size for messages, signatures, and ciphertext (10 MB).
 ///

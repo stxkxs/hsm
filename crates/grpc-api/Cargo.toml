@@ -42,6 +42,7 @@ hsm-time = { path = "../time" }
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
+hsm-storage = { path = "../storage" }
 tempfile = "3.27"
 criterion = { version = "0.8", features = ["async_tokio"] }
 proptest = "1.11"

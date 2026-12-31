@@ -105,7 +105,7 @@ Full lifecycle with TEE integration:
 - **Generation**: Key created and TEE-sealed
 - **Active**: Key can be used for signing (unsealed on demand)
 - **Rotation**: New key generated, old key deactivated
-- **Deactivated**: Key retained for verification but not new operations
+- **Deactivated**: Key retained for decryption and verification, but not new operations
 - **Destroyed**: Key deleted and zeroized
 
 ### 4. Async and Sync APIs
@@ -155,12 +155,13 @@ let manager = create_hardware_key_manager(config).await?;
 
 ### Test Coverage
 
-9 integration tests, all passing:
+10 integration tests, all passing:
 
 ✅ `test_hardware_key_manager_generation` - Key generation with TEE sealing
 ✅ `test_hardware_key_manager_remote_sign` - Remote signing < 5ms
 ✅ `test_hardware_key_manager_list_keys` - Key listing with filters
 ✅ `test_hardware_key_manager_key_rotation` - Key rotation workflow
+✅ `test_hardware_key_manager_tells_missing_keys_from_faults` - Exact errors
 ✅ `test_hardware_key_manager_delete_key` - Secure key deletion
 ✅ `test_hardware_key_manager_namespace_isolation` - Namespace security
 ✅ `test_hardware_key_manager_sync_api` - Sync API compatibility
@@ -172,18 +173,19 @@ let manager = create_hardware_key_manager(config).await?;
 ```bash
 $ cargo test --package hsm-key-manager --features hardware --test hardware_integration_tests
 
-running 9 tests
+running 10 tests
 test test_hardware_key_manager_generation ... ok
 test test_hardware_key_manager_remote_sign ... ok
 test test_hardware_key_manager_list_keys ... ok
 test test_hardware_key_manager_key_rotation ... ok
+test test_hardware_key_manager_tells_missing_keys_from_faults ... ok
 test test_hardware_key_manager_delete_key ... ok
 test test_hardware_key_manager_namespace_isolation ... ok
 test test_hardware_key_manager_sync_api ... ok
 test test_hardware_key_manager_operation_counter ... ok
 test test_hardware_key_manager_persistence ... ok
 
-test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured
 ```
 
 ## Usage Examples
@@ -331,6 +333,7 @@ impl HardwareKeyManager {
     // Key operations (async)
     pub async fn generate_key_async(&self, spec: KeySpec) -> Result<KeyId>;
     pub async fn get_key_async(&self, key_id: &KeyId, namespace: &str) -> Result<Arc<Key>>;
+    pub async fn get_key_to_decrypt_or_verify_async(&self, key_id: &KeyId, namespace: &str) -> Result<Arc<Key>>;
     pub async fn list_keys_async(&self, namespace: &str, filter: KeyFilter) -> Result<Vec<KeyMetadata>>;
     pub async fn rotate_key_async(&self, key_id: &KeyId, namespace: &str) -> Result<KeyId>;
     pub async fn delete_key_async(&self, key_id: &KeyId, namespace: &str) -> Result<()>;
@@ -387,7 +390,7 @@ for key_metadata in keys {
 **Important**: Key material cannot be migrated directly. Applications must:
 1. Generate new keys in hardware manager
 2. Update references to use new key IDs
-3. Maintain old keys for verification during transition
+3. Maintain old keys for decryption and verification during transition
 4. Deactivate/delete old keys after transition complete
 
 ## Troubleshooting
@@ -467,7 +470,7 @@ The hardware backend integration provides production-grade key management with:
 ✅ **Remote Signing**: Sub-5ms latency (target achieved on all platforms)
 ✅ **Full Lifecycle**: Generation, rotation, deletion with hardware backing
 ✅ **Configuration-Driven**: Easy backend selection via config
-✅ **Comprehensive Testing**: 9 integration tests, all passing
+✅ **Comprehensive Testing**: 10 integration tests, all passing
 ✅ **Async/Sync APIs**: Flexible API for different contexts
 ✅ **Security Enhanced**: Protection against memory dumps, code modification
 

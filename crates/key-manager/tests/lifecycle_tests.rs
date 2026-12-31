@@ -262,3 +262,80 @@ fn test_list_keys_with_filter() {
     let keys = manager.list_keys("test", filter).unwrap();
     assert_eq!(keys.len(), 3);
 }
+
+fn generate(manager: &DefaultKeyManager, policy: KeyUsagePolicy) -> KeyId {
+    let spec = KeySpec {
+        key_type: KeyType::Ed25519,
+        namespace: "test".to_string(),
+        policy,
+        labels: Default::default(),
+    };
+    manager.generate_key(spec).unwrap()
+}
+
+#[test]
+fn test_key_state_decides_what_a_key_can_do() {
+    for (state, every_use, decrypt_or_verify) in [
+        (KeyState::Pending, false, false),
+        (KeyState::Active, true, true),
+        (KeyState::Deactivated, false, true),
+        (KeyState::Compromised, false, false),
+        (KeyState::Destroyed, false, false),
+    ] {
+        let manager = DefaultKeyManager::new();
+        let key_id = generate(&manager, KeyUsagePolicy::default());
+        manager.update_state(&key_id, "test", state).unwrap();
+
+        let key = manager.get_key(&key_id, "test");
+        assert_eq!(key.is_ok(), every_use, "{state:?}");
+        let key = manager.get_key_to_decrypt_or_verify(&key_id, "test");
+        assert_eq!(key.is_ok(), decrypt_or_verify, "{state:?}");
+    }
+}
+
+#[test]
+fn test_rotation_does_not_make_a_compromised_key_usable() {
+    for state in [KeyState::Compromised, KeyState::Destroyed] {
+        let manager = DefaultKeyManager::new();
+        let key_id = generate(&manager, KeyUsagePolicy::default());
+        manager.update_state(&key_id, "test", state).unwrap();
+
+        let new_key_id = manager.rotate_key(&key_id, "test").unwrap();
+
+        assert!(manager.get_key(&new_key_id, "test").is_ok());
+        let metadata = manager.get_metadata(&key_id, "test").unwrap();
+        assert_eq!(metadata.state, state);
+        let refused = manager.get_key_to_decrypt_or_verify(&key_id, "test");
+        assert!(matches!(refused, Err(Error::KeyNotUsable(id)) if id == key_id));
+    }
+}
+
+#[test]
+fn test_rotated_key_keeps_its_limits() {
+    let manager = DefaultKeyManager::new();
+
+    let policy = KeyUsagePolicy {
+        max_operations: Some(2),
+        ..Default::default()
+    };
+    let key_id = generate(&manager, policy);
+    manager.increment_operations(&key_id, "test").unwrap();
+    manager.rotate_key(&key_id, "test").unwrap();
+    let key = manager.get_key_to_decrypt_or_verify(&key_id, "test");
+    assert!(key.is_ok(), "one operation is left");
+    manager.increment_operations(&key_id, "test").unwrap();
+    let refused = manager.get_key_to_decrypt_or_verify(&key_id, "test");
+    assert!(matches!(refused, Err(Error::MaxOperationsReached(id)) if id == key_id));
+
+    let policy = KeyUsagePolicy {
+        expires_at: Some(hsm_time::Timestamp::now() - hsm_time::Duration::seconds(1)),
+        ..Default::default()
+    };
+    let key_id = generate(&manager, policy);
+    // An expired key cannot be rotated, but a rotated key can expire.
+    manager
+        .update_state(&key_id, "test", KeyState::Deactivated)
+        .unwrap();
+    let refused = manager.get_key_to_decrypt_or_verify(&key_id, "test");
+    assert!(matches!(refused, Err(Error::KeyNotUsable(id)) if id == key_id));
+}

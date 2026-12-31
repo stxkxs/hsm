@@ -208,6 +208,7 @@ let response = client.generate_key(request).await?;
 - **Authorization**: Per-namespace and per-key permission checks
 - **Audit Logging**: All operations logged for compliance
 - **Error Handling**: No information leakage in error messages
+- **Key rotation**: `RotateKey` creates a new key with the same policy. The old key can still decrypt and verify, but not encrypt or sign. Pass its ID for older data and signatures. Delete it only when nothing needs it any more, because its data cannot be decrypted after that. If a key was stolen, decrypt its data and then delete it soon: until then, `Verify` accepts what the thief signs with it.
 - **Encryption**: `Encrypt` uses AES-256-GCM with a key taken from the stored private key. It refuses RSA keys, because an AES key taken from one is not a secret. `Decrypt` accepts them, so that data encrypted with an RSA key can be recovered. Treat such data as public, because reading it does not take the key.
 
 ## License
