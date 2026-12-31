@@ -25,6 +25,11 @@ pub struct ErrorResponse {
     pub details: Option<String>,
 }
 
+/// Why the client lacks a permission. The response has it as an extension, for its entry
+/// in the audit log.
+#[derive(Debug, Clone)]
+pub(crate) struct Refusal(pub(crate) String);
+
 /// REST API errors
 #[derive(Debug, Error)]
 pub enum ApiError {
@@ -35,6 +40,10 @@ pub enum ApiError {
     /// Authorization failed (permission denied)
     #[error("permission denied: {0}")]
     Forbidden(String),
+
+    /// The key may not be used for this, whoever the client is
+    #[error("permission denied: {0}")]
+    KeyUsage(String),
 
     /// Resource not found
     #[error("not found: {0}")]
@@ -78,7 +87,7 @@ impl IntoResponse for ApiError {
                 // Don't expose internal auth details to clients
                 "Authentication failed".to_string(),
             ),
-            ApiError::Forbidden(_) => (
+            ApiError::Forbidden(_) | ApiError::KeyUsage(_) => (
                 StatusCode::FORBIDDEN,
                 "FORBIDDEN",
                 // Generic message to avoid leaking permission details
@@ -133,7 +142,11 @@ impl IntoResponse for ApiError {
             details: None,
         });
 
-        (status, body).into_response()
+        let mut response = (status, body).into_response();
+        if let ApiError::Forbidden(reason) = self {
+            response.extensions_mut().insert(Refusal(reason));
+        }
+        response
     }
 }
 

@@ -184,6 +184,7 @@ grpcurl -plaintext -d '{
 - **Merkle Tree**: One root covers all events, and a checkpoint on disk keeps it
 - **Tamper Detection**: The server checks the whole log on startup and refuses one that was changed. A key derived from the master key protects the checkpoint
 - **Log Rotation**: Files of 100 MB, of which the latest ten are kept
+- **Sign-ins and Refusals**: Sign-ins, sign-outs and refused requests over the REST API have events too. Failed sign-ins can't push older events out of the log
 
 [docs/audit-log.md](docs/audit-log.md) says what the check finds and what to do when it fails.
 

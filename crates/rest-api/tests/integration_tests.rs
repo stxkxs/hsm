@@ -1957,17 +1957,21 @@ async fn test_audit_log_shows_only_the_callers_namespace() {
         key_ids.push(generate_key_as(&state, &admin, namespace).await);
     }
 
-    for role in [Role::Auditor, Role::Admin] {
-        let token = create_test_session_in_ns(&state, "reader", vec![role], "tenant-a");
+    let readers = [Role::Auditor, Role::Admin]
+        .map(|role| create_test_session_in_ns(&state, "reader", vec![role], "tenant-a"));
+    for token in &readers {
         for uri in ["/audit", "/audit?namespace=tenant-a"] {
-            let (status, log) = call(&state, &token, Method::GET, uri, nothing.clone()).await;
+            let (status, log) = call(&state, token, Method::GET, uri, nothing.clone()).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(log["total"], 2, "{uri}: {log}");
             assert_eq!(log["entries"][1]["resource"], key_ids[0], "{uri}: {log}");
         }
+    }
 
+    // A refused request has an entry too, so these come last.
+    for token in &readers {
         let uri = "/audit?namespace=tenant-b";
-        let (status, _) = call(&state, &token, Method::GET, uri, nothing.clone()).await;
+        let (status, _) = call(&state, token, Method::GET, uri, nothing.clone()).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

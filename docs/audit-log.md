@@ -37,6 +37,33 @@ When `audit.log` reaches 100 MB, which is about 260,000 entries, the server rena
 
 `GET /audit` searches the latest 100,000 entries and returns those of the client's own namespace. Older entries, and the entries of all namespaces together, are only in the files.
 
+## Sign-ins and refused requests
+
+The log also says who used the server, and whom it refused:
+
+| `event_type` | `operation` | Entry about |
+|---|---|---|
+| `authentication` | `login` | A sign-in, which only development builds have. If it failed, `client_id` is the name that was given |
+| `authentication` | `logout` | A sign-out. It ends the session, also if the entry can't be written |
+| `authentication` | `authenticate` | A request without a valid session, for example because it has expired. If the request names a session, the entry says whose it is |
+| `access_denied` | What the client asked for, for example `delete_key` | A request that the server refused. The reason names the missing permission, or the namespace or key that the client may not use |
+
+The entry about a sign-in comes before the session, so nobody gets a session without an entry. If the client closes the connection in between, there is an entry but no session.
+
+Entries about a failed sign-in or a refused request also have `metadata`, which only the files show, not `GET /audit`:
+
+| Name | Value |
+|---|---|
+| `request` | The method and path of the request, for example `DELETE /namespaces/team-a` |
+| `address` | Where the connection came from. If there is a proxy in front of the server, it's the address of the proxy |
+| `certificate` | The common name in the client's certificate |
+
+Clients without a session must not push the older entries out of the log. So only the first ten failed sign-ins in an hour, and the first ten requests without a valid session, have an entry each. When the hour is over, or when the server stops, one more entry has the number of the others. Only a crash loses this number. The server counts separately for each certificate, and for each client whose session is named, so that many requests of one kind don't hide the others.
+
+If a request names no session that the server knows, its entry has no namespace. It's then only in the files, not in `GET /audit`. A connection that fails before the first request, for example because the client has no valid certificate, is only in the output of the server.
+
+A request can also fail for another reason, for example because there is no such key or because the client sends too many requests. It has no entry then, with two exceptions: a change that fails has its two entries, and a signature that the key can't make or that isn't valid has one.
+
 ## What the server checks when it starts
 
 It reads the whole log, which takes about ten seconds of CPU time when all files are full. Until then, it answers no request. The startup probe in [`statefulset.yaml`](../deploy/kubernetes/statefulset.yaml) allows five minutes for it.
