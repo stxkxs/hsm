@@ -363,15 +363,16 @@ impl<B: StorageBackend> CachedStorage<B> {
         // same key. Otherwise a store that interleaves between the backend
         // delete and the cache pop could leave a stale cached value behind.
         let mut backend = self.backend.lock();
-        backend.delete_key(key_id, namespace)?;
+        let deleted = backend.delete_key(key_id, namespace);
 
-        // Invalidate cache while STILL holding the backend lock.
+        // Invalidate cache while STILL holding the backend lock. After an error too: the
+        // key can be gone already.
         let cache_key = Self::make_cache_key(namespace, key_id);
         self.key_cache.lock().pop(&cache_key);
         self.metadata_cache.remove(&cache_key);
         drop(backend);
 
-        Ok(())
+        deleted
     }
 
     /// Get a reference to the underlying backend
@@ -426,6 +427,21 @@ mod tests {
 
         let cached = CachedStorage::new(backend, 1000);
         (temp_dir, cached)
+    }
+
+    /// The files of the key can already be gone then.
+    #[test]
+    fn test_failed_delete_clears_the_cache() {
+        let (temp_dir, cached) = create_test_cached_storage();
+        cached.backend().lock().create_namespace("test").unwrap();
+        let key_id = KeyId::new("test-key");
+        cached.store_key_cached(&key_id, b"data", "test").unwrap();
+
+        // A folder is in the place of a file, so the journal can't be emptied.
+        let path = temp_dir.path().join("namespaces/test/journal/wal.old");
+        std::fs::create_dir(path).unwrap();
+        cached.delete_key_cached(&key_id, "test").unwrap_err();
+        cached.load_key_cached(&key_id, "test").unwrap_err();
     }
 
     #[test]

@@ -110,7 +110,7 @@
 
 use crate::backend::{StorageError, StorageResult};
 use crate::checksum::ChecksummedData;
-use crate::files::{overwrite_and_remove, sync_folder};
+use crate::files::{overwrite_and_remove, sync_parent};
 use crate::KeyId;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -228,6 +228,9 @@ impl WriteAheadLog {
 
     /// Commit all pending operations to disk
     ///
+    /// Each one is on the disk before the next one is written. So after a power loss, none
+    /// of them is there without those before it.
+    ///
     /// After an error they are dropped: a later commit does not write them. What the failed
     /// commit has written is removed, at the latest before the next one.
     ///
@@ -243,7 +246,7 @@ impl WriteAheadLog {
             return Ok(());
         }
 
-        let mut bytes = Vec::new();
+        let mut entries = Vec::new();
         for entry in std::mem::take(&mut self.pending) {
             // Serialize entry
             let entry_bytes = postcard::to_allocvec(&entry).map_err(|e| {
@@ -257,8 +260,8 @@ impl WriteAheadLog {
             })?;
 
             // Length prefix + data
-            bytes.extend((checksummed_bytes.len() as u32).to_le_bytes());
-            bytes.extend(checksummed_bytes);
+            let length = checksummed_bytes.len() as u32;
+            entries.push([&length.to_le_bytes(), checksummed_bytes.as_slice()].concat());
         }
 
         let mut file = OpenOptions::new()
@@ -279,10 +282,13 @@ impl WriteAheadLog {
         }
         let length = file.metadata()?.len();
         // Ensure data is written to disk
-        let mut written = file.write_all(&bytes).and_then(|()| file.sync_all());
+        let mut written = entries.iter().try_for_each(|entry| {
+            file.write_all(entry)?;
+            file.sync_all()
+        });
         if length == 0 {
             // The file can be new, and then a power loss must not take it either.
-            written = written.and_then(|()| sync_folder(self.folder()));
+            written = written.and_then(|()| sync_parent(&self.journal_path));
         }
         if let Err(e) = written {
             // The next start must not carry out these operations.
@@ -344,7 +350,7 @@ impl WriteAheadLog {
             fs::rename(&self.journal_path, &old_path)?;
         }
         // This fails if the folder is missing. The journal is still in there.
-        sync_folder(self.folder())?;
+        sync_parent(&self.journal_path)?;
         if old_path.try_exists()? {
             overwrite_and_remove(&old_path)?;
         }
@@ -373,14 +379,6 @@ impl WriteAheadLog {
         // Without this, a power loss could bring the entries back.
         let _ = file.sync_all();
         Ok(())
-    }
-
-    /// The folder of the journal file
-    fn folder(&self) -> &Path {
-        match self.journal_path.parent() {
-            Some(folder) if folder != Path::new("") => folder,
-            _ => Path::new("."),
-        }
     }
 
     /// Read all undamaged entries from the journal file
@@ -695,11 +693,5 @@ mod tests {
         let entries = journal.replay().unwrap();
         let operations: Vec<_> = entries.into_iter().map(|e| e.operation).collect();
         assert_eq!(operations, [delete("key1"), delete("key4"), delete("key5")]);
-    }
-
-    #[test]
-    fn test_journal_in_the_current_folder() {
-        let journal = WriteAheadLog::new(PathBuf::from("wal.log")).unwrap();
-        assert_eq!(journal.folder(), Path::new("."));
     }
 }

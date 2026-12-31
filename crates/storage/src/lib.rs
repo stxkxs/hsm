@@ -77,7 +77,7 @@
 //! On every startup:
 //!
 //! 1. The system scans all namespace directories for journal files
-//! 2. Each journal is replayed in sequence order
+//! 2. The last entry of each key in a journal is replayed
 //! 3. Operations are re-applied idempotently
 //! 4. Corrupted journal entries are skipped (resilient to partial writes)
 //! 5. Journals are emptied after successful recovery

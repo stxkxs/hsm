@@ -618,15 +618,16 @@ fn test_interrupted_delete_is_not_forgotten() {
 }
 
 /// A namespace without one of its folders can't be used, and the next start would fail. So if
-/// one can't be created, the others must not stay either.
+/// one can't be created, there must be no namespace.
 #[test]
 #[cfg(target_os = "linux")]
 fn test_failed_namespace_creation_leaves_no_folder() {
     // A path is shorter than 4096 bytes, so only the folder with this name can't be created.
     for name in ["keys", "journal"] {
         let temp_dir = TempDir::new().unwrap();
-        let namespace = "n".repeat(100);
-        let below = Path::new("namespaces").join(&namespace).join(name);
+        // This is as long as the name that the folder has until it is complete.
+        let namespace = "users";
+        let below = Path::new("namespaces").join(namespace).join(name);
         let mut base_path = temp_dir.path().to_path_buf();
         while base_path.as_os_str().len() + 1 + below.as_os_str().len() < 4096 {
             let missing = 4096 - base_path.as_os_str().len() - 1 - below.as_os_str().len();
@@ -637,7 +638,7 @@ fn test_failed_namespace_creation_leaves_no_folder() {
             EncryptedFileStorage::create_with_new_key(base_path.clone(), &kek).unwrap();
         for _ in 0..2 {
             // The second time, the namespace must not count as one whose folder is missing.
-            let error = storage.create_namespace(&namespace).unwrap_err();
+            let error = storage.create_namespace(namespace).unwrap_err();
             assert!(matches!(error, StorageError::Io(_)), "{name}: {error}");
             assert!(storage.list_namespaces().unwrap().is_empty(), "{name}");
         }
@@ -647,52 +648,87 @@ fn test_failed_namespace_creation_leaves_no_folder() {
         let shorter = base_path.with_file_name("b");
         fs::rename(&base_path, &shorter).unwrap();
         let mut storage = EncryptedFileStorage::open(shorter, &kek).unwrap();
-        storage.create_namespace(&namespace).unwrap();
+        storage.create_namespace(namespace).unwrap();
         storage
-            .store_key(&KeyId::new("key"), b"data", &namespace)
+            .store_key(&KeyId::new("key"), b"data", namespace)
             .unwrap();
     }
 }
 
-/// If the server stops while it creates a namespace, an empty folder stays. No key was ever in
-/// there, so the next start removes it. A folder that is not empty may have lost its keys.
+/// The disk with the keys may not be mounted. Its place is an empty folder then, so that doesn't
+/// mean that the namespace has no keys.
 #[test]
-fn test_start_removes_only_an_empty_namespace_folder() {
-    let (temp_dir, storage) = create_test_storage();
-    drop(storage);
-    let start = || EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]);
-    let namespace = temp_dir.path().join("namespaces/test");
-    fs::create_dir(&namespace).unwrap();
-
-    let mut storage = start().unwrap();
-    assert!(storage.list_namespaces().unwrap().is_empty());
+fn test_start_fails_without_the_folder_of_the_keys() {
+    let (temp_dir, mut storage) = create_test_storage();
     storage.create_namespace("test").unwrap();
     let key_id = KeyId::new("key");
     storage.store_key(&key_id, b"data", "test").unwrap();
     drop(storage);
+    let start = || EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]);
 
+    let namespace = temp_dir.path().join("namespaces/test");
     let (keys, away) = (namespace.join("keys"), temp_dir.path().join("away"));
     fs::rename(&keys, &away).unwrap();
     let error = start().err().expect("the keys are missing").to_string();
     assert!(error.contains(keys.to_str().unwrap()), "{error}");
     fs::rename(&away, &keys).unwrap();
+
+    fs::rename(&namespace, &away).unwrap();
+    fs::create_dir(&namespace).unwrap();
+    let error = start().err().expect("the keys are missing").to_string();
+    assert!(error.contains(keys.to_str().unwrap()), "{error}");
+    fs::remove_dir(&namespace).unwrap();
+    fs::rename(&away, &namespace).unwrap();
     assert_eq!(start().unwrap().load_key(&key_id, "test").unwrap(), b"data");
 }
 
-/// With only a journal in its folder, the next start would fail.
+/// If the server stops while it creates or deletes a namespace, the folder has no name of a
+/// namespace. The next start removes it, or the next creation or deletion.
 #[test]
-fn test_removed_namespace_loses_its_keys_last() {
+fn test_unfinished_namespace_is_removed() {
     let (temp_dir, mut storage) = create_test_storage();
-    storage.create_namespace("test").unwrap();
+    let namespaces = temp_dir.path().join("namespaces");
+    let unfinished = namespaces.join("..tmp");
+    let start = || EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]);
     let key_id = KeyId::new("key");
-    storage.store_key(&key_id, b"data", "test").unwrap();
+    for name in ["first", "second"] {
+        storage.create_namespace(name).unwrap();
+        storage.store_key(&key_id, b"data", name).unwrap();
+    }
 
-    // This can't be removed like a folder.
-    let journal = temp_dir.path().join("namespaces/test/journal");
-    fs::remove_dir_all(&journal).unwrap();
-    fs::write(&journal, b"").unwrap();
-    storage.delete_namespace("test").unwrap_err();
-    assert_eq!(storage.load_key(&key_id, "test").unwrap(), b"data");
+    fs::rename(namespaces.join("first"), &unfinished).unwrap();
+    assert_eq!(storage.list_namespaces().unwrap(), ["second"]);
+    drop(storage);
+    let mut storage = start().unwrap();
+    assert!(!unfinished.exists());
+    assert_eq!(storage.list_namespaces().unwrap(), ["second"]);
+
+    fs::create_dir(&unfinished).unwrap();
+    storage.create_namespace("first").unwrap();
+    assert!(storage.list_keys("first").unwrap().is_empty());
+    assert!(!unfinished.exists());
+
+    fs::create_dir(&unfinished).unwrap();
+    storage.delete_namespace("second").unwrap();
+    assert!(!unfinished.exists());
+    assert_eq!(storage.list_namespaces().unwrap(), ["first"]);
+    storage.create_namespace("second").unwrap();
+    assert!(storage.list_keys("second").unwrap().is_empty());
+
+    // The last deletion could not remove all files, and somebody repeats it.
+    fs::create_dir(&unfinished).unwrap();
+    storage.delete_namespace("deleted").unwrap_err();
+    assert!(!unfinished.exists());
+}
+
+/// A path in the name must not lead into another namespace.
+#[test]
+fn test_namespace_name_with_a_path_is_rejected() {
+    let (_temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    storage.create_namespace("test/keys/other").unwrap_err();
+    storage.delete_namespace("test/keys").unwrap_err();
+    assert!(storage.list_keys("test").unwrap().is_empty());
 }
 
 /// Whether a file in the folder or below has these bytes

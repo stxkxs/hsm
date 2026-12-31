@@ -64,7 +64,9 @@
 //! then, the signatures of the thief are valid too.
 //!
 //! If the storage fails, the answer is 500 and nothing has changed: there is no new
-//! key, and the old one still signs.
+//! key, and the old one still signs. A 500 can also come after the rotation is done, so
+//! look at the old key before you repeat the request. If it is not `active` any more,
+//! the new key is there.
 //!
 //! ### Deletion
 //!

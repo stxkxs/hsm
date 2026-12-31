@@ -11,7 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 /// Write a file with restricted permissions (0o600 on Unix)
 ///
 /// The new content overwrites the old one. So an update of the same size needs no free
-/// space, and the old content does not stay in blocks that the file no longer uses.
+/// space, and leaves no copy of the old content in free blocks.
 pub(crate) fn write_restricted(path: &Path, content: &[u8]) -> io::Result<()> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(false);
@@ -61,6 +61,14 @@ pub(crate) fn sync_folder(path: &Path) -> io::Result<()> {
     }
 }
 
+/// [`sync_folder`] for the folder of a file
+pub(crate) fn sync_parent(file: &Path) -> io::Result<()> {
+    match file.parent() {
+        Some(folder) if folder != Path::new("") => sync_folder(folder),
+        _ => sync_folder(Path::new(".")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,5 +99,11 @@ mod tests {
         std::os::unix::fs::symlink("missing", &path).unwrap();
         overwrite_and_remove(&path).unwrap();
         fs::symlink_metadata(&path).unwrap_err();
+    }
+
+    /// The path of such a file has a parent, but it is empty.
+    #[test]
+    fn test_file_in_the_current_folder() {
+        sync_parent(Path::new("file")).unwrap();
     }
 }

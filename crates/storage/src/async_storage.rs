@@ -223,6 +223,8 @@ impl AsyncFileStorage {
             .open(&temp_key_path)
             .await?;
         key_file.write_all(&record).await?;
+        // This returns the error of the write. `sync_all` doesn't.
+        key_file.flush().await?;
         key_file.sync_all().await?;
         drop(key_file);
 

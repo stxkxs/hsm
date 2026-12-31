@@ -3,7 +3,7 @@
 //! Handles generation, storage, and loading of the master encryption key.
 
 use crate::backend::{StorageError, StorageResult};
-use crate::files::write_restricted;
+use crate::files::{sync_parent, write_restricted};
 use aes_gcm::{
     aead::{Aead, KeyInit, OsRng},
     Aes256Gcm, Nonce,
@@ -120,6 +120,7 @@ impl MasterKey {
         })?;
         // Nobody can read the stored keys without this file, so it must be on the disk first.
         write_restricted(path, &bytes)?;
+        sync_parent(path)?;
 
         Ok(())
     }

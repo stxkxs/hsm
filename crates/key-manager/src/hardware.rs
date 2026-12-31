@@ -68,7 +68,9 @@ use hsm_crypto_engine::{CryptoEngine, DefaultCryptoEngine};
 use hsm_hardware_backend::HardwareBackend;
 use hsm_storage::{HardwareStorageBackend, StorageError};
 use hsm_time::Timestamp;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use tokio::sync::{Mutex, MutexGuard};
 
 /// Hardware-backed key manager
 ///
@@ -76,6 +78,10 @@ use std::sync::Arc;
 /// remote signing operations delegated to the hardware backend.
 pub struct HardwareKeyManager {
     pub(crate) storage: HardwareStorageBackend,
+    /// Held while a stored key is read, changed and written. Otherwise a change could undo
+    /// another one, or write back a deleted key. Each lock is for a part of all keys, so
+    /// signatures with different keys seldom wait for each other.
+    changes: [Mutex<()>; 32],
     hw_backend: Arc<Box<dyn HardwareBackend>>,
     /// Retained for dependency injection / future use; key generation currently
     /// calls the crypto-engine functions directly. Mirrors `DefaultKeyManager`.
@@ -114,6 +120,7 @@ impl HardwareKeyManager {
 
         Ok(Self {
             storage,
+            changes: Default::default(),
             hw_backend: Arc::new(hw_backend),
             crypto_engine: Arc::new(DefaultCryptoEngine),
         })
@@ -132,6 +139,7 @@ impl HardwareKeyManager {
 
         Ok(Self {
             storage,
+            changes: Default::default(),
             hw_backend: Arc::new(hw_backend),
             crypto_engine,
         })
@@ -220,6 +228,26 @@ impl HardwareKeyManager {
             .store_keys_async(&keys, namespace)
             .await
             .map_err(storage_error)
+    }
+
+    /// Wait until nobody else changes this stored key
+    async fn lock(&self, key_id: &KeyId) -> MutexGuard<'_, ()> {
+        let mut hasher = DefaultHasher::new();
+        key_id.hash(&mut hasher);
+        let lock = hasher.finish() as usize % self.changes.len();
+        self.changes[lock].lock().await
+    }
+
+    /// Change a stored key. The caller holds its lock.
+    async fn change_key(
+        &self,
+        key_id: &KeyId,
+        namespace: &str,
+        change: impl FnOnce(&mut Key),
+    ) -> Result<()> {
+        let mut key = self.load_key(key_id, namespace).await?;
+        change(&mut key);
+        self.store_keys(&[&key], namespace).await
     }
 
     /// Load a key from hardware storage (unsealed by TEE), whatever its state
@@ -374,6 +402,7 @@ impl HardwareKeyManager {
         new_key.version = old_key.version + 1;
 
         // That can take seconds, and the old key can have changed in the meantime.
+        let _lock = self.lock(key_id).await;
         let mut old_key = self.load_key(key_id, namespace).await?;
         old_key.deactivate();
         self.store_keys(&[&new_key, &old_key], namespace).await?;
@@ -388,26 +417,16 @@ impl HardwareKeyManager {
         namespace: &str,
         state: KeyState,
     ) -> Result<()> {
-        let storage_key_id = hsm_storage::KeyId::new(key_id.as_string());
-        let mut key = self.load_key(key_id, namespace).await?;
-
-        key.state = state;
-
-        let updated_bytes = postcard::to_allocvec(&key)
-            .map_err(|e| Error::StorageError(format!("Failed to serialize key: {}", e)))?;
-
-        self.storage
-            .store_key_async(&storage_key_id, &updated_bytes, namespace)
+        let _lock = self.lock(key_id).await;
+        self.change_key(key_id, namespace, |key| key.state = state)
             .await
-            .map_err(|e| Error::StorageError(e.to_string()))?;
-
-        Ok(())
     }
 
     /// Delete a key (async)
     pub async fn delete_key_async(&self, key_id: &KeyId, namespace: &str) -> Result<()> {
         // Mark as destroyed first
-        self.update_state_async(key_id, namespace, KeyState::Destroyed)
+        let _lock = self.lock(key_id).await;
+        self.change_key(key_id, namespace, |key| key.state = KeyState::Destroyed)
             .await?;
 
         // Delete from storage (key material zeroized by hardware backend)
@@ -422,20 +441,9 @@ impl HardwareKeyManager {
 
     /// Increment operation counter (async)
     pub async fn increment_operations_async(&self, key_id: &KeyId, namespace: &str) -> Result<()> {
-        let storage_key_id = hsm_storage::KeyId::new(key_id.as_string());
-        let mut key = self.load_key(key_id, namespace).await?;
-
-        key.increment_operations();
-
-        let updated_bytes = postcard::to_allocvec(&key)
-            .map_err(|e| Error::StorageError(format!("Failed to serialize key: {}", e)))?;
-
-        self.storage
-            .store_key_async(&storage_key_id, &updated_bytes, namespace)
+        let _lock = self.lock(key_id).await;
+        self.change_key(key_id, namespace, |key| key.increment_operations())
             .await
-            .map_err(|e| Error::StorageError(e.to_string()))?;
-
-        Ok(())
     }
 }
 
