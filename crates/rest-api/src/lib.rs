@@ -57,6 +57,17 @@
 //! | GET    | `/health`         | Health check                   | No            |
 //! | GET    | `/ready`          | Readiness check                | No            |
 //!
+//! ### Changes
+//!
+//! A change of a key, a namespace or a webhook gets an entry in the audit log before it
+//! is made, and another one with its result. If the first can't be written, the answer is
+//! 500 and nothing has changed. If the change is made and only the second can't be
+//! written, the answer is 500 too. While the server stops, it begins no changes, and the
+//! answer is 503.
+//!
+//! Once a change has begun, the server completes it, also if the client closes the
+//! connection or gets a timeout (408). So look for the result before you repeat a request.
+//!
 //! ### Rotation
 //!
 //! The new key has its own ID. The old key no longer signs, but its ID still

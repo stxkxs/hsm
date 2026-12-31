@@ -1,6 +1,29 @@
 # Audit log
 
-The server writes an entry to `HSM_AUDIT_DIR` when a key is created, rotated, deleted or used, and when a namespace or a webhook changes. The entry and its checkpoint are on disk before the client gets an answer. If they can't be written, the request fails. Only checking a signature goes on without its entry.
+The server writes entries to `HSM_AUDIT_DIR` when a key is created, rotated, deleted or used, and when a namespace or a webhook changes. An entry and its checkpoint are on disk before the client gets an answer. If they can't be written, the request fails. Only checking a signature goes on without its entry.
+
+## Changes
+
+A change of a key, a namespace or a webhook has two entries:
+
+1. Before the change, an entry of the type `authorization`, for example with the operation `authorize_rotate_key`. It says who changes what. If it can't be written, nothing changes.
+2. After the change, an entry with the result, for example with the operation `rotate_key`. Its `metadata` has the `sequence` number of the first entry, which only the files show, not `GET /audit`. If the change made a new key, its `key_id` is that of the new key.
+
+The server completes a change and logs the result even if the client closes the connection or gets a timeout. When the server is told to stop, it first completes the changes that it has begun.
+
+An `authorization` entry without a result means that
+
+- the change is still under way,
+- the server was killed or crashed in between, or
+- it could not write to the log. If it had made the change, its output has an error that says so, with the ID of a new key.
+
+In the second case, look at the keys to see whether the change was made. The entry doesn't have the ID of a new key, so look for a key that the log doesn't name. This lists the entries without a result:
+
+```bash
+cat $(ls -rv audit.log*) | jq -cnR 'reduce (inputs | fromjson?) as $e ({};
+  if $e.event_type == "authorization" then .["\($e.sequence)"] = $e
+  else del(.["\($e.metadata.authorization?)"]) end) | .[]'
+```
 
 ## Files
 
