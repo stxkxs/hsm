@@ -380,7 +380,7 @@ impl DefaultKeyManager {
     /// Write a key through to the durable backing store (no-op if none).
     fn persist_key(&self, namespace: &str, key: &Key) -> Result<()> {
         match self.lock_storage()? {
-            Some(mut storage) => write_key(&mut *storage, namespace, key),
+            Some(mut storage) => self.write_key(&mut *storage, namespace, key),
             None => Ok(()),
         }
     }
@@ -394,28 +394,41 @@ impl DefaultKeyManager {
         // Read the key after locking the storage. An older copy would undo what
         // another request changed in the meantime, or write back a deleted key.
         let key = self.store.get(namespace, key_id)?;
-        write_key(&mut *storage, namespace, &key)
+        self.write_key(&mut *storage, namespace, &key)
     }
-}
 
-/// Write a key to the durable backing store.
-fn write_key(storage: &mut dyn StorageBackend, namespace: &str, key: &Key) -> Result<()> {
-    let bytes = postcard::to_allocvec(key)
-        .map_err(|e| Error::StorageError(format!("failed to serialize key: {e}")))?;
-    // Create the namespace lazily and idempotently before the first write.
-    let exists = storage
-        .list_namespaces()
-        .map_err(|e| Error::StorageError(e.to_string()))?
-        .iter()
-        .any(|n| n == namespace);
-    if !exists {
+    /// Write a key to the durable backing store.
+    fn write_key(
+        &self,
+        storage: &mut dyn StorageBackend,
+        namespace: &str,
+        key: &Key,
+    ) -> Result<()> {
+        let bytes = postcard::to_allocvec(key)
+            .map_err(|e| Error::StorageError(format!("failed to serialize key: {e}")))?;
+        // Create the namespace lazily and idempotently before the first write.
+        let exists = storage
+            .list_namespaces()
+            .map_err(|e| Error::StorageError(e.to_string()))?
+            .iter()
+            .any(|n| n == namespace);
+        if !exists {
+            // The namespace has keys, so it was there before, and its folder is missing
+            // now. In a new folder, the storage would not find those keys, and deleting
+            // them would look like a success.
+            if !self.store.list(namespace)?.is_empty() {
+                return Err(Error::StorageError(format!(
+                    "the storage of namespace {namespace} is missing"
+                )));
+            }
+            storage
+                .create_namespace(namespace)
+                .map_err(|e| Error::StorageError(e.to_string()))?;
+        }
         storage
-            .create_namespace(namespace)
-            .map_err(|e| Error::StorageError(e.to_string()))?;
+            .store_key(&storage_key_id(&key.id), &bytes, namespace)
+            .map_err(|e| Error::StorageError(e.to_string()))
     }
-    storage
-        .store_key(&storage_key_id(&key.id), &bytes, namespace)
-        .map_err(|e| Error::StorageError(e.to_string()))
 }
 
 /// Map a key-manager [`KeyId`] (a UUID) to the storage layer's string-typed
@@ -627,9 +640,9 @@ impl KeyManager for DefaultKeyManager {
         let mut storage = self.lock_storage()?;
         if let Some(storage) = &mut storage {
             match storage.delete_key(&storage_key_id(key_id), namespace) {
-                Ok(()) => {}
-                // There is no file that could bring the key back.
-                Err(StorageError::KeyNotFound(_) | StorageError::NamespaceNotFound(_)) => {}
+                // The storage has no such key any more, and the next start does not
+                // bring it back either.
+                Ok(()) | Err(StorageError::KeyNotFound(_)) => {}
                 Err(e) => return Err(Error::StorageError(e.to_string())),
             }
         }
@@ -1084,7 +1097,13 @@ mod tests {
         assert_eq!(key.state, KeyState::Destroyed);
         assert!(key.private_material.is_none());
 
+        // The folder is missing now, as if its disk was not mounted.
         std::fs::remove_file(&folder).expect("remove");
+        assert!(matches!(
+            manager.delete_key(&key_id, "prod"),
+            Err(Error::StorageError(_))
+        ));
+
         std::fs::rename(&away, &folder).expect("rename");
         manager.delete_key(&key_id, "prod").expect("delete");
         assert!(matches!(
@@ -1100,27 +1119,61 @@ mod tests {
         ));
     }
 
-    /// A key whose file is already gone has nothing left to remove.
+    /// A key whose file is already gone can be deleted, and the next start does not
+    /// write the file again.
     #[test]
     fn test_key_without_a_file_can_be_deleted() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (manager, storage) = start_with_storage(dir.path());
-        for namespace_is_gone in [false, true] {
-            let key_id = manager
-                .generate_key(ed25519_spec("prod"))
-                .expect("generate");
-            let mut storage = storage.lock().expect("storage");
-            if namespace_is_gone {
-                storage.delete_namespace("prod").expect("delete files");
-            } else {
-                let file = storage_key_id(&key_id);
-                storage.delete_key(&file, "prod").expect("delete file");
-            }
-            drop(storage);
+        let (manager, _) = start_with_storage(dir.path());
+        let key_id = manager
+            .generate_key(ed25519_spec("prod"))
+            .expect("generate");
+        let file = format!("namespaces/prod/keys/key-{}.enc", storage_key_id(&key_id));
+        std::fs::remove_file(dir.path().join(file)).expect("remove");
 
-            manager.delete_key(&key_id, "prod").expect("delete");
-            assert!(manager.get_metadata(&key_id, "prod").is_err());
-        }
+        manager.delete_key(&key_id, "prod").expect("delete");
+        assert!(manager.get_metadata(&key_id, "prod").is_err());
+        drop(manager);
+
+        let (manager, _) = start_with_storage(dir.path());
+        assert!(manager.get_metadata(&key_id, "prod").is_err());
+    }
+
+    /// The folder of a namespace with keys is missing. In a new folder, the storage would
+    /// not find those keys, so deleting them would look like a success. And new keys in
+    /// there would be lost as soon as the old folder is back.
+    #[test]
+    fn test_missing_namespace_folder_is_not_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (manager, _) = start_with_storage(dir.path());
+        let key_id = manager
+            .generate_key(ed25519_spec("prod"))
+            .expect("generate");
+
+        let (folder, away) = (dir.path().join("namespaces/prod"), dir.path().join("away"));
+        std::fs::rename(&folder, &away).expect("rename");
+        assert!(matches!(
+            manager.generate_key(ed25519_spec("prod")),
+            Err(Error::StorageError(_))
+        ));
+        assert!(matches!(
+            manager.rotate_key(&key_id, "prod"),
+            Err(Error::StorageError(_))
+        ));
+        manager.get_key(&key_id, "prod").expect("still active");
+        assert!(matches!(
+            manager.delete_key(&key_id, "prod"),
+            Err(Error::StorageError(_))
+        ));
+        assert!(!folder.exists());
+
+        std::fs::rename(&away, &folder).expect("rename");
+        manager.delete_key(&key_id, "prod").expect("delete");
+        drop(manager);
+
+        let (manager, _) = start_with_storage(dir.path());
+        let keys = manager.list_keys("prod", KeyFilter::default());
+        assert!(keys.expect("list").is_empty());
     }
 
     /// A state change that waits for the storage while the key is deleted must not

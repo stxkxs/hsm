@@ -416,14 +416,17 @@ fn test_failed_new_key_does_not_appear_after_a_restart() {
     assert_eq!(storage.load_key(&existing, "test").unwrap(), b"changed");
 }
 
-/// If a folder can't be read, nobody knows whether the key is there. That is not "key not found".
+/// If a folder can't be read, or is missing because its disk is not mounted, the key may still be there.
+/// That is not "key not found".
 #[test]
-fn test_delete_fails_if_a_folder_cannot_be_read() {
-    for folder in ["namespaces", "namespaces/test/keys"] {
+fn test_delete_fails_without_the_folder_of_the_key() {
+    for folder in ["namespaces", "namespaces/test", "namespaces/test/keys"] {
         let (temp_dir, mut storage) = create_test_storage();
         storage.create_namespace("test").unwrap();
         let key_id = KeyId::new("test-key");
         storage.store_key(&key_id, b"data", "test").unwrap();
+        let journal_path = temp_dir.path().join("namespaces/test/journal/wal.log");
+        let journal = fs::read(&journal_path).unwrap();
 
         let (folder, away) = (temp_dir.path().join(folder), temp_dir.path().join("away"));
         fs::rename(&folder, &away).unwrap();
@@ -432,11 +435,38 @@ fn test_delete_fails_if_a_folder_cannot_be_read() {
         assert!(matches!(error, StorageError::Io(_)), "{error}");
 
         fs::remove_file(&folder).unwrap();
+        let error = storage.delete_key(&key_id, "test").unwrap_err();
+        assert!(
+            matches!(error, StorageError::NamespaceNotFound(_)),
+            "{error}"
+        );
+        assert!(!folder.exists());
+
         fs::rename(&away, &folder).unwrap();
+        assert_eq!(fs::read(&journal_path).unwrap(), journal);
         assert!(storage.key_exists(&key_id, "test").unwrap());
         storage.delete_key(&key_id, "test").unwrap();
         assert!(!storage.key_exists(&key_id, "test").unwrap());
     }
+}
+
+/// The key file is already gone, but the journal still has the key. The next start must not write it
+/// again.
+#[test]
+fn test_delete_without_a_key_file_survives_a_restart() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let key_id = KeyId::new("test-key");
+    storage.store_key(&key_id, b"data", "test").unwrap();
+
+    let keys = temp_dir.path().join("namespaces/test/keys");
+    fs::remove_file(keys.join("key-test-key.enc")).unwrap();
+    let error = storage.delete_key(&key_id, "test").unwrap_err();
+    assert!(matches!(error, StorageError::KeyNotFound(_)), "{error}");
+    drop(storage);
+
+    EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]).unwrap();
+    assert_eq!(fs::read_dir(&keys).unwrap().count(), 0);
 }
 
 /// The server stopped between the journal entry and the removal of the files. If the next start can't

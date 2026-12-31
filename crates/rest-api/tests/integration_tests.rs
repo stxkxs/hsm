@@ -1827,7 +1827,13 @@ async fn test_failed_delete_is_reported_and_can_be_repeated() {
     let (_, key) = call(&state, &admin, Method::GET, &uri, null.clone()).await;
     assert_eq!(key["active"], false);
 
+    // The folder is missing now, as if its disk was not mounted. A new key must not create it again.
     std::fs::remove_file(&folder).unwrap();
+    let spec = serde_json::json!({ "algorithm": "ED25519", "purpose": "SIGN" });
+    let (status, _) = call(&state, &admin, Method::POST, "/keys", spec).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(delete().await.0, StatusCode::INTERNAL_SERVER_ERROR);
+
     std::fs::rename(&away, &folder).unwrap();
     assert_eq!(delete().await.0, StatusCode::NO_CONTENT);
     assert_eq!(delete().await.0, StatusCode::NOT_FOUND);
@@ -1840,7 +1846,7 @@ async fn test_failed_delete_is_reported_and_can_be_repeated() {
         .filter(|entry| entry["action"] == "delete_key")
         .map(|entry| entry["result"].as_str().unwrap())
         .collect();
-    assert_eq!(results, ["failure", "success", "failure"]);
+    assert_eq!(results, ["failure", "failure", "success", "failure"]);
 }
 
 /// A key that was not made for signing is refused, and the refusal is audited. Signatures that it

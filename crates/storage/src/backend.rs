@@ -105,9 +105,12 @@ pub trait StorageBackend: Send + Sync {
     ///
     /// # Errors
     ///
+    /// After [`StorageError::KeyNotFound`], the key is gone, as after a success. After
+    /// every other error, it can still be there or come back.
+    ///
     /// Returns an error if:
     /// - Key doesn't exist
-    /// - Namespace doesn't exist
+    /// - Namespace doesn't exist, or its folder is missing
     /// - Journal write fails
     /// - IO error occurs
     fn delete_key(&mut self, key_id: &KeyId, namespace: &str) -> StorageResult<()>;

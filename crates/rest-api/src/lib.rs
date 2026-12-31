@@ -65,9 +65,10 @@
 //!
 //! ### Deletion
 //!
-//! If the storage fails, the answer is 500. Nobody can use the key any more, but
-//! it can come back when the server restarts. Repeat the request until the answer
-//! is 204, or 404 if the key is already gone.
+//! If the storage fails or its folder is missing, the answer is 500. Nobody can use
+//! the key any more, but it can come back when the server restarts. Once the storage
+//! works again, repeat the request until the answer is 204, or 404 if the key is
+//! already gone.
 //!
 //! ## Quick Start
 //!

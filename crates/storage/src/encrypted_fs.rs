@@ -519,18 +519,16 @@ impl StorageBackend for EncryptedFileStorage {
     }
 
     fn delete_key(&mut self, key_id: &KeyId, namespace: &str) -> StorageResult<()> {
-        // Verify namespace exists. If the folder can't be read, that is an error of
-        // its own: "not found" would tell the caller that there is nothing to delete.
-        if !self.get_namespace_path(namespace).try_exists()? {
+        // If the folder is missing or can't be read, for example because its disk is not
+        // mounted, the key may still be in there. That must not look like "key not found".
+        if !self.get_keys_path(namespace).try_exists()? {
             return Err(StorageError::NamespaceNotFound(namespace.to_string()));
         }
 
-        // Check if key exists
-        if !self.get_key_file_path(namespace, key_id)?.try_exists()? {
-            return Err(StorageError::KeyNotFound(key_id.to_string()));
-        }
+        let exists = self.get_key_file_path(namespace, key_id)?.try_exists()?;
 
-        // Journal the operation
+        // Journal the operation, even if there is no key file: the journal can still
+        // have the key, and the next start would write it again.
         let journal = self.get_or_create_journal(namespace)?;
         journal.append(JournalOp::DeleteKey {
             key_id: key_id.clone(),
@@ -541,6 +539,9 @@ impl StorageBackend for EncryptedFileStorage {
         // Perform the actual operation
         self.delete_key_impl(key_id, namespace)?;
 
+        if !exists {
+            return Err(StorageError::KeyNotFound(key_id.to_string()));
+        }
         Ok(())
     }
 
