@@ -91,17 +91,19 @@ fn post(port: u16, path: &str, token: &str, body: serde_json::Value) -> String {
     body.to_string()
 }
 
+/// The entries in the audit log of a server that was started in `dir`
+fn audit_log(dir: &Path) -> Vec<serde_json::Value> {
+    let log = std::fs::read_to_string(dir.join("audit/audit.log")).unwrap_or_default();
+    let entries = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok());
+    entries.collect()
+}
+
 /// A normal stop does not interrupt a change, and the audit log gets its result.
 #[test]
 fn test_stop_completes_a_running_change() {
     let dir = tempfile::tempdir().unwrap();
-    let log = || {
-        let log = std::fs::read_to_string(dir.path().join("audit/audit.log")).unwrap_or_default();
-        let entries = log
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok());
-        entries.collect::<Vec<serde_json::Value>>()
-    };
     let mut server = Server::start(dir.path());
     let port = server.port;
     let user = serde_json::json!({ "username": "admin", "password": "dev" });
@@ -112,19 +114,36 @@ fn test_stop_completes_a_running_change() {
     // The server needs some time to make such a key.
     let spec = serde_json::json!({ "algorithm": "RSA4096", "purpose": "SIGN" });
     let client = std::thread::spawn(move || post(port, "/keys", &token, spec));
-    wait_until(|| !log().is_empty());
+    wait_until(|| audit_log(dir.path()).len() > 1);
     assert!(server.stop().success());
     client.join().unwrap();
 
-    let log = log();
+    let log = audit_log(dir.path());
     let entries: Vec<_> = log
         .iter()
         .map(|e| (&e["operation"], &e["result"]))
         .collect();
     let success = &serde_json::json!("success");
-    let operations = ["authorize_generate_key", "generate_key"].map(serde_json::Value::from);
-    assert_eq!(
-        entries,
-        [(&operations[0], success), (&operations[1], success)]
-    );
+    let operations =
+        ["login", "authorize_generate_key", "generate_key"].map(serde_json::Value::from);
+    let expected = operations.each_ref().map(|operation| (operation, success));
+    assert_eq!(entries, expected);
+}
+
+/// Not every request without a session has an entry, but a stop loses none of them.
+#[test]
+fn test_stop_logs_the_number_of_failed_sign_ins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path());
+    for _ in 0..12 {
+        post(server.port, "/keys", "no-session", serde_json::json!({}));
+    }
+    assert!(server.stop().success());
+
+    let log = audit_log(dir.path());
+    assert_eq!(log.len(), 11);
+    let address = log[0]["metadata"]["address"].as_str().unwrap();
+    assert!(address.starts_with("127.0.0.1:"), "{address}");
+    let reason = &log[10]["result"]["failure"]["reason"];
+    assert_eq!(reason, "2 more in the same hour");
 }

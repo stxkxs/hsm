@@ -160,7 +160,7 @@ impl AuditEvent {
 }
 
 /// Builder for AuditEvent
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct AuditEventBuilder {
     timestamp: Option<Timestamp>,
     sequence: Option<u64>,

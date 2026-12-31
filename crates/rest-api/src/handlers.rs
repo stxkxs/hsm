@@ -3,7 +3,7 @@
 //! Handler functions for each REST endpoint.
 
 use crate::error::{ApiError, Result};
-use crate::middleware::AppState;
+use crate::middleware::{AppState, CurrentSession};
 use crate::types::{
     AuditEntry, AuditLogResponse, ComponentStatus, CreateNamespaceRequest, DecryptRequest,
     DecryptResponse, DevLoginRequest, EncryptRequest, EncryptResponse, GenerateKeyRequest,
@@ -363,11 +363,16 @@ fn to_key_purpose(policy: &KeyUsagePolicy) -> KeyPurpose {
 #[cfg(debug_assertions)]
 pub async fn dev_login(
     State(state): State<AppState>,
+    parts: axum::http::request::Parts,
     Json(request): Json<DevLoginRequest>,
 ) -> Result<Json<LoginResponse>> {
     // Only allow "dev" password in development mode
     if request.password != "dev" {
-        return Err(ApiError::Unauthorized("Invalid credentials".to_string()));
+        let reason = "Invalid credentials";
+        let name = &request.username;
+        crate::refusals::log_failed_sign_in(&state, "login", "default", name, reason, &parts)
+            .await?;
+        return Err(ApiError::Unauthorized(reason.to_string()));
     }
 
     tracing::info!(username = %request.username, "Development login attempt");
@@ -391,6 +396,17 @@ pub async fn dev_login(
         roles.clone(),
         format!("dev-{}", uuid::Uuid::new_v4()),
     );
+
+    // Without an entry in the audit log, there is no session.
+    audit_success(
+        &state,
+        EventType::Authentication,
+        "login",
+        &identity.namespace,
+        &identity.common_name,
+        None,
+    )
+    .await?;
 
     // Create session
     let session_result = state.sessions.create_session(identity);
@@ -446,14 +462,23 @@ pub async fn me(
 pub async fn logout(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
+    Extension(CurrentSession(session)): Extension<CurrentSession>,
 ) -> Result<StatusCode> {
     tracing::info!(client = %identity.common_name, "Logout");
 
-    // The session ID is stored in serial_number field for dev sessions
-    // In production, would extract from auth header
-    if let Err(e) = state.sessions.delete_session(&identity.serial_number) {
-        tracing::warn!(error = %e, client = %identity.common_name, "Failed to delete session during logout");
+    // The session ends even if the audit log can't be written.
+    if let Err(e) = state.sessions.delete_session(&session) {
+        tracing::warn!(error = %e, client = %identity.common_name, "Another request has ended the session");
     }
+    audit_success(
+        &state,
+        EventType::Authentication,
+        "logout",
+        &identity.namespace,
+        &identity.common_name,
+        None,
+    )
+    .await?;
 
     metrics::counter!("rest_api.auth.logout").increment(1);
 
@@ -890,7 +915,7 @@ pub async fn sign_data(
 
     // Sign based on key type
     let sign_result: std::result::Result<(Vec<u8>, &'static str), ApiError> = match key.key_type {
-        _ if !key.policy.can_sign => Err(ApiError::Forbidden(
+        _ if !key.policy.can_sign => Err(ApiError::KeyUsage(
             "the key's usage policy does not allow signing".to_string(),
         )),
         KeyType::Ed25519 => ed25519::Ed25519Engine::sign(private_key, &data)

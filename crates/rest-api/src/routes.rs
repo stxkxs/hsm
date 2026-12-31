@@ -7,6 +7,7 @@ use crate::middleware::{
     auth_middleware, per_client_rate_limit_middleware, rate_limit_middleware,
     request_tracking_middleware, AppState,
 };
+use crate::refusals::log_refusals;
 use axum::{
     extract::DefaultBodyLimit,
     middleware,
@@ -80,6 +81,8 @@ pub fn create_router(state: AppState) -> Router {
         .nest("/auth", auth_routes)
         .nest("/namespaces", namespace_routes)
         .nest("/webhooks", webhook_routes)
+        // Innermost layer: each refused request has an entry in the audit log.
+        .layer(middleware::from_fn_with_state(state.clone(), log_refusals))
         // Inner layer: per-identity/per-namespace rate limiting. Added before the
         // auth layer so it runs AFTER authentication (the identity must already be
         // in the request extensions).

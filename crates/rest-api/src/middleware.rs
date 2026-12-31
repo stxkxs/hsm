@@ -3,16 +3,17 @@
 //! Middleware for authentication, request tracking, and rate limiting.
 
 use crate::error::ApiError;
+use crate::refusals::{log_all_numbers, log_failed_sign_in, FailedSignIns};
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderValue},
+    http::{header, HeaderMap, HeaderValue},
     middleware::Next,
     response::Response,
 };
 use hsm_audit::AsyncAuditLogger;
 use hsm_auth::{
-    AclManager, ClientIdentity, NamespaceManager, RateLimiter, RbacPolicy, SessionManager,
-    SessionToken,
+    AclManager, ClientIdentity, NamespaceManager, RateLimiter, RbacPolicy, Session, SessionId,
+    SessionManager, SessionToken,
 };
 use hsm_key_manager::{DefaultKeyManager, KeyManager};
 use hsm_webhooks::WebhookRegistry;
@@ -28,6 +29,9 @@ pub struct AppState {
     pub key_manager: Arc<dyn KeyManager>,
     /// Rate limiter for request throttling
     pub rate_limiter: Arc<RateLimiter>,
+    /// Failed sign-ins in this hour. Only the first of them have an entry each in the
+    /// audit log.
+    pub(crate) failed_sign_ins: Arc<FailedSignIns>,
     /// RBAC policy engine — maps roles to permissions (authorization layer 2).
     pub rbac: Arc<RbacPolicy>,
     /// Namespace manager — enforces tenant isolation (authorization layer 1).
@@ -55,6 +59,7 @@ impl AppState {
             sessions,
             key_manager: Arc::new(DefaultKeyManager::new()),
             rate_limiter: Arc::new(RateLimiter::new()),
+            failed_sign_ins: Arc::default(),
             rbac: Arc::new(RbacPolicy::new()),
             namespaces: Arc::new(NamespaceManager::new()),
             acls: Arc::new(AclManager::new()),
@@ -74,6 +79,7 @@ impl AppState {
             sessions,
             key_manager,
             rate_limiter: Arc::new(RateLimiter::new()),
+            failed_sign_ins: Arc::default(),
             rbac: Arc::new(RbacPolicy::new()),
             namespaces: Arc::new(NamespaceManager::new()),
             acls: Arc::new(AclManager::new()),
@@ -104,6 +110,7 @@ impl AppState {
     /// Complete the running changes, begin no others, and close the audit log.
     pub async fn shutdown(&self) {
         let _no_changes = self.changes.write().await;
+        log_all_numbers(self).await;
         if let Some(audit) = &self.audit {
             audit.shutdown().await;
         }
@@ -117,12 +124,23 @@ pub fn extract_bearer_token(auth_header: &str) -> Option<&str> {
         .or_else(|| auth_header.strip_prefix("bearer "))
 }
 
+/// The session that a request belongs to
+#[derive(Debug, Clone)]
+pub struct CurrentSession(pub SessionId);
+
+/// The common name in the certificate of the client, if it has one.
+///
+/// A server that checks certificates adds this to the extensions of each request, for the
+/// audit log.
+#[derive(Debug, Clone)]
+pub struct ClientCertificate(pub Option<String>);
+
 /// Authentication middleware
 ///
 /// Validates the session token from the Authorization header.
 pub async fn auth_middleware(
     State(state): State<AppState>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
     // Skip auth for health endpoints
@@ -131,39 +149,74 @@ pub async fn auth_middleware(
         return Ok(next.run(request).await);
     }
 
-    // Extract Authorization header
-    let auth_header = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .ok_or_else(|| ApiError::Unauthorized("Missing Authorization header".to_string()))?;
+    let (mut parts, body) = request.into_parts();
+    let session = match find_session(&state.sessions, &parts.headers) {
+        Ok(session) => session,
+        Err(NoSession {
+            namespace,
+            client,
+            reason,
+        }) => {
+            let operation = "authenticate";
+            log_failed_sign_in(&state, operation, &namespace, &client, &reason, &parts).await?;
+            return Err(ApiError::Unauthorized(reason));
+        }
+    };
 
-    // Extract bearer token
-    let token_str = extract_bearer_token(auth_header)
-        .ok_or_else(|| ApiError::Unauthorized("Invalid Authorization header format".to_string()))?;
-
-    // Parse token (format: session_id:token)
-    let parts: Vec<&str> = token_str.splitn(2, ':').collect();
-    if parts.len() != 2 {
-        return Err(ApiError::Unauthorized("Invalid token format".to_string()));
-    }
-
-    let session_id = parts[0];
-    let token = SessionToken::from_string(parts[1].to_string());
-
-    // Validate session with token
-    let session = state
-        .sessions
-        .validate_session_with_token(session_id, &token)
-        .map_err(|_| ApiError::Unauthorized("Session validation failed".to_string()))?;
-
-    // Store identity in request extensions for handlers
-    request.extensions_mut().insert(session.identity);
+    // Store identity and session in request extensions for handlers
+    parts.extensions.insert(session.identity);
+    parts.extensions.insert(CurrentSession(session.id));
 
     // Increment metrics
     metrics::counter!("rest_api.requests.authenticated").increment(1);
 
-    Ok(next.run(request).await)
+    Ok(next.run(Request::from_parts(parts, body)).await)
+}
+
+/// Why a request has no valid session
+struct NoSession {
+    /// The namespace of the client whose session the request names. Empty if there is none.
+    namespace: String,
+    /// The name of that client
+    client: String,
+    reason: String,
+}
+
+/// Find the session whose token is in the Authorization header.
+fn find_session(sessions: &SessionManager, headers: &HeaderMap) -> Result<Session, NoSession> {
+    let unknown = |reason: &str| NoSession {
+        namespace: String::new(),
+        client: String::new(),
+        reason: reason.to_string(),
+    };
+
+    // Extract Authorization header
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .ok_or_else(|| unknown("Missing Authorization header"))?;
+
+    // Extract bearer token
+    let token_str = extract_bearer_token(auth_header)
+        .ok_or_else(|| unknown("Invalid Authorization header format"))?;
+
+    // Parse token (format: session_id:token)
+    let (session_id, token) = token_str
+        .split_once(':')
+        .ok_or_else(|| unknown("Invalid token format"))?;
+    let token = SessionToken::from_string(token.to_string());
+
+    // Validate session with token
+    sessions
+        .validate_session_with_token(session_id, &token)
+        .map_err(|e| match sessions.get_session(session_id) {
+            Ok(session) => NoSession {
+                namespace: session.identity.namespace,
+                client: session.identity.common_name,
+                reason: e.to_string(),
+            },
+            Err(_) => unknown(&e.to_string()),
+        })
 }
 
 /// Request tracking middleware

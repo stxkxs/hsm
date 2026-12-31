@@ -234,12 +234,14 @@
 //! - Rotate session tokens regularly
 //! - Use short TTLs for sensitive operations
 //! - Enable rate limiting to prevent abuse
-//! - Audit logs capture all API calls for forensic analysis
+//! - Attach an audit logger, as `hsm-server` does. It gets entries about each change, use of
+//!   a key, sign-in, sign-out and refused request. Requests that only read have none
 
 pub mod config;
 pub mod error;
 pub mod handlers;
 pub mod middleware;
+pub(crate) mod refusals;
 pub mod routes;
 pub mod server;
 pub mod types;

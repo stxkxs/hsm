@@ -26,9 +26,10 @@
 //! ```
 
 use anyhow::{Context, Result};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use clap::Parser;
 use hsm_metrics::MetricsCollector;
 use prometheus::TextEncoder;
@@ -40,15 +41,16 @@ use std::time::Duration;
 use tokio::signal;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceBuilder;
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use hsm_audit::{AsyncAuditConfig, AsyncAuditLogger, StorageConfig as AuditStorageConfig};
-use hsm_auth::SessionManager;
+use hsm_auth::{CertificateValidator, SessionManager};
 use hsm_backup::{recover_master_key, SerializableShare};
 use hsm_crypto_engine::kdf::hkdf;
 use hsm_key_manager::{DefaultKeyManager, KeyFilter, KeyManager};
-use hsm_rest_api::middleware::AppState;
+use hsm_rest_api::middleware::{AppState, ClientCertificate};
 use hsm_storage::{EncryptedFileStorage, MasterKey, StorageBackend};
 
 /// Sets the key of the audit checkpoint apart from other keys that are derived
@@ -427,6 +429,7 @@ async fn main() -> Result<()> {
         );
         let token = shutdown_token.clone();
         tokio::spawn(async move {
+            let rest_app = rest_app.into_make_service_with_connect_info::<SocketAddr>();
             if let Err(e) = axum::serve(rest_listener, rest_app)
                 .with_graceful_shutdown(token.cancelled_owned())
                 .await
@@ -676,6 +679,16 @@ async fn serve_tls(
                             return;
                         }
                     };
+
+                    // For the audit log: who sends the requests of this connection
+                    let certificates = tls_stream.get_ref().1.peer_certificates();
+                    let name = certificates.and_then(|certificates| {
+                        CertificateValidator::extract_common_name(certificates.first()?).ok()
+                    });
+                    let app = ServiceBuilder::new()
+                        .layer(Extension(ConnectInfo(addr)))
+                        .layer(Extension(ClientCertificate(name)))
+                        .service(app);
 
                     let io = TokioIo::new(tls_stream);
                     let service = hyper_util::service::TowerToHyperService::new(app);
@@ -1102,7 +1115,9 @@ mod tests {
         // Client side: trust the self-signed cert via a custom verifier so the
         // handshake completes without a real CA.
         let client = tokio::spawn(async move {
-            let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config_trust_all()));
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(
+                client_config_trust_all().with_no_client_auth(),
+            ));
             let tcp = tokio::net::TcpStream::connect(addr)
                 .await
                 .expect("client connect");
@@ -1138,7 +1153,8 @@ mod tests {
 
     /// rustls client config that accepts any server certificate — for tests
     /// only, so a self-signed server cert handshakes successfully.
-    fn client_config_trust_all() -> rustls::ClientConfig {
+    fn client_config_trust_all(
+    ) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert> {
         ensure_crypto_provider();
 
         #[derive(Debug)]
@@ -1190,6 +1206,63 @@ mod tests {
         .expect("aws-lc-rs supports the rustls default protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerify))
-        .with_no_client_auth()
+    }
+
+    /// Whoever reads the audit log must be able to tell where a request without a session
+    /// came from.
+    #[tokio::test]
+    async fn audit_log_names_the_certificate_and_address_of_a_client() {
+        use rustls_pki_types::{PrivateKeyDer, ServerName};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |name| dir.path().join(name).to_str().expect("UTF-8").to_string();
+
+        // The server accepts this certificate, which it also has itself.
+        let key = rcgen::KeyPair::generate().expect("key");
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let common_name = rcgen::DnType::CommonName;
+        params.distinguished_name.push(common_name, "service-a");
+        let certificate = params.self_signed(&key).expect("certificate");
+        std::fs::write(path("cert.pem"), certificate.pem()).expect("write");
+        std::fs::write(path("key.pem"), key.serialize_pem()).expect("write");
+        let (cert_path, key_path) = (path("cert.pem"), path("key.pem"));
+        let config = build_tls_config(&cert_path, &key_path, Some(&cert_path)).expect("config");
+
+        let log = Arc::new(open_audit_log(&path("audit"), None).expect("new log"));
+        let sessions = Arc::new(SessionManager::new(3600));
+        let state = AppState::new(sessions).with_audit_logger(log.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve_tls(
+            listener,
+            hsm_rest_api::create_router(state),
+            tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+            CancellationToken::new(),
+            ServeTlsConfig::new(10, 10),
+        ));
+
+        let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let config = client_config_trust_all()
+            .with_client_auth_cert(vec![certificate.der().clone()], key)
+            .expect("client config");
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let client_address = stream.local_addr().unwrap().to_string();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut stream = connector.connect(name, stream).await.expect("handshake");
+        let request = b"GET /keys HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        stream.write_all(request).await.expect("write");
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer).await;
+        assert!(answer.starts_with(b"HTTP/1.1 401 "));
+
+        let (entries, _) = log.find_events(usize::MAX, |_| true);
+        assert_eq!(entries.len(), 1);
+        let metadata = entries[0].metadata.as_ref().expect("metadata");
+        assert_eq!(metadata["certificate"], "service-a");
+        assert_eq!(metadata["address"], client_address);
     }
 }
