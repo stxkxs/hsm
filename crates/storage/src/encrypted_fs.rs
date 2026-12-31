@@ -85,7 +85,7 @@ use crate::checksum::KeyMetadata;
 use crate::journal::{JournalOp, WriteAheadLog};
 use crate::master_key::{EncryptedData, MasterKey};
 use crate::KeyId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -119,6 +119,8 @@ pub struct EncryptedFileStorage {
     base_path: PathBuf,
     /// Write-ahead log for atomic operations
     journals: HashMap<String, WriteAheadLog>,
+    /// All namespaces, including those whose folder is missing now
+    namespaces: HashSet<String>,
 }
 
 impl EncryptedFileStorage {
@@ -144,6 +146,7 @@ impl EncryptedFileStorage {
             master_key,
             base_path,
             journals: HashMap::new(),
+            namespaces: HashSet::new(),
         };
 
         // Recover from any incomplete operations
@@ -215,7 +218,7 @@ impl EncryptedFileStorage {
     /// - Directory traversal fails (permissions, I/O error)
     /// - File operations fail (disk full, permissions)
     ///
-    /// Corrupted journal entries are logged and skipped, not treated as errors.
+    /// Corrupted journal entries are skipped, not treated as errors.
     fn recover(&mut self) -> StorageResult<()> {
         let namespaces_path = self.base_path.join("namespaces");
         if !namespaces_path.exists() {
@@ -229,7 +232,7 @@ impl EncryptedFileStorage {
                 let namespace = entry.file_name().to_string_lossy().to_string();
 
                 let journal_path = self.get_journal_path(&namespace);
-                if journal_path.exists() {
+                if journal_path.try_exists()? {
                     let journal = WriteAheadLog::new(journal_path.clone())?;
                     let entries = journal.replay()?;
 
@@ -260,6 +263,7 @@ impl EncryptedFileStorage {
                     let mut journal = WriteAheadLog::new(journal_path)?;
                     journal.truncate()?;
                 }
+                self.namespaces.insert(namespace);
             }
         }
 
@@ -284,6 +288,15 @@ impl EncryptedFileStorage {
     /// Get path to keys directory for a namespace
     fn get_keys_path(&self, namespace: &str) -> PathBuf {
         self.get_namespace_path(namespace).join("keys")
+    }
+
+    /// Fail if the folder of the keys is missing, for example because its disk is not
+    /// mounted. The keys may still be in there, so "key not found" would be wrong.
+    fn check_keys_folder(&self, namespace: &str) -> StorageResult<()> {
+        if !self.get_keys_path(namespace).try_exists()? {
+            return Err(StorageError::NamespaceNotFound(namespace.to_string()));
+        }
+        Ok(())
     }
 
     /// Get path to journal directory for a namespace
@@ -369,6 +382,18 @@ impl EncryptedFileStorage {
         Ok(())
     }
 
+    /// Undo the last [`StorageBackend::store_key`] of a key that was not there before
+    ///
+    /// The caller learns that there is no such key, so the next start must not
+    /// create it from the journal. The files of an older key stay: they may be
+    /// damaged, and the journal repairs them.
+    fn undo_new_key(&mut self, key_id: &KeyId, namespace: &str) -> StorageResult<()> {
+        self.secure_remove(&self.get_key_file_path(namespace, key_id)?, namespace)?;
+        self.get_or_create_journal(namespace)?
+            .revert_last_commit()?;
+        self.secure_remove(&self.get_meta_file_path(namespace, key_id)?, namespace)
+    }
+
     /// Delete key implementation (without journaling)
     ///
     /// Performs secure deletion by overwriting file contents with random bytes
@@ -378,16 +403,18 @@ impl EncryptedFileStorage {
         let meta_path = self.get_meta_file_path(namespace, key_id)?;
 
         // Securely overwrite and remove both files
-        Self::secure_remove(&key_path)?;
-        Self::secure_remove(&meta_path)?;
+        self.secure_remove(&key_path, namespace)?;
+        self.secure_remove(&meta_path, namespace)?;
 
         Ok(())
     }
 
-    /// Securely remove a file by overwriting its contents with random bytes before deletion.
-    fn secure_remove(path: &std::path::Path) -> StorageResult<()> {
-        if !path.exists() {
-            return Ok(());
+    /// Securely remove a file of a key by overwriting its contents with random bytes before deletion.
+    ///
+    /// A file that is already gone is fine, but only if its folder is there.
+    fn secure_remove(&self, path: &std::path::Path, namespace: &str) -> StorageResult<()> {
+        if !path.try_exists()? {
+            return self.check_keys_folder(namespace);
         }
 
         // Overwrite file contents with random bytes before removal
@@ -418,7 +445,8 @@ impl EncryptedFileStorage {
             return Ok(()); // Already exists
         }
 
-        fs::create_dir_all(&namespace_path)?;
+        // This fails if the folder of all namespaces is missing. Only a start creates it.
+        fs::create_dir(&namespace_path)?;
         fs::create_dir_all(self.get_keys_path(namespace))?;
         fs::create_dir_all(self.get_journal_path(namespace).parent().unwrap())?;
 
@@ -437,10 +465,8 @@ impl EncryptedFileStorage {
 
 impl StorageBackend for EncryptedFileStorage {
     fn store_key(&mut self, key_id: &KeyId, data: &[u8], namespace: &str) -> StorageResult<()> {
-        // Verify namespace exists
-        if !self.get_namespace_path(namespace).exists() {
-            return Err(StorageError::NamespaceNotFound(namespace.to_string()));
-        }
+        self.check_keys_folder(namespace)?;
+        let is_new = !self.get_key_file_path(namespace, key_id)?.try_exists()?;
 
         // Encrypt BEFORE journaling so the WAL never contains plaintext key material
         let encrypted_bytes = self.encrypt_key_data(data)?;
@@ -455,9 +481,13 @@ impl StorageBackend for EncryptedFileStorage {
         journal.commit()?;
 
         // Write encrypted data to disk
-        self.write_encrypted_to_disk(key_id, &encrypted_bytes, namespace)?;
-
-        Ok(())
+        let written = self.write_encrypted_to_disk(key_id, &encrypted_bytes, namespace);
+        if is_new && written.is_err() {
+            // If this fails too, the key appears at the next start: the journal has
+            // a complete copy of it.
+            let _ = self.undo_new_key(key_id, namespace);
+        }
+        written
     }
 
     fn load_key(&self, key_id: &KeyId, namespace: &str) -> StorageResult<Vec<u8>> {
@@ -501,17 +531,11 @@ impl StorageBackend for EncryptedFileStorage {
     }
 
     fn delete_key(&mut self, key_id: &KeyId, namespace: &str) -> StorageResult<()> {
-        // Verify namespace exists
-        if !self.get_namespace_path(namespace).exists() {
-            return Err(StorageError::NamespaceNotFound(namespace.to_string()));
-        }
+        self.check_keys_folder(namespace)?;
+        let exists = self.get_key_file_path(namespace, key_id)?.try_exists()?;
 
-        // Check if key exists
-        if !self.get_key_file_path(namespace, key_id)?.exists() {
-            return Err(StorageError::KeyNotFound(key_id.to_string()));
-        }
-
-        // Journal the operation
+        // Journal the operation, even if there is no key file: the journal can still
+        // have the key, and the next start would write it again.
         let journal = self.get_or_create_journal(namespace)?;
         journal.append(JournalOp::DeleteKey {
             key_id: key_id.clone(),
@@ -522,6 +546,9 @@ impl StorageBackend for EncryptedFileStorage {
         // Perform the actual operation
         self.delete_key_impl(key_id, namespace)?;
 
+        if !exists {
+            return Err(StorageError::KeyNotFound(key_id.to_string()));
+        }
         Ok(())
     }
 
@@ -573,8 +600,15 @@ impl StorageBackend for EncryptedFileStorage {
                 namespace
             )));
         }
+        // The namespace was there before, so its folder is missing now. In a new one, its
+        // keys would not be found, so deleting them would look like a success. And new keys
+        // in there would be lost as soon as the old folder is back.
+        if self.namespaces.contains(namespace) {
+            return Err(StorageError::NamespaceNotFound(namespace.to_string()));
+        }
 
         self.create_namespace_impl(namespace)?;
+        self.namespaces.insert(namespace.to_string());
 
         // Initialize journal for the namespace
         let journal_path = self.get_journal_path(namespace);
@@ -594,16 +628,13 @@ impl StorageBackend for EncryptedFileStorage {
 
         // Delete the namespace
         self.delete_namespace_impl(namespace)?;
+        self.namespaces.remove(namespace);
 
         Ok(())
     }
 
     fn list_namespaces(&self) -> StorageResult<Vec<String>> {
         let namespaces_path = self.base_path.join("namespaces");
-
-        if !namespaces_path.exists() {
-            return Ok(Vec::new());
-        }
 
         let mut namespaces = Vec::new();
 
@@ -679,6 +710,27 @@ mod tests {
 
         storage.delete_key(&key_id, "test").unwrap();
         assert!(!storage.key_exists(&key_id, "test").unwrap());
+    }
+
+    /// The disk is full, so the file of a new key is empty, and then the folder of the
+    /// keys disappears. The file is still in there, so the journal must keep the key:
+    /// the next start repairs the file, or it would not start at all.
+    #[test]
+    fn test_undo_fails_without_the_folder_of_the_key() {
+        let (temp_dir, mut storage) = create_test_storage();
+        storage.create_namespace("test").unwrap();
+        let key_id = KeyId::new("new");
+        storage.store_key(&key_id, b"data", "test").unwrap();
+
+        let (keys, away) = (storage.get_keys_path("test"), temp_dir.path().join("away"));
+        fs::write(keys.join("key-new.enc"), b"").unwrap();
+        fs::rename(&keys, &away).unwrap();
+        storage.undo_new_key(&key_id, "test").unwrap_err();
+        fs::rename(&away, &keys).unwrap();
+        drop(storage);
+
+        let storage = EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]);
+        assert_eq!(storage.unwrap().load_key(&key_id, "test").unwrap(), b"data");
     }
 
     #[test]

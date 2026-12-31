@@ -20,7 +20,9 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use hsm_audit::EventType;
 use hsm_auth::{ClientIdentity, Permission};
 use hsm_crypto_engine::asymmetric::{ecdsa, ed25519, rsa};
-use hsm_key_manager::{KeyFilter, KeyId, KeySpec, KeyState, KeyType, KeyUsagePolicy};
+use hsm_key_manager::{
+    Error as KeyManagerError, KeyFilter, KeyId, KeySpec, KeyState, KeyType, KeyUsagePolicy,
+};
 use hsm_webhooks::delivery::WebhookDeliverer;
 use hsm_webhooks::{
     EventFilter, Webhook, WebhookConfig, WebhookEvent, WebhookEventType, WebhookSigner,
@@ -555,6 +557,9 @@ pub async fn get_key(
 }
 
 /// Delete a key
+///
+/// The answer is 404 only if there is no such key. If the storage fails, the key
+/// can come back at the next start, so the client must learn about it.
 pub async fn delete_key(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
@@ -597,7 +602,14 @@ pub async fn delete_key(
             &e.to_string(),
         )
         .await;
-        return Err(ApiError::NotFound(format!("Key not found: {}", e)));
+        return Err(match e {
+            KeyManagerError::KeyNotFound(_)
+            | KeyManagerError::NamespaceNotFound(_)
+            | KeyManagerError::NamespaceViolation { .. } => {
+                ApiError::NotFound(format!("Key not found: {}", e))
+            }
+            _ => ApiError::Internal(format!("Key deletion failed: {}", e)),
+        });
     }
 
     // Drop the per-key ACL row now that the key is gone.
@@ -889,6 +901,8 @@ pub async fn sign_data(
 }
 
 /// Verify signature
+///
+/// The old key of a rotation still verifies the signatures that it made.
 pub async fn verify_signature(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
@@ -929,7 +943,7 @@ pub async fn verify_signature(
     // Get the key strictly within the caller's namespace.
     let key = state
         .key_manager
-        .get_key(&key_id_parsed, &namespace)
+        .get_key_to_decrypt_or_verify(&key_id_parsed, &namespace)
         .map_err(|e| ApiError::NotFound(format!("Key not found: {}", e)))?;
 
     // Get public key material

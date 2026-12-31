@@ -3977,6 +3977,7 @@ dependencies = [
  "hsm-auth",
  "hsm-crypto-engine",
  "hsm-key-manager",
+ "hsm-storage",
  "hsm-time",
  "hsm-webhooks",
  "http",

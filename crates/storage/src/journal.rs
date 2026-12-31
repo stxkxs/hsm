@@ -44,15 +44,13 @@
 //!
 //! ## Corruption Handling
 //!
-//! The replay process is designed to handle partial writes gracefully:
+//! A write that stops half-way, in a crash or on a full disk, leaves a part of an
+//! entry behind. [`WriteAheadLog::commit`] removes it if it still can.
 //!
-//! - **Incomplete Length Prefix**: Stop reading (clean truncation point)
-//! - **Incomplete Entry Data**: Stop reading (partial write, discard)
-//! - **Checksum Mismatch**: Skip entry, continue with next (corrupted data)
-//! - **Deserialization Failure**: Skip entry, continue (invalid format)
-//!
-//! This ensures that even if the system crashes during journal write,
-//! recovery can proceed with all valid entries.
+//! [`WriteAheadLog::replay`] skips everything that is not a complete entry with a
+//! matching checksum, and goes on with the next one. It must not stop at the
+//! damage: recovery would then restore an older state, with keys that were
+//! deleted later.
 //!
 //! # Examples
 //!
@@ -114,8 +112,8 @@ use crate::backend::{StorageError, StorageResult};
 use crate::checksum::ChecksummedData;
 use crate::KeyId;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Journal operation types
@@ -177,6 +175,8 @@ pub struct WriteAheadLog {
     sequence: u64,
     /// Pending entries not yet committed
     pending: Vec<JournalEntry>,
+    /// Length of the journal before the last commit, if it can be reverted
+    before_last_commit: Option<u64>,
 }
 
 impl WriteAheadLog {
@@ -195,16 +195,14 @@ impl WriteAheadLog {
             fs::create_dir_all(parent)?;
         }
 
-        let sequence = if journal_path.exists() {
-            Self::read_last_sequence(&journal_path)?
-        } else {
-            0
-        };
+        let entries = Self::read_entries(&journal_path)?;
+        let sequence = entries.last().map_or(0, |entry| entry.sequence);
 
         Ok(Self {
             journal_path,
             sequence,
             pending: Vec::new(),
+            before_last_commit: None,
         })
     }
 
@@ -226,6 +224,8 @@ impl WriteAheadLog {
 
     /// Commit all pending operations to disk
     ///
+    /// After an error they are dropped: a later commit does not write them.
+    ///
     /// # Errors
     ///
     /// Returns an error if:
@@ -233,18 +233,15 @@ impl WriteAheadLog {
     /// - File write fails
     /// - fsync fails
     pub fn commit(&mut self) -> StorageResult<()> {
+        self.before_last_commit = None;
         if self.pending.is_empty() {
             return Ok(());
         }
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.journal_path)?;
-
-        for entry in &self.pending {
+        let mut bytes = Vec::new();
+        for entry in std::mem::take(&mut self.pending) {
             // Serialize entry
-            let entry_bytes = postcard::to_allocvec(entry).map_err(|e| {
+            let entry_bytes = postcard::to_allocvec(&entry).map_err(|e| {
                 StorageError::Serialization(format!("Failed to serialize journal entry: {}", e))
             })?;
 
@@ -254,24 +251,47 @@ impl WriteAheadLog {
                 StorageError::Serialization(format!("Failed to serialize checksummed entry: {}", e))
             })?;
 
-            // Write length prefix + data
-            let len = checksummed_bytes.len() as u32;
-            file.write_all(&len.to_le_bytes())?;
-            file.write_all(&checksummed_bytes)?;
+            // Length prefix + data
+            bytes.extend((checksummed_bytes.len() as u32).to_le_bytes());
+            bytes.extend(checksummed_bytes);
         }
 
-        // Ensure data is written to disk
-        file.sync_all()?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.journal_path)?;
 
         // Restrict journal file permissions to owner-only on Unix
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&self.journal_path, perms)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
 
-        self.pending.clear();
+        let length = file.metadata()?.len();
+        // Ensure data is written to disk
+        if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            // Give the space back. If that fails too, `read_entries` skips the part
+            // of an entry that stays.
+            let _ = file.set_len(length);
+            return Err(e.into());
+        }
+
+        self.before_last_commit = Some(length);
+        Ok(())
+    }
+
+    /// Take the operations of the last commit out of the journal again, because
+    /// they could not be carried out
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal can't be shortened
+    pub fn revert_last_commit(&mut self) -> StorageResult<()> {
+        if let Some(length) = self.before_last_commit.take() {
+            let file = OpenOptions::new().write(true).open(&self.journal_path)?;
+            file.set_len(length)?;
+        }
         Ok(())
     }
 
@@ -284,57 +304,9 @@ impl WriteAheadLog {
     /// # Errors
     ///
     /// Returns an error only if the file cannot be opened or read.
-    /// Corrupted entries are logged and skipped.
+    /// Corrupted entries are skipped.
     pub fn replay(&self) -> StorageResult<Vec<JournalEntry>> {
-        if !self.journal_path.exists() {
-            return Ok(Vec::new());
-        }
-
-        let mut entries = Vec::new();
-        let mut file = File::open(&self.journal_path)?;
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer)?;
-
-        let mut offset = 0;
-        while offset < buffer.len() {
-            // Read length prefix
-            if offset + 4 > buffer.len() {
-                // Incomplete length prefix at end of file - stop here
-                break;
-            }
-
-            let len = u32::from_le_bytes([
-                buffer[offset],
-                buffer[offset + 1],
-                buffer[offset + 2],
-                buffer[offset + 3],
-            ]) as usize;
-            offset += 4;
-
-            // Read checksummed entry
-            if offset + len > buffer.len() {
-                // Incomplete journal entry at end of file - stop here
-                break;
-            }
-
-            // Try to deserialize and verify entry, skip if corrupted
-            if let Ok(checksummed) =
-                postcard::from_bytes::<ChecksummedData>(&buffer[offset..offset + len])
-            {
-                if let Ok(entry_bytes) = checksummed.into_verified_data() {
-                    if let Ok(entry) = postcard::from_bytes::<JournalEntry>(&entry_bytes) {
-                        entries.push(entry);
-                    }
-                    // If entry deserialization fails, skip this entry
-                }
-                // If checksum verification fails, skip this entry
-            }
-            // If checksummed data deserialization fails, skip this entry
-
-            offset += len;
-        }
-
-        Ok(entries)
+        Self::read_entries(&self.journal_path)
     }
 
     /// Truncate the journal (used after successful recovery)
@@ -343,11 +315,12 @@ impl WriteAheadLog {
     ///
     /// Returns an error if file operations fail
     pub fn truncate(&mut self) -> StorageResult<()> {
-        if self.journal_path.exists() {
+        if self.journal_path.try_exists()? {
             fs::remove_file(&self.journal_path)?;
         }
         self.sequence = 0;
         self.pending.clear();
+        self.before_last_commit = None;
         Ok(())
     }
 
@@ -361,55 +334,40 @@ impl WriteAheadLog {
         self.pending.len()
     }
 
-    /// Read the last sequence number from the journal
-    fn read_last_sequence(journal_path: &Path) -> StorageResult<u64> {
-        let entries = Self::read_entries(journal_path)?;
-        Ok(entries.last().map(|e| e.sequence).unwrap_or(0))
-    }
-
-    /// Read all entries from the journal file
+    /// Read all undamaged entries from the journal file
     fn read_entries(journal_path: &Path) -> StorageResult<Vec<JournalEntry>> {
-        if !journal_path.exists() {
+        if !journal_path.try_exists()? {
             return Ok(Vec::new());
         }
+        let journal = fs::read(journal_path)?;
 
         let mut entries = Vec::new();
-        let mut file = File::open(journal_path)?;
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer)?;
-
-        let mut offset = 0;
-        while offset < buffer.len() {
-            if offset + 4 > buffer.len() {
-                break; // Incomplete entry, stop
-            }
-
-            let len = u32::from_le_bytes([
-                buffer[offset],
-                buffer[offset + 1],
-                buffer[offset + 2],
-                buffer[offset + 3],
-            ]) as usize;
-            offset += 4;
-
-            if offset + len > buffer.len() {
-                break; // Incomplete entry, stop
-            }
-
-            if let Ok(checksummed) =
-                postcard::from_bytes::<ChecksummedData>(&buffer[offset..offset + len])
-            {
-                if let Ok(entry_bytes) = checksummed.into_verified_data() {
-                    if let Ok(entry) = postcard::from_bytes::<JournalEntry>(&entry_bytes) {
-                        entries.push(entry);
-                    }
+        let mut rest = journal.as_slice();
+        while !rest.is_empty() {
+            let size = match Self::first_entry(rest) {
+                Some((entry, size)) => {
+                    entries.push(entry);
+                    size
                 }
-            }
-
-            offset += len;
+                // A write that stopped half-way leaves a part of an entry, and its
+                // length says nothing about where the next one starts. Losing the
+                // entries after it would restore an older state, with deleted keys.
+                None => 1,
+            };
+            rest = &rest[size..];
         }
 
         Ok(entries)
+    }
+
+    /// The entry at the start of `bytes` and its size, if it is complete and its
+    /// checksum matches
+    fn first_entry(bytes: &[u8]) -> Option<(JournalEntry, usize)> {
+        let (length, rest) = bytes.split_first_chunk::<4>()?;
+        let length = u32::from_le_bytes(*length) as usize;
+        let checksummed: ChecksummedData = postcard::from_bytes(rest.get(..length)?).ok()?;
+        let entry = postcard::from_bytes(&checksummed.into_verified_data().ok()?).ok()?;
+        Some((entry, 4 + length))
     }
 }
 
@@ -559,5 +517,113 @@ mod tests {
         for (i, entry) in entries.iter().enumerate() {
             assert_eq!(entry.sequence, (i + 1) as u64);
         }
+    }
+
+    fn delete(key_id: &str) -> JournalOp {
+        JournalOp::DeleteKey {
+            key_id: KeyId::new(key_id),
+            namespace: "ns1".to_string(),
+        }
+    }
+
+    /// A write that stops half-way, for example on a full disk, leaves a part of
+    /// an entry behind.
+    #[test]
+    fn test_replay_continues_after_a_partial_entry() {
+        let temp_dir = TempDir::new().unwrap();
+        let journal_path = temp_dir.path().join("journal.log");
+        let mut journal = WriteAheadLog::new(journal_path.clone()).unwrap();
+        journal.append(delete("key1")).unwrap();
+        journal.commit().unwrap();
+        let first = fs::read(&journal_path).unwrap();
+        journal.append(delete("key2")).unwrap();
+        journal.commit().unwrap();
+        let second = fs::read(&journal_path).unwrap().split_off(first.len());
+
+        for length in 0..first.len() {
+            let partial = &first[..length];
+            fs::write(&journal_path, [&first, partial, &second].concat()).unwrap();
+
+            let journal = WriteAheadLog::new(journal_path.clone()).unwrap();
+            assert_eq!(journal.sequence, 2, "after {length} bytes");
+            let entries = journal.replay().unwrap();
+            let operations: Vec<_> = entries.into_iter().map(|e| e.operation).collect();
+            assert_eq!(
+                operations,
+                [delete("key1"), delete("key2")],
+                "after {length} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn test_revert_removes_only_the_last_commit() {
+        let temp_dir = TempDir::new().unwrap();
+        let journal_path = temp_dir.path().join("journal.log");
+        let mut journal = WriteAheadLog::new(journal_path).unwrap();
+        for key_ids in [vec!["key1"], vec!["key2", "key3"]] {
+            for key_id in key_ids {
+                journal.append(delete(key_id)).unwrap();
+            }
+            journal.commit().unwrap();
+        }
+
+        // The second time, there is nothing left to revert.
+        for _ in 0..2 {
+            journal.revert_last_commit().unwrap();
+            let entries = journal.replay().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].operation, delete("key1"));
+        }
+
+        journal.append(delete("key4")).unwrap();
+        journal.commit().unwrap();
+        journal.truncate().unwrap();
+        journal.revert_last_commit().unwrap();
+        assert!(journal.replay().unwrap().is_empty());
+    }
+
+    /// Whoever takes a journal that can't be read for an empty one loses its operations.
+    #[test]
+    #[cfg(unix)]
+    fn test_unreadable_journal_is_not_empty() {
+        let temp_dir = TempDir::new().unwrap();
+        let journal_path = temp_dir.path().join("journal.log");
+        let mut journal = WriteAheadLog::new(journal_path.clone()).unwrap();
+
+        // A link to itself can't be followed.
+        std::os::unix::fs::symlink(&journal_path, &journal_path).unwrap();
+        journal.replay().unwrap_err();
+        journal.truncate().unwrap_err();
+        assert!(WriteAheadLog::new(journal_path).is_err());
+    }
+
+    /// Whoever asked for the operation was told that it failed, so it must not
+    /// happen at the next start.
+    #[test]
+    fn test_failed_commit_is_not_repeated() {
+        let temp_dir = TempDir::new().unwrap();
+        let journal_path = temp_dir.path().join("journal.log");
+        let away = temp_dir.path().join("away");
+        let mut journal = WriteAheadLog::new(journal_path.clone()).unwrap();
+        journal.append(delete("key1")).unwrap();
+        journal.commit().unwrap();
+
+        fs::rename(&journal_path, &away).unwrap();
+        fs::create_dir(&journal_path).unwrap();
+        journal.append(delete("key2")).unwrap();
+        assert!(journal.commit().is_err());
+        assert!(!journal.has_pending());
+        fs::remove_dir(&journal_path).unwrap();
+        fs::rename(&away, &journal_path).unwrap();
+
+        // It is not in the journal, so there is nothing to revert either.
+        journal.revert_last_commit().unwrap();
+        journal.append(delete("key3")).unwrap();
+        journal.commit().unwrap();
+
+        let entries = journal.replay().unwrap();
+        let operations: Vec<_> = entries.into_iter().map(|e| e.operation).collect();
+        assert_eq!(operations, [delete("key1"), delete("key3")]);
     }
 }

@@ -68,9 +68,13 @@
 //! 1. **Write Phase**: Before modifying data, operations are written to the journal
 //! 2. **Commit Phase**: Journal entries are fsynced to disk for durability
 //! 3. **Apply Phase**: The actual file operations are performed
-//! 4. **Clear Phase**: Successfully applied operations are removed from the journal
+//! 4. **Clear Phase**: The next start replays the journal and then empties it
 //!
-//! On startup after a crash:
+//! If the disk is full, the caller gets an error. A new key that could not be
+//! stored does not appear at the next start either. A change to an existing key
+//! that is already in the journal is completed then.
+//!
+//! On every startup:
 //!
 //! 1. The system scans all namespace directories for journal files
 //! 2. Each journal is replayed in sequence order

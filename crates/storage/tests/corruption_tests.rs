@@ -1,6 +1,7 @@
 //! Corruption detection and recovery tests
 
-use hsm_storage::{EncryptedFileStorage, KeyId, StorageBackend};
+use hsm_storage::journal::{JournalOp, WriteAheadLog};
+use hsm_storage::{EncryptedFileStorage, KeyId, StorageBackend, StorageError};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use tempfile::TempDir;
@@ -341,4 +342,209 @@ fn test_journal_replay_idempotency() {
             .unwrap();
         assert_eq!(loaded, format!("data{}", i).as_bytes());
     }
+}
+
+/// A write that stops half-way, for example on a full disk, leaves a part of an entry in the journal.
+/// The next start must still know what happened after that, or it would restore an older state.
+#[test]
+fn test_changes_after_a_partial_journal_entry_survive_a_restart() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let (deleted, changed) = (KeyId::new("deleted"), KeyId::new("changed"));
+    storage.store_key(&deleted, b"data", "test").unwrap();
+    storage.store_key(&changed, b"old", "test").unwrap();
+
+    let journal_path = temp_dir.path().join("namespaces/test/journal/wal.log");
+    let journal = fs::read(&journal_path).unwrap();
+    let mut file = OpenOptions::new().append(true).open(&journal_path).unwrap();
+    file.write_all(&journal[..100]).unwrap();
+    drop(file);
+
+    storage.delete_key(&deleted, "test").unwrap();
+    storage.store_key(&changed, b"new", "test").unwrap();
+    drop(storage);
+
+    let kek = [42u8; 32];
+    let storage = EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &kek).unwrap();
+    assert!(!storage.key_exists(&deleted, "test").unwrap());
+    assert_eq!(storage.load_key(&changed, "test").unwrap(), b"new");
+}
+
+/// The key fits into the journal, but its files can't be written. The caller learns that there is no
+/// such key, so the next start must not create it either.
+#[test]
+fn test_failed_new_key_does_not_appear_after_a_restart() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let (existing, new) = (KeyId::new("existing"), KeyId::new("new"));
+    storage.store_key(&existing, b"old", "test").unwrap();
+    let journal_path = temp_dir.path().join("namespaces/test/journal/wal.log");
+    let journal = fs::read(&journal_path).unwrap();
+
+    // The folder of the keys can't be read.
+    let (keys, away) = (
+        temp_dir.path().join("namespaces/test/keys"),
+        temp_dir.path().join("away"),
+    );
+    fs::rename(&keys, &away).unwrap();
+    fs::write(&keys, b"a file, not a folder").unwrap();
+    storage.store_key(&new, b"data", "test").unwrap_err();
+    assert_eq!(fs::read(&journal_path).unwrap(), journal);
+    fs::remove_file(&keys).unwrap();
+
+    // The folder is missing, so nobody knows which keys are new.
+    let error = storage.store_key(&existing, b"new", "test").unwrap_err();
+    assert!(
+        matches!(error, StorageError::NamespaceNotFound(_)),
+        "{error}"
+    );
+    assert_eq!(fs::read(&journal_path).unwrap(), journal);
+    fs::rename(&away, &keys).unwrap();
+
+    // A folder is in the place of the second file, so only the first one is written.
+    let metadata = keys.join("key-new.meta");
+    fs::create_dir(&metadata).unwrap();
+    storage.store_key(&new, b"data", "test").unwrap_err();
+    assert!(!storage.key_exists(&new, "test").unwrap());
+    assert_eq!(fs::read(&journal_path).unwrap(), journal);
+    fs::remove_dir(&metadata).unwrap();
+
+    // The files of a key that was there before may be damaged now, and the journal repairs them.
+    let metadata = keys.join("key-existing.meta");
+    fs::remove_file(&metadata).unwrap();
+    fs::create_dir(&metadata).unwrap();
+    storage
+        .store_key(&existing, b"changed", "test")
+        .unwrap_err();
+    fs::remove_dir(&metadata).unwrap();
+    drop(storage);
+
+    let storage = EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]).unwrap();
+    assert!(!storage.key_exists(&new, "test").unwrap());
+    assert_eq!(storage.load_key(&existing, "test").unwrap(), b"changed");
+}
+
+/// In a new folder, the keys of the missing one would not be found, so deleting them would look
+/// like a success. And new keys in there would be lost as soon as the old folder is back.
+#[test]
+fn test_missing_folder_is_not_created_again() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("known").unwrap();
+    let away = temp_dir.path().join("away");
+    let namespaces = temp_dir.path().join("namespaces");
+    let known = namespaces.join("known");
+
+    for restart in [false, true] {
+        if restart {
+            let path = temp_dir.path().to_path_buf();
+            storage = EncryptedFileStorage::open(path, &[42u8; 32]).unwrap();
+        }
+        for folder in [&namespaces, &known] {
+            fs::rename(folder, &away).unwrap();
+            storage.create_namespace("known").unwrap_err();
+            storage
+                .store_key(&KeyId::new("key"), b"data", "known")
+                .unwrap_err();
+            if folder == &namespaces {
+                storage.list_namespaces().unwrap_err();
+                storage.create_namespace("new").unwrap_err();
+            }
+            assert!(!folder.exists());
+            fs::rename(&away, folder).unwrap();
+        }
+    }
+
+    // The folder of a deleted namespace is not missing.
+    storage.delete_namespace("known").unwrap();
+    storage.create_namespace("known").unwrap();
+}
+
+/// If a folder can't be read, or is missing because its disk is not mounted, the key may still be there.
+/// That is not "key not found".
+#[test]
+fn test_delete_fails_without_the_folder_of_the_key() {
+    for folder in ["namespaces", "namespaces/test", "namespaces/test/keys"] {
+        let (temp_dir, mut storage) = create_test_storage();
+        storage.create_namespace("test").unwrap();
+        let key_id = KeyId::new("test-key");
+        storage.store_key(&key_id, b"data", "test").unwrap();
+        let journal_path = temp_dir.path().join("namespaces/test/journal/wal.log");
+        let journal = fs::read(&journal_path).unwrap();
+
+        let (folder, away) = (temp_dir.path().join(folder), temp_dir.path().join("away"));
+        fs::rename(&folder, &away).unwrap();
+        fs::write(&folder, b"a file, not a folder").unwrap();
+        let error = storage.delete_key(&key_id, "test").unwrap_err();
+        assert!(matches!(error, StorageError::Io(_)), "{error}");
+
+        fs::remove_file(&folder).unwrap();
+        let error = storage.delete_key(&key_id, "test").unwrap_err();
+        assert!(
+            matches!(error, StorageError::NamespaceNotFound(_)),
+            "{error}"
+        );
+        assert!(!folder.exists());
+
+        fs::rename(&away, &folder).unwrap();
+        assert_eq!(fs::read(&journal_path).unwrap(), journal);
+        assert!(storage.key_exists(&key_id, "test").unwrap());
+        storage.delete_key(&key_id, "test").unwrap();
+        assert!(!storage.key_exists(&key_id, "test").unwrap());
+    }
+}
+
+/// The key file is already gone, but the journal still has the key. The next start must not write it
+/// again.
+#[test]
+fn test_delete_without_a_key_file_survives_a_restart() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let key_id = KeyId::new("test-key");
+    storage.store_key(&key_id, b"data", "test").unwrap();
+
+    let keys = temp_dir.path().join("namespaces/test/keys");
+    fs::remove_file(keys.join("key-test-key.enc")).unwrap();
+    let error = storage.delete_key(&key_id, "test").unwrap_err();
+    assert!(matches!(error, StorageError::KeyNotFound(_)), "{error}");
+    drop(storage);
+
+    EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]).unwrap();
+    assert_eq!(fs::read_dir(&keys).unwrap().count(), 0);
+}
+
+/// The server stopped between the journal entry and the removal of the files. If the next start can't
+/// finish the delete, it must not forget it.
+#[test]
+fn test_interrupted_delete_is_not_forgotten() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let key_id = KeyId::new("test-key");
+    storage.store_key(&key_id, b"data", "test").unwrap();
+    drop(storage);
+
+    let namespace = temp_dir.path().join("namespaces/test");
+    let mut journal = WriteAheadLog::new(namespace.join("journal/wal.log")).unwrap();
+    journal.truncate().unwrap();
+    let delete = JournalOp::DeleteKey {
+        key_id: key_id.clone(),
+        namespace: "test".to_string(),
+    };
+    journal.append(delete).unwrap();
+    journal.commit().unwrap();
+
+    let start = || EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]);
+    let away = temp_dir.path().join("away");
+    for folder in [namespace.join("journal"), namespace.join("keys")] {
+        fs::rename(&folder, &away).unwrap();
+        fs::write(&folder, b"a file, not a folder").unwrap();
+        assert!(start().is_err());
+        fs::remove_file(&folder).unwrap();
+        fs::rename(&away, &folder).unwrap();
+    }
+    let keys = namespace.join("keys");
+    fs::rename(&keys, &away).unwrap();
+    assert!(start().is_err());
+    fs::rename(&away, &keys).unwrap();
+    let storage = start().unwrap();
+    assert!(!storage.key_exists(&key_id, "test").unwrap());
 }

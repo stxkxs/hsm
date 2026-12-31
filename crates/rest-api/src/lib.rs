@@ -48,6 +48,7 @@
 //! | GET    | `/keys`           | List keys (paginated)          | Yes           |
 //! | GET    | `/keys/:id`       | Get key metadata               | Yes           |
 //! | DELETE | `/keys/:id`       | Delete a key                   | Yes (Admin)   |
+//! | POST   | `/keys/:id/rotate`| Replace a key with a new one   | Yes (Operator)|
 //! | POST   | `/keys/:id/sign`  | Sign data with key             | Yes           |
 //! | POST   | `/keys/:id/verify`| Verify signature               | Yes           |
 //! | POST   | `/keys/:id/encrypt`| Not implemented (501)         | Yes           |
@@ -55,6 +56,19 @@
 //! | GET    | `/audit`          | Get audit log entries          | Yes (Auditor) |
 //! | GET    | `/health`         | Health check                   | No            |
 //! | GET    | `/ready`          | Readiness check                | No            |
+//!
+//! ### Rotation
+//!
+//! The new key has its own ID. The old key no longer signs, but its ID still
+//! verifies the signatures that it made. If a key was stolen, delete it: until
+//! then, the signatures of the thief are valid too.
+//!
+//! ### Deletion
+//!
+//! If the storage fails or its folder is missing, the answer is 500. Nobody can use
+//! the key any more, but it can come back when the server restarts. Once the storage
+//! works again, repeat the request until the answer is 204, or 404 if the key is
+//! already gone.
 //!
 //! ## Quick Start
 //!

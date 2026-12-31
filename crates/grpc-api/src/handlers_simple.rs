@@ -1819,6 +1819,31 @@ mod tests {
     }
 
     #[test]
+    fn test_failed_delete_is_reported_and_can_be_repeated() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let handler = handler_with_storage(directory.path());
+        let key_id = generate_with_expiry(&handler, 0).expect("generate").key_id;
+        let delete = || {
+            let deleted = handler.delete_key(Request::new(DeleteKeyRequest {
+                key_id: key_id.clone(),
+                namespace: "test-ns".to_string(),
+            }));
+            deleted.map(drop).map_err(|status| status.code())
+        };
+
+        let keys = directory.path().join("namespaces");
+        let moved = directory.path().join("moved");
+        std::fs::rename(&keys, &moved).expect("move the keys away");
+        std::fs::write(&keys, b"").expect("put a file there");
+        assert_eq!(delete(), Err(tonic::Code::Internal));
+
+        std::fs::remove_file(&keys).expect("remove the file");
+        std::fs::rename(&moved, &keys).expect("move the keys back");
+        assert_eq!(delete(), Ok(()));
+        assert_eq!(delete(), Err(tonic::Code::NotFound));
+    }
+
+    #[test]
     fn test_storage_failure_blocks_requests_until_it_is_over() {
         let directory = tempfile::tempdir().expect("tempdir");
         let mut handler = handler_with_storage(directory.path());
