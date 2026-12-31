@@ -25,7 +25,7 @@ Build a production-grade, software-based HSM in Rust that runs as a secure servi
 - Key import (wrapped and unwrapped)
 - Key export (encrypted only, never plaintext)
 - Key rotation with version tracking
-- Key deletion (secure wiping)
+- Key deletion (overwrites the stored key, then removes it)
 - Key lifecycle states: pending, active, deactivated, compromised, destroyed
 - Key attributes: usage policy, expiration, owner namespace
 

@@ -63,12 +63,18 @@
 //! verifies the signatures that it made. If a key was stolen, delete it: until
 //! then, the signatures of the thief are valid too.
 //!
+//! If the storage fails, the answer is 500 and nothing has changed: there is no new
+//! key, and the old one still signs.
+//!
 //! ### Deletion
 //!
 //! If the storage fails or its folder is missing, the answer is 500. Nobody can use
 //! the key any more, but it can come back when the server restarts. Once the storage
 //! works again, repeat the request until the answer is 204, or 404 if the key is
 //! already gone.
+//!
+//! The server overwrites the files with the encrypted key before it removes them. Older
+//! copies can remain on the disk, and in its backups and snapshots.
 //!
 //! ## Quick Start
 //!

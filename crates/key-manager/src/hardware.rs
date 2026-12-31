@@ -137,8 +137,8 @@ impl HardwareKeyManager {
         })
     }
 
-    /// Generate a key asynchronously (async version of generate_key)
-    pub async fn generate_key_async(&self, spec: KeySpec) -> Result<KeyId> {
+    /// Create a key without storing it
+    fn create_key(spec: KeySpec) -> Result<Key> {
         use hsm_crypto_engine::asymmetric::{ecdsa, ed25519, rsa};
 
         // Generate key material using crypto engine
@@ -177,37 +177,49 @@ impl HardwareKeyManager {
         };
 
         // Create key object
-        let key = Key {
+        Ok(Key {
             id: KeyId::new(),
             key_type: spec.key_type,
-            private_material: private_material.clone(),
-            public_material: public_material.clone(),
+            private_material,
+            public_material,
             state: KeyState::Active,
-            namespace: spec.namespace.clone(),
+            namespace: spec.namespace,
             created_at: Timestamp::now(),
             policy: spec.policy,
             version: 1,
             previous_version: None,
             operation_count: 0,
             hd_info: None, // Hardware-generated keys are non-HD.
-        };
+        })
+    }
 
-        let key_id = key.id;
+    /// Generate a key asynchronously (async version of generate_key)
+    pub async fn generate_key_async(&self, spec: KeySpec) -> Result<KeyId> {
+        let key = Self::create_key(spec)?;
+        self.store_keys(&[&key], &key.namespace).await?;
+        Ok(key.id)
+    }
 
-        // Serialize key to bytes for storage
-        let key_bytes = postcard::to_allocvec(&key)
+    /// Store keys using the hardware backend (they will be TEE-sealed): all of them, or none
+    async fn store_keys(&self, keys: &[&Key], namespace: &str) -> Result<()> {
+        // Serialize keys to bytes for storage, and create their storage IDs from the string
+        // representation of KeyId
+        let keys = keys
+            .iter()
+            .map(|key| {
+                let storage_key_id = hsm_storage::KeyId::new(key.id.as_string());
+                Ok((storage_key_id, postcard::to_allocvec(key)?))
+            })
+            .collect::<postcard::Result<Vec<_>>>()
             .map_err(|e| Error::StorageError(format!("Failed to serialize key: {}", e)))?;
-
-        // Create storage key ID from KeyId (use string representation)
-        let storage_key_id = hsm_storage::KeyId::new(key_id.as_string());
-
-        // Store key using hardware backend (will be TEE-sealed)
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|(id, bytes)| (id, bytes.as_slice()))
+            .collect();
         self.storage
-            .store_key_async(&storage_key_id, &key_bytes, &spec.namespace)
+            .store_keys_async(&keys, namespace)
             .await
-            .map_err(storage_error)?;
-
-        Ok(key_id)
+            .map_err(storage_error)
     }
 
     /// Load a key from hardware storage (unsealed by TEE), whatever its state
@@ -351,45 +363,22 @@ impl HardwareKeyManager {
         // Get existing key
         let old_key = self.get_key_async(key_id, namespace).await?;
 
-        // Create new key spec with same properties
-        let spec = KeySpec {
+        // Create the new key with the same properties
+        let mut new_key = Self::create_key(KeySpec {
             key_type: old_key.key_type,
             namespace: namespace.to_string(),
             policy: old_key.policy.clone(),
             labels: std::collections::HashMap::new(),
-        };
-
-        // Generate new key
-        let new_key_id = self.generate_key_async(spec).await?;
-
-        // Update new key to reference old key and increment version
-        // Load new key, modify, and store back
-        let storage_new_key_id = hsm_storage::KeyId::new(new_key_id.as_string());
-        let new_key_bytes = self
-            .storage
-            .load_key_async(&storage_new_key_id, namespace)
-            .await
-            .map_err(|e| Error::StorageError(e.to_string()))?;
-
-        let mut new_key: Key = postcard::from_bytes(&new_key_bytes)
-            .map_err(|e| Error::StorageError(format!("Failed to deserialize key: {}", e)))?;
-
+        })?;
         new_key.previous_version = Some(*key_id);
         new_key.version = old_key.version + 1;
 
-        let updated_bytes = postcard::to_allocvec(&new_key)
-            .map_err(|e| Error::StorageError(format!("Failed to serialize key: {}", e)))?;
+        // That can take seconds, and the old key can have changed in the meantime.
+        let mut old_key = self.load_key(key_id, namespace).await?;
+        old_key.deactivate();
+        self.store_keys(&[&new_key, &old_key], namespace).await?;
 
-        self.storage
-            .store_key_async(&storage_new_key_id, &updated_bytes, namespace)
-            .await
-            .map_err(|e| Error::StorageError(e.to_string()))?;
-
-        // Deactivate old key
-        self.update_state_async(key_id, namespace, KeyState::Deactivated)
-            .await?;
-
-        Ok(new_key_id)
+        Ok(new_key.id)
     }
 
     /// Update key state (async)

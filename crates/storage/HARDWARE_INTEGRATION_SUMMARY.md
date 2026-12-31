@@ -68,8 +68,9 @@ pub struct HardwareStorageBackend {
 
 **Key Methods**:
 - `store_key_async()` - Seals key with TEE and persists
+- `store_keys_async()` - Stores several keys, or none of them
 - `load_key_async()` - Loads and unseals key
-- `delete_key_async()` - Securely deletes sealed key
+- `delete_key_async()` - Removes the files of a key, without overwriting them
 - `get_stats()` - Returns storage statistics
 - `create_namespace_async()` - Namespace management
 - `list_keys_async()` - Lists all keys in namespace

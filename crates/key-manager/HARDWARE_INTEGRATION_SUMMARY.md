@@ -49,7 +49,7 @@ Successfully integrated hardware-backed key storage and remote signing with the 
 │  • get_key_async() - Load and unseal keys            │
 │  • remote_sign_async() - < 5ms signing in TEE        │
 │  • rotate_key_async() - Key rotation                 │
-│  • delete_key_async() - Secure deletion              │
+│  • delete_key_async() - Removes the sealed key       │
 └────────────────┬──────────────────┬──────────────────┘
                  │                  │
                  ▼                  ▼

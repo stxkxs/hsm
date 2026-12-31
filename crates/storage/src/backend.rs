@@ -72,12 +72,29 @@ pub trait StorageBackend: Send + Sync {
     ///
     /// # Errors
     ///
+    /// After an error, the key is as it was before, also after the next start.
+    ///
     /// Returns an error if:
     /// - The namespace doesn't exist
     /// - Encryption fails
     /// - IO error occurs
     /// - Journal write fails
-    fn store_key(&mut self, key_id: &KeyId, data: &[u8], namespace: &str) -> StorageResult<()>;
+    fn store_key(&mut self, key_id: &KeyId, data: &[u8], namespace: &str) -> StorageResult<()> {
+        self.store_keys(&[(key_id, data)], namespace)
+    }
+
+    /// Store several keys in the specified namespace: all of them, or none
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - The keys with their raw data (will be encrypted)
+    /// * `namespace` - Namespace for key isolation
+    ///
+    /// # Errors
+    ///
+    /// After an error, all keys are as they were before, also after the next start. The
+    /// reasons are those of [`store_key`](Self::store_key).
+    fn store_keys(&mut self, keys: &[(&KeyId, &[u8])], namespace: &str) -> StorageResult<()>;
 
     /// Load a key from the specified namespace
     ///

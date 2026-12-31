@@ -12,7 +12,7 @@
 //! 1. append()      - Add operation to pending queue (in-memory)
 //! 2. commit()      - Serialize entries with checksums, write to disk, fsync
 //! 3. [operation]   - Perform the actual file system mutation
-//! 4. truncate()    - Clear journal after successful recovery (startup only)
+//! 4. truncate()    - Clear journal once the files have all operations
 //! ```
 //!
 //! ## Journal File Format
@@ -110,10 +110,11 @@
 
 use crate::backend::{StorageError, StorageResult};
 use crate::checksum::ChecksummedData;
+use crate::files::{overwrite_and_remove, sync_folder};
 use crate::KeyId;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Journal operation types
@@ -177,6 +178,8 @@ pub struct WriteAheadLog {
     pending: Vec<JournalEntry>,
     /// Length of the journal before the last commit, if it can be reverted
     before_last_commit: Option<u64>,
+    /// Length of the journal before a failed commit that is still in it
+    before_failed_commit: Option<u64>,
 }
 
 impl WriteAheadLog {
@@ -203,6 +206,7 @@ impl WriteAheadLog {
             sequence,
             pending: Vec::new(),
             before_last_commit: None,
+            before_failed_commit: None,
         })
     }
 
@@ -224,7 +228,8 @@ impl WriteAheadLog {
 
     /// Commit all pending operations to disk
     ///
-    /// After an error they are dropped: a later commit does not write them.
+    /// After an error they are dropped: a later commit does not write them. What the failed
+    /// commit has written is removed, at the latest before the next one.
     ///
     /// # Errors
     ///
@@ -268,12 +273,22 @@ impl WriteAheadLog {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
 
+        if let Some(length) = self.before_failed_commit {
+            Self::cut_off(&file, length)?;
+            self.before_failed_commit = None;
+        }
         let length = file.metadata()?.len();
         // Ensure data is written to disk
-        if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-            // Give the space back. If that fails too, `read_entries` skips the part
-            // of an entry that stays.
-            let _ = file.set_len(length);
+        let mut written = file.write_all(&bytes).and_then(|()| file.sync_all());
+        if length == 0 {
+            // The file can be new, and then a power loss must not take it either.
+            written = written.and_then(|()| sync_folder(self.folder()));
+        }
+        if let Err(e) = written {
+            // The next start must not carry out these operations.
+            if Self::cut_off(&file, length).is_err() {
+                self.before_failed_commit = Some(length);
+            }
             return Err(e.into());
         }
 
@@ -290,7 +305,7 @@ impl WriteAheadLog {
     pub fn revert_last_commit(&mut self) -> StorageResult<()> {
         if let Some(length) = self.before_last_commit.take() {
             let file = OpenOptions::new().write(true).open(&self.journal_path)?;
-            file.set_len(length)?;
+            Self::cut_off(&file, length)?;
         }
         Ok(())
     }
@@ -309,18 +324,34 @@ impl WriteAheadLog {
         Self::read_entries(&self.journal_path)
     }
 
-    /// Truncate the journal (used after successful recovery)
+    /// Empty the journal, after all of its operations have reached the files
+    ///
+    /// The encrypted keys in it are overwritten with random bytes, like those of a
+    /// deleted key.
     ///
     /// # Errors
     ///
-    /// Returns an error if file operations fail
+    /// Returns an error if file operations fail. Some of the encrypted keys can still
+    /// be there then, so repeat the call.
     pub fn truncate(&mut self) -> StorageResult<()> {
+        let old_path = self.journal_path.with_extension("old");
+        if old_path.try_exists()? {
+            overwrite_and_remove(&old_path)?;
+        }
         if self.journal_path.try_exists()? {
-            fs::remove_file(&self.journal_path)?;
+            // Nobody replays the journal under its new name. Under the old one, a power
+            // loss could leave the entry of a key without the one of its delete.
+            fs::rename(&self.journal_path, &old_path)?;
+        }
+        // This fails if the folder is missing. The journal is still in there.
+        sync_folder(self.folder())?;
+        if old_path.try_exists()? {
+            overwrite_and_remove(&old_path)?;
         }
         self.sequence = 0;
         self.pending.clear();
         self.before_last_commit = None;
+        self.before_failed_commit = None;
         Ok(())
     }
 
@@ -332,6 +363,24 @@ impl WriteAheadLog {
     /// Get the number of pending operations
     pub fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Shorten the journal to a length that it had before
+    ///
+    /// After an error, it still has all of its entries.
+    fn cut_off(file: &File, length: u64) -> io::Result<()> {
+        file.set_len(length)?;
+        // Without this, a power loss could bring the entries back.
+        let _ = file.sync_all();
+        Ok(())
+    }
+
+    /// The folder of the journal file
+    fn folder(&self) -> &Path {
+        match self.journal_path.parent() {
+            Some(folder) if folder != Path::new("") => folder,
+            _ => Path::new("."),
+        }
     }
 
     /// Read all undamaged entries from the journal file
@@ -598,6 +647,17 @@ mod tests {
         assert!(WriteAheadLog::new(journal_path).is_err());
     }
 
+    /// The journal is still in the folder when the folder is back.
+    #[test]
+    fn test_truncate_fails_without_the_folder() {
+        let temp_dir = TempDir::new().unwrap();
+        let folder = temp_dir.path().join("journal");
+        let mut journal = WriteAheadLog::new(folder.join("wal.log")).unwrap();
+        journal.truncate().unwrap();
+        fs::remove_dir(&folder).unwrap();
+        journal.truncate().unwrap_err();
+    }
+
     /// Whoever asked for the operation was told that it failed, so it must not
     /// happen at the next start.
     #[test]
@@ -625,5 +685,21 @@ mod tests {
         let entries = journal.replay().unwrap();
         let operations: Vec<_> = entries.into_iter().map(|e| e.operation).collect();
         assert_eq!(operations, [delete("key1"), delete("key3")]);
+
+        // The disk failed for a while, so what the failed commit has written is still there.
+        journal.before_failed_commit = journal.before_last_commit;
+        journal.append(delete("key4")).unwrap();
+        journal.commit().unwrap();
+        journal.append(delete("key5")).unwrap();
+        journal.commit().unwrap();
+        let entries = journal.replay().unwrap();
+        let operations: Vec<_> = entries.into_iter().map(|e| e.operation).collect();
+        assert_eq!(operations, [delete("key1"), delete("key4"), delete("key5")]);
+    }
+
+    #[test]
+    fn test_journal_in_the_current_folder() {
+        let journal = WriteAheadLog::new(PathBuf::from("wal.log")).unwrap();
+        assert_eq!(journal.folder(), Path::new("."));
     }
 }

@@ -3,7 +3,7 @@
 //! Key Management Module
 //!
 //! Provides comprehensive key lifecycle management for the HSM, including generation,
-//! storage, rotation, and secure deletion of cryptographic keys.
+//! storage, rotation, and deletion of cryptographic keys.
 //!
 //! # Key Lifecycle States
 //!
@@ -62,6 +62,8 @@
 //! 3. **Increment Version**: New key gets `version = old_version + 1`
 //! 4. **Deactivate Old Key**: Old key transitions to `Deactivated` state
 //! 5. **Activate New Key**: New key is `Active` for new operations
+//!
+//! After an error, nothing has changed: there is no new key, and the old one can be used as before.
 //!
 //! ## Version Chain
 //!
@@ -267,6 +269,9 @@ pub trait KeyManager: Send + Sync {
     fn delete_keys_batch(&self, key_ids: Vec<(KeyId, String)>) -> Result<()>;
 
     /// Rotate a key (create new version)
+    ///
+    /// After an error, nothing has changed: there is no new key, and the old one can
+    /// be used as before.
     fn rotate_key(&self, key_id: &KeyId, namespace: &str) -> Result<KeyId>;
 
     /// Update key state
@@ -380,7 +385,7 @@ impl DefaultKeyManager {
     /// Write a key through to the durable backing store (no-op if none).
     fn persist_key(&self, namespace: &str, key: &Key) -> Result<()> {
         match self.lock_storage()? {
-            Some(mut storage) => write_key(&mut *storage, namespace, key),
+            Some(mut storage) => write_keys(&mut *storage, namespace, &[key]),
             None => Ok(()),
         }
     }
@@ -394,14 +399,21 @@ impl DefaultKeyManager {
         // Read the key after locking the storage. An older copy would undo what
         // another request changed in the meantime, or write back a deleted key.
         let key = self.store.get(namespace, key_id)?;
-        write_key(&mut *storage, namespace, &key)
+        write_keys(&mut *storage, namespace, &[&key])
     }
 }
 
-/// Write a key to the durable backing store.
-fn write_key(storage: &mut dyn StorageBackend, namespace: &str, key: &Key) -> Result<()> {
-    let bytes = postcard::to_allocvec(key)
+/// Write keys to the durable backing store: all of them, or none.
+fn write_keys(storage: &mut dyn StorageBackend, namespace: &str, keys: &[&Key]) -> Result<()> {
+    let keys = keys
+        .iter()
+        .map(|key| Ok((storage_key_id(&key.id), postcard::to_allocvec(key)?)))
+        .collect::<postcard::Result<Vec<_>>>()
         .map_err(|e| Error::StorageError(format!("failed to serialize key: {e}")))?;
+    let keys: Vec<_> = keys
+        .iter()
+        .map(|(id, bytes)| (id, bytes.as_slice()))
+        .collect();
     // Create the namespace lazily and idempotently before the first write.
     let exists = storage
         .list_namespaces()
@@ -414,7 +426,7 @@ fn write_key(storage: &mut dyn StorageBackend, namespace: &str, key: &Key) -> Re
             .map_err(|e| Error::StorageError(e.to_string()))?;
     }
     storage
-        .store_key(&storage_key_id(&key.id), &bytes, namespace)
+        .store_keys(&keys, namespace)
         .map_err(|e| Error::StorageError(e.to_string()))
 }
 
@@ -430,8 +442,9 @@ impl Default for DefaultKeyManager {
     }
 }
 
-impl KeyManager for DefaultKeyManager {
-    fn generate_key(&self, spec: KeySpec) -> Result<KeyId> {
+impl DefaultKeyManager {
+    /// Create a key without storing it
+    fn create_key(spec: KeySpec) -> Result<Key> {
         use hsm_crypto_engine::asymmetric::{bls, ecdsa, ed25519, rsa, secp256k1};
 
         // Generate key material using crypto engine
@@ -480,27 +493,33 @@ impl KeyManager for DefaultKeyManager {
         };
 
         // Create key object
-        let key = Key {
+        Ok(Key {
             id: KeyId::new(),
             key_type: spec.key_type,
             private_material,
             public_material,
             state: KeyState::Active,
-            namespace: spec.namespace.clone(),
+            namespace: spec.namespace,
             created_at: Timestamp::now(),
             policy: spec.policy,
             version: 1,
             previous_version: None,
             operation_count: 0,
             hd_info: None, // Non-HD keys don't have HD info
-        };
+        })
+    }
+}
 
+impl KeyManager for DefaultKeyManager {
+    fn generate_key(&self, spec: KeySpec) -> Result<KeyId> {
+        let namespace = spec.namespace.clone();
+        let key = Self::create_key(spec)?;
         let key_id = key.id;
 
         // Persist to durable storage first so a generated key is always
         // recoverable on restart, then publish it to the in-memory working set.
-        self.persist_key(&spec.namespace, &key)?;
-        self.store.insert(&spec.namespace, key)?;
+        self.persist_key(&namespace, &key)?;
+        self.store.insert(&namespace, key)?;
 
         Ok(key_id)
     }
@@ -574,34 +593,29 @@ impl KeyManager for DefaultKeyManager {
             return Err(Error::KeyNotUsable(*key_id));
         }
 
-        // Create new key spec with same properties
-        let spec = KeySpec {
+        // Create the new key with the same properties. This can take seconds, so the storage
+        // is not locked yet.
+        let mut new_key = Self::create_key(KeySpec {
             key_type: old_key.key_type,
             namespace: namespace.to_string(),
             policy: old_key.policy.clone(),
             labels: std::collections::HashMap::new(),
-        };
-
-        // Generate new key
-        let new_key_id = self.generate_key(spec)?;
-
-        // Update new key to reference old key
-        self.store.update(namespace, &new_key_id, |key| {
-            key.previous_version = Some(*key_id);
-            key.version = old_key.version + 1;
         })?;
-        // generate_key persisted the new key at version 1; re-persist now that
-        // its version/previous_version link has been set.
-        self.persist_existing(namespace, &new_key_id)?;
+        new_key.previous_version = Some(*key_id);
+        new_key.version = old_key.version + 1;
+        let new_key_id = new_key.id;
 
-        // Deactivate old key. A compromised or destroyed key keeps its state: it must not decrypt or
-        // verify, which a deactivated key can.
-        self.store.update(namespace, key_id, |key| {
-            if matches!(key.state, KeyState::Pending | KeyState::Active) {
-                key.state = KeyState::Deactivated;
-            }
-        })?;
-        self.persist_existing(namespace, key_id)?;
+        // The storage stays locked until the memory has the same keys.
+        let mut storage = self.lock_storage()?;
+        if let Some(storage) = &mut storage {
+            // Another request can have changed or deleted the old key in the meantime.
+            let old_key = self.store.get(namespace, key_id)?;
+            let mut old_key = Key::clone(&old_key);
+            old_key.deactivate();
+            write_keys(&mut **storage, namespace, &[&new_key, &old_key])?;
+        }
+        self.store.update(namespace, key_id, Key::deactivate)?;
+        self.store.insert(namespace, new_key)?;
 
         Ok(new_key_id)
     }
@@ -1205,6 +1219,68 @@ mod tests {
 
         let storage = storage.lock().expect("storage");
         assert!(storage.list_keys("prod").expect("list").is_empty());
+    }
+
+    /// A key is deleted while its new key is created. The rotation fails, and nothing
+    /// stays of it.
+    #[test]
+    fn test_rotation_of_a_deleted_key_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (manager, storage) = start_with_storage(dir.path());
+        let key_id = manager
+            .generate_key(ed25519_spec("prod"))
+            .expect("generate");
+
+        std::thread::scope(|scope| {
+            // The rotation has the new key and waits for the storage.
+            let mut locked = storage.lock().expect("storage");
+            let rotation = scope.spawn(|| manager.rotate_key(&key_id, "prod"));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+
+            let file = storage_key_id(&key_id);
+            locked.delete_key(&file, "prod").expect("delete file");
+            manager.store.delete("prod", &key_id).expect("delete");
+            drop(locked);
+
+            assert!(matches!(
+                rotation.join().expect("no panic"),
+                Err(Error::KeyNotFound(_))
+            ));
+        });
+
+        let keys = manager.list_keys("prod", KeyFilter::default());
+        assert!(keys.expect("list").is_empty());
+        let storage = storage.lock().expect("storage");
+        assert!(storage.list_keys("prod").expect("list").is_empty());
+    }
+
+    /// The new state of the old key is in the journal, but its file can't be written. The
+    /// next start does that, so the rotation is a success.
+    #[test]
+    fn test_rotation_is_completed_by_the_next_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut manager, _) = start_with_storage(dir.path());
+        let old_key_id = manager
+            .generate_key(ed25519_spec("prod"))
+            .expect("generate");
+
+        // A folder is in the place of the file.
+        let file = format!("namespaces/prod/keys/key-{old_key_id}.meta");
+        let file = dir.path().join(file);
+        std::fs::remove_file(&file).expect("remove");
+        std::fs::create_dir(&file).expect("create");
+        let new_key_id = manager.rotate_key(&old_key_id, "prod").expect("rotate");
+        std::fs::remove_dir(&file).expect("remove");
+
+        for restart in [false, true] {
+            if restart {
+                drop(manager);
+                manager = start_with_storage(dir.path()).0;
+            }
+            let state = |key_id| manager.get_metadata(key_id, "prod").expect("known").state;
+            assert_eq!(state(&old_key_id), KeyState::Deactivated);
+            assert_eq!(state(&new_key_id), KeyState::Active);
+        }
     }
 
     /// The old key of a rotation is stored with its key material, so data that it

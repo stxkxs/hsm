@@ -40,7 +40,7 @@
 //! - **TEE Binding**: Keys can only be unsealed in the same TEE with matching measurements
 //! - **Confidentiality**: Key material never in plaintext on disk
 //! - **Integrity**: Checksums detect tampering
-//! - **Atomicity**: Write-ahead journaling ensures consistency
+//! - **Atomicity**: A new key file replaces the old one by a rename. There is no journal
 //!
 //! # Example
 //!
@@ -88,7 +88,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 #[cfg(feature = "hardware")]
 use hsm_hardware_backend::{HardwareBackend, PlaintextKey, SealedKey};
@@ -296,11 +296,11 @@ struct KeyMetadata {
 #[cfg(feature = "hardware")]
 #[async_trait::async_trait]
 impl StorageBackend for HardwareStorageBackend {
-    fn store_key(&mut self, key_id: &KeyId, data: &[u8], namespace: &str) -> StorageResult<()> {
+    fn store_keys(&mut self, keys: &[(&KeyId, &[u8])], namespace: &str) -> StorageResult<()> {
         // StorageBackend trait is sync, but we need async
         // Use tokio runtime to block on async operation
         let runtime = tokio::runtime::Handle::current();
-        runtime.block_on(async { self.store_key_async(key_id, data, namespace).await })
+        runtime.block_on(async { self.store_keys_async(keys, namespace).await })
     }
 
     fn load_key(&self, key_id: &KeyId, namespace: &str) -> StorageResult<Vec<u8>> {
@@ -409,6 +409,41 @@ impl HardwareStorageBackend {
             key_id, sealed.metadata.backend_type
         );
 
+        Ok(())
+    }
+
+    /// Async version of store_keys
+    ///
+    /// If one of the keys can't be stored, the others get their old content back. There is
+    /// no journal: if the system stops in the middle, only some of the keys are stored.
+    pub async fn store_keys_async(
+        &self,
+        keys: &[(&KeyId, &[u8])],
+        namespace: &str,
+    ) -> StorageResult<()> {
+        let mut old = Vec::new();
+        for &(key_id, _) in keys {
+            old.push(match self.load_sealed_key(key_id, namespace).await {
+                Err(StorageError::KeyNotFound(_)) => (key_id, None),
+                sealed => (key_id, Some(sealed?)),
+            });
+        }
+
+        for (stored, &(key_id, data)) in keys.iter().enumerate() {
+            let Err(e) = self.store_key_async(key_id, data, namespace).await else {
+                continue;
+            };
+            for (key_id, sealed) in &old[..=stored] {
+                let undone = match sealed {
+                    Some(sealed) => self.persist_sealed_key(key_id, sealed, namespace).await,
+                    None => self.delete_key_async(key_id, namespace).await,
+                };
+                if let Err(e) = undone {
+                    error!("Key {} is not as it was before: {}", key_id, e);
+                }
+            }
+            return Err(e);
+        }
         Ok(())
     }
 
