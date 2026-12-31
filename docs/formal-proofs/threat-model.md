@@ -75,7 +75,7 @@ This attacker can read and change the files of the server, but not its memory.
 - The server starts with an older copy of the whole audit directory, or with an empty one. To notice that, send the log to a system that this attacker can't reach.
 - Without `HSM_DATA_DIR` there is no master key. Someone who can write to the audit directory can then change the log and make the checkpoint match.
 - Names of namespaces and IDs of keys are visible as names of directories and files.
-- Before a key file is removed, it is overwritten with random bytes. The file system or the disk may still keep the old content.
+- Deleting a key overwrites its files and the journal of the storage, and then removes them. This does not reach older copies of the encrypted key: some file systems and SSDs write to a new place every time, a change that failed can leave its copy in blocks that are free now, and snapshots and backups keep what they have.
 
 ### Someone who controls the machine
 

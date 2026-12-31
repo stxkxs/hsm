@@ -13,12 +13,14 @@ use hsm_key_manager::{
     AsyncKeyManager, Error, HardwareKeyManager, KeyFilter, KeyId, KeyManager, KeySpec, KeyState,
     KeyType, KeyUsagePolicy,
 };
-use hsm_storage::HardwareStorageBackend;
+use hsm_storage::{HardwareStorageBackend, StorageError};
 use std::collections::HashMap;
+use std::time::Duration;
 use tempfile::TempDir;
 
 // Mock hardware backend for integration testing
 struct MockHardwareBackend {
+    seal_time: Duration,
     fail_seal: bool,
     fail_unseal: bool,
     fail_sign: bool,
@@ -27,6 +29,7 @@ struct MockHardwareBackend {
 impl MockHardwareBackend {
     fn new() -> Self {
         Self {
+            seal_time: Duration::ZERO,
             fail_seal: false,
             fail_unseal: false,
             fail_sign: false,
@@ -37,9 +40,8 @@ impl MockHardwareBackend {
     #[allow(dead_code)]
     fn with_sign_failure() -> Self {
         Self {
-            fail_seal: false,
-            fail_unseal: false,
             fail_sign: true,
+            ..Self::new()
         }
     }
 }
@@ -50,6 +52,7 @@ impl HardwareBackend for MockHardwareBackend {
         if self.fail_seal {
             return Err(HardwareError::SealingFailed("Mocked failure".to_string()));
         }
+        tokio::time::sleep(self.seal_time).await;
 
         Ok(SealedKey {
             ciphertext: plaintext.as_bytes().to_vec(),
@@ -313,6 +316,152 @@ async fn test_hardware_key_manager_key_rotation() {
     assert_eq!(states, (KeyState::Deactivated, KeyState::Deactivated));
 }
 
+/// If the new state of the old key can't be stored, there is no new key either.
+#[tokio::test]
+async fn test_hardware_key_manager_failed_rotation_changes_nothing() {
+    let temp_dir = TempDir::new().unwrap();
+    let hw_backend = || Box::new(MockHardwareBackend::new());
+    let storage = HardwareStorageBackend::new(temp_dir.path().to_path_buf(), hw_backend());
+    let manager = HardwareKeyManager::new(storage.await.unwrap(), hw_backend());
+    let manager = manager.await.unwrap();
+    manager.create_namespace_async("test").await.unwrap();
+    let spec = KeySpec {
+        key_type: KeyType::Ed25519,
+        namespace: "test".to_string(),
+        policy: KeyUsagePolicy::default(),
+        labels: HashMap::new(),
+    };
+    let key_id = manager.generate_key_async(spec).await.unwrap();
+
+    // A folder is in the place of a file, before or after the key itself is written.
+    for file in ["sealed.tmp", "meta"] {
+        let file = format!("namespaces/test/keys/{key_id}.{file}");
+        let file = temp_dir.path().join(file);
+        let _ = std::fs::remove_file(&file);
+        std::fs::create_dir(&file).unwrap();
+        let error = manager.rotate_key_async(&key_id, "test").await.unwrap_err();
+        assert!(matches!(error, Error::StorageError(_)), "{error}");
+        std::fs::remove_dir(&file).unwrap();
+
+        let keys = manager.list_keys_async("test", KeyFilter::default()).await;
+        let keys = keys.unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!((keys[0].id, keys[0].state), (key_id, KeyState::Active));
+    }
+    manager.rotate_key_async(&key_id, "test").await.unwrap();
+}
+
+/// A rotation takes a while. It must not undo what another request does to the key in the
+/// meantime, and the other request must not undo the rotation.
+#[tokio::test]
+async fn test_hardware_key_manager_changes_one_after_the_other() {
+    let temp_dir = TempDir::new().unwrap();
+    let hw_backend = || {
+        Box::new(MockHardwareBackend {
+            seal_time: Duration::from_millis(40),
+            ..MockHardwareBackend::new()
+        })
+    };
+    let storage = HardwareStorageBackend::new(temp_dir.path().to_path_buf(), hw_backend());
+    let manager = HardwareKeyManager::new(storage.await.unwrap(), hw_backend());
+    let manager = manager.await.unwrap();
+    manager.create_namespace_async("test").await.unwrap();
+
+    // The rotation seals the new key first, and then the old one.
+    for wait in [20, 60] {
+        for (change, expected) in [
+            ("delete", None),
+            ("compromise", Some(KeyState::Compromised)),
+            ("sign", Some(KeyState::Deactivated)),
+        ] {
+            let spec = KeySpec {
+                key_type: KeyType::Ed25519,
+                namespace: "test".to_string(),
+                policy: KeyUsagePolicy::default(),
+                labels: HashMap::new(),
+            };
+            let key_id = manager.generate_key_async(spec).await.unwrap();
+            let rotation = manager.rotate_key_async(&key_id, "test");
+            let other = async {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                match change {
+                    "delete" => manager.delete_key_async(&key_id, "test").await.unwrap(),
+                    "compromise" => manager
+                        .update_state_async(&key_id, "test", KeyState::Compromised)
+                        .await
+                        .unwrap(),
+                    _ => drop(manager.remote_sign_async(&key_id, "test", b"data").await),
+                }
+            };
+            let _ = tokio::join!(rotation, other);
+
+            let old_key = manager.get_metadata_async(&key_id, "test").await;
+            let state = old_key.map(|key| key.state).ok();
+            assert_eq!(state, expected, "{change} after {wait} ms");
+        }
+    }
+}
+
+/// If a change can't be written, the key must stay as it was.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_hardware_key_manager_full_disk_keeps_the_key() {
+    const FOLDER: &str = "HSM_TEST_FULL_DISK";
+    const KEY_ID: &str = "HSM_TEST_KEY_ID";
+    let open = async |folder: &std::path::Path| {
+        let hw_backend = || Box::new(MockHardwareBackend::new());
+        let storage = HardwareStorageBackend::new(folder.to_path_buf(), hw_backend());
+        let manager = HardwareKeyManager::new(storage.await.unwrap(), hw_backend());
+        manager.await.unwrap()
+    };
+    // The second process can't write to files.
+    if let Some(folder) = std::env::var_os(FOLDER) {
+        let manager = open(folder.as_ref()).await;
+        let key_id = KeyId::from_string(&std::env::var(KEY_ID).unwrap()).unwrap();
+        for error in [
+            manager
+                .remote_sign_async(&key_id, "test", b"data")
+                .await
+                .err(),
+            manager.rotate_key_async(&key_id, "test").await.err(),
+        ] {
+            assert!(matches!(error, Some(Error::StorageError(_))));
+        }
+        return;
+    }
+
+    let temp_dir = TempDir::new().unwrap();
+    let manager = open(temp_dir.path()).await;
+    manager.create_namespace_async("test").await.unwrap();
+    let spec = KeySpec {
+        key_type: KeyType::Ed25519,
+        namespace: "test".to_string(),
+        policy: KeyUsagePolicy::default(),
+        labels: HashMap::new(),
+    };
+    let key_id = manager.generate_key_async(spec).await.unwrap();
+    // Without the trap, the system would end the process at the first write.
+    let output = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "test_hardware_key_manager_full_disk_keeps_the_key",
+        ])
+        .env(FOLDER, temp_dir.path())
+        .env(KEY_ID, key_id.to_string())
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{printed}");
+    assert!(printed.contains("1 passed"), "{printed}");
+
+    let keys = manager.list_keys_async("test", KeyFilter::default()).await;
+    let keys = keys.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!((keys[0].id, keys[0].state), (key_id, KeyState::Active));
+}
+
 #[tokio::test]
 async fn test_hardware_key_manager_tells_missing_keys_from_faults() {
     let temp_dir = TempDir::new().unwrap();
@@ -371,6 +520,67 @@ async fn test_hardware_key_manager_tells_missing_keys_from_faults() {
     ] {
         assert!(matches!(error, Some(Error::StorageError(_))));
     }
+
+    // A file that can't be read is not a missing key either.
+    #[cfg(unix)]
+    {
+        let sealed = format!("namespaces/test/keys/{key_id}.sealed");
+        let sealed = temp_dir.path().join(sealed);
+        std::fs::remove_file(&sealed).unwrap();
+        std::os::unix::fs::symlink(&sealed, &sealed).unwrap();
+        let error = manager.get_key_async(&key_id, "test").await.err();
+        assert!(matches!(error, Some(Error::StorageError(_))));
+    }
+}
+
+/// The file with the statistics is the last one. If it can't be written, the key is already new.
+#[tokio::test]
+async fn test_hardware_storage_keeps_the_key_after_an_error() {
+    let temp_dir = TempDir::new().unwrap();
+    let hw_backend = Box::new(MockHardwareBackend::new());
+    let storage = HardwareStorageBackend::new(temp_dir.path().to_path_buf(), hw_backend);
+    let storage = storage.await.unwrap();
+    storage.create_namespace_async("test").await.unwrap();
+    let key_id = hsm_storage::KeyId::new("key");
+    let stored = storage.store_key_async(&key_id, b"old", "test").await;
+    stored.unwrap();
+
+    let statistics = temp_dir.path().join("namespaces/test/keys/key.meta");
+    std::fs::remove_file(&statistics).unwrap();
+    std::fs::create_dir(&statistics).unwrap();
+    let stored = storage.store_key_async(&key_id, b"new", "test").await;
+    stored.unwrap_err();
+    let loaded = storage.load_key_async(&key_id, "test").await;
+    assert_eq!(loaded.unwrap(), b"old");
+}
+
+/// The storage removes everything that it has of a key. If it can't, or if it can't look into the
+/// folder, that is not a success.
+#[tokio::test]
+async fn test_hardware_storage_deletes_all_files_of_a_key() {
+    let temp_dir = TempDir::new().unwrap();
+    let hw_backend = Box::new(MockHardwareBackend::new());
+    let storage = HardwareStorageBackend::new(temp_dir.path().to_path_buf(), hw_backend);
+    let storage = storage.await.unwrap();
+    storage.create_namespace_async("test").await.unwrap();
+    let key_id = hsm_storage::KeyId::new("key");
+    let stored = storage.store_key_async(&key_id, b"data", "test").await;
+    stored.unwrap();
+
+    // This stays if the system stops while it stores the key.
+    let keys = temp_dir.path().join("namespaces/test/keys");
+    std::fs::write(keys.join("key.sealed.tmp"), b"data").unwrap();
+    storage.delete_key_async(&key_id, "test").await.unwrap();
+    assert_eq!(std::fs::read_dir(&keys).unwrap().count(), 0);
+
+    // A folder can't be removed like a file.
+    std::fs::create_dir(keys.join("key.sealed")).unwrap();
+    storage.delete_key_async(&key_id, "test").await.unwrap_err();
+
+    std::fs::remove_dir_all(&keys).unwrap();
+    storage.delete_key_async(&key_id, "test").await.unwrap_err();
+    let stored = storage.store_key_async(&key_id, b"data", "test").await;
+    assert!(matches!(stored, Err(StorageError::NamespaceNotFound(_))));
 }
 
 #[tokio::test]

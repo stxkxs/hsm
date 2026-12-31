@@ -4,6 +4,7 @@ use hsm_storage::journal::{JournalOp, WriteAheadLog};
 use hsm_storage::{EncryptedFileStorage, KeyId, StorageBackend, StorageError};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
 use tempfile::TempDir;
 
 fn create_test_storage() -> (TempDir, EncryptedFileStorage) {
@@ -409,19 +410,86 @@ fn test_failed_new_key_does_not_appear_after_a_restart() {
     assert_eq!(fs::read(&journal_path).unwrap(), journal);
     fs::remove_dir(&metadata).unwrap();
 
-    // The files of a key that was there before may be damaged now, and the journal repairs them.
+    // The files of a key that was there before may be damaged now. The journal has the change and
+    // repairs them, so this is a success.
     let metadata = keys.join("key-existing.meta");
     fs::remove_file(&metadata).unwrap();
     fs::create_dir(&metadata).unwrap();
-    storage
-        .store_key(&existing, b"changed", "test")
-        .unwrap_err();
+    storage.store_key(&existing, b"changed", "test").unwrap();
     fs::remove_dir(&metadata).unwrap();
     drop(storage);
 
     let storage = EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]).unwrap();
     assert!(!storage.key_exists(&new, "test").unwrap());
     assert_eq!(storage.load_key(&existing, "test").unwrap(), b"changed");
+}
+
+/// Several keys are stored together, or nothing changes.
+#[test]
+fn test_keys_are_stored_together_or_not_at_all() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let (existing, new) = (KeyId::new("existing"), KeyId::new("new"));
+    storage.store_key(&existing, b"old", "test").unwrap();
+
+    // The files of a new key are undone. After that, the journal has the complete change.
+    for (file, complete) in [("key-new.meta", false), ("key-existing.meta", true)] {
+        // A folder is in the place of the file, so the file can't be written.
+        let file = temp_dir.path().join("namespaces/test/keys").join(file);
+        let _ = fs::remove_file(&file);
+        fs::create_dir(&file).unwrap();
+        let keys: [(_, &[u8]); 2] = [(&existing, b"changed"), (&new, b"data")];
+        assert_eq!(storage.store_keys(&keys, "test").is_ok(), complete);
+        fs::remove_dir(&file).unwrap();
+        drop(storage);
+
+        let path = temp_dir.path().to_path_buf();
+        storage = EncryptedFileStorage::open(path, &[42u8; 32]).unwrap();
+        assert_eq!(storage.key_exists(&new, "test").unwrap(), complete);
+        let expected: &[u8] = if complete { b"changed" } else { b"old" };
+        assert_eq!(storage.load_key(&existing, "test").unwrap(), expected);
+    }
+}
+
+/// The system stopped in the middle of the write to the journal. A new key that nobody was told
+/// about does no harm. The change to the existing key without the new one would.
+#[test]
+fn test_half_written_journal_has_new_keys_first() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let (existing, new) = (KeyId::new("existing"), KeyId::new("new"));
+    storage.store_key(&existing, b"old", "test").unwrap();
+    let keys = temp_dir.path().join("namespaces/test/keys");
+    let journal = temp_dir.path().join("namespaces/test/journal/wal.log");
+    let before = fs::read(&journal).unwrap();
+    let files = ["enc", "meta"].map(|extension| {
+        let path = keys.join(format!("key-existing.{extension}"));
+        (fs::read(&path).unwrap(), path)
+    });
+    storage
+        .store_keys(&[(&existing, b"changed"), (&new, b"data")], "test")
+        .unwrap();
+    drop(storage);
+    let after = fs::read(&journal).unwrap();
+
+    let mut found = Vec::new();
+    for length in (before.len()..after.len()).step_by(20).chain([after.len()]) {
+        for entry in fs::read_dir(&keys).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        for (content, path) in &files {
+            fs::write(path, content).unwrap();
+        }
+        fs::write(&journal, &after[..length]).unwrap();
+        let path = temp_dir.path().to_path_buf();
+        let storage = EncryptedFileStorage::open(path, &[42u8; 32]).unwrap();
+        found.push((
+            storage.key_exists(&new, "test").unwrap(),
+            storage.load_key(&existing, "test").unwrap() == b"changed",
+        ));
+    }
+    found.dedup();
+    assert_eq!(found, [(false, false), (true, false), (true, true)]);
 }
 
 /// In a new folder, the keys of the missing one would not be found, so deleting them would look
@@ -547,4 +615,256 @@ fn test_interrupted_delete_is_not_forgotten() {
     fs::rename(&away, &keys).unwrap();
     let storage = start().unwrap();
     assert!(!storage.key_exists(&key_id, "test").unwrap());
+}
+
+/// A namespace without one of its folders can't be used, and the next start would fail. So if
+/// one can't be created, there must be no namespace.
+#[test]
+#[cfg(target_os = "linux")]
+fn test_failed_namespace_creation_leaves_no_folder() {
+    // A path is shorter than 4096 bytes, so only the folder with this name can't be created.
+    for name in ["keys", "journal"] {
+        let temp_dir = TempDir::new().unwrap();
+        // This is as long as the name that the folder has until it is complete.
+        let namespace = "users";
+        let below = Path::new("namespaces").join(namespace).join(name);
+        let mut base_path = temp_dir.path().to_path_buf();
+        while base_path.as_os_str().len() + 1 + below.as_os_str().len() < 4096 {
+            let missing = 4096 - base_path.as_os_str().len() - 1 - below.as_os_str().len();
+            base_path.push("b".repeat(if missing > 250 { 200 } else { missing - 1 }));
+        }
+        let kek = [42u8; 32];
+        let mut storage =
+            EncryptedFileStorage::create_with_new_key(base_path.clone(), &kek).unwrap();
+        for _ in 0..2 {
+            // The second time, the namespace must not count as one whose folder is missing.
+            let error = storage.create_namespace(namespace).unwrap_err();
+            assert!(matches!(error, StorageError::Io(_)), "{name}: {error}");
+            assert!(storage.list_namespaces().unwrap().is_empty(), "{name}");
+        }
+        drop(storage);
+
+        // With a shorter path, it works.
+        let shorter = base_path.with_file_name("b");
+        fs::rename(&base_path, &shorter).unwrap();
+        let mut storage = EncryptedFileStorage::open(shorter, &kek).unwrap();
+        storage.create_namespace(namespace).unwrap();
+        storage
+            .store_key(&KeyId::new("key"), b"data", namespace)
+            .unwrap();
+    }
+}
+
+/// The disk with the keys may not be mounted. Its place is an empty folder then, so that doesn't
+/// mean that the namespace has no keys.
+#[test]
+fn test_start_fails_without_the_folder_of_the_keys() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let key_id = KeyId::new("key");
+    storage.store_key(&key_id, b"data", "test").unwrap();
+    drop(storage);
+    let start = || EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]);
+
+    let namespace = temp_dir.path().join("namespaces/test");
+    let (keys, away) = (namespace.join("keys"), temp_dir.path().join("away"));
+    fs::rename(&keys, &away).unwrap();
+    let error = start().err().expect("the keys are missing").to_string();
+    assert!(error.contains(keys.to_str().unwrap()), "{error}");
+    fs::rename(&away, &keys).unwrap();
+
+    fs::rename(&namespace, &away).unwrap();
+    fs::create_dir(&namespace).unwrap();
+    let error = start().err().expect("the keys are missing").to_string();
+    assert!(error.contains(keys.to_str().unwrap()), "{error}");
+    fs::remove_dir(&namespace).unwrap();
+    fs::rename(&away, &namespace).unwrap();
+    assert_eq!(start().unwrap().load_key(&key_id, "test").unwrap(), b"data");
+}
+
+/// If the server stops while it creates or deletes a namespace, the folder has no name of a
+/// namespace. The next start removes it, or the next creation or deletion.
+#[test]
+fn test_unfinished_namespace_is_removed() {
+    let (temp_dir, mut storage) = create_test_storage();
+    let namespaces = temp_dir.path().join("namespaces");
+    let unfinished = namespaces.join("..tmp");
+    let start = || EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]);
+    let key_id = KeyId::new("key");
+    for name in ["first", "second"] {
+        storage.create_namespace(name).unwrap();
+        storage.store_key(&key_id, b"data", name).unwrap();
+    }
+
+    fs::rename(namespaces.join("first"), &unfinished).unwrap();
+    assert_eq!(storage.list_namespaces().unwrap(), ["second"]);
+    drop(storage);
+    let mut storage = start().unwrap();
+    assert!(!unfinished.exists());
+    assert_eq!(storage.list_namespaces().unwrap(), ["second"]);
+
+    fs::create_dir(&unfinished).unwrap();
+    storage.create_namespace("first").unwrap();
+    assert!(storage.list_keys("first").unwrap().is_empty());
+    assert!(!unfinished.exists());
+
+    fs::create_dir(&unfinished).unwrap();
+    storage.delete_namespace("second").unwrap();
+    assert!(!unfinished.exists());
+    assert_eq!(storage.list_namespaces().unwrap(), ["first"]);
+    storage.create_namespace("second").unwrap();
+    assert!(storage.list_keys("second").unwrap().is_empty());
+
+    // The last deletion could not remove all files, and somebody repeats it.
+    fs::create_dir(&unfinished).unwrap();
+    storage.delete_namespace("deleted").unwrap_err();
+    assert!(!unfinished.exists());
+}
+
+/// A path in the name must not lead into another namespace.
+#[test]
+fn test_namespace_name_with_a_path_is_rejected() {
+    let (_temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    storage.create_namespace("test/keys/other").unwrap_err();
+    storage.delete_namespace("test/keys").unwrap_err();
+    assert!(storage.list_keys("test").unwrap().is_empty());
+}
+
+/// Whether a file in the folder or below has these bytes
+fn is_in_a_file(folder: &Path, bytes: &[u8]) -> bool {
+    fs::read_dir(folder).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            return is_in_a_file(&path, bytes);
+        }
+        let content = fs::read(&path).unwrap();
+        content.windows(bytes.len()).any(|part| part == bytes)
+    })
+}
+
+/// The journal has a copy of every key that was stored since the start, so a delete removes that
+/// too.
+#[test]
+fn test_deleted_key_leaves_no_copy() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let key_id = KeyId::new("test-key");
+    let namespace = temp_dir.path().join("namespaces/test");
+    let copies = [b"first ", b"second"].map(|data| {
+        storage.store_key(&key_id, data, "test").unwrap();
+        fs::read(namespace.join("keys/key-test-key.enc")).unwrap()
+    });
+    let other = KeyId::new("other");
+    storage.store_key(&other, b"data", "test").unwrap();
+    // A second name of the file shows whether it was overwritten before it was removed.
+    let second_name = temp_dir.path().join("journal");
+    fs::hard_link(namespace.join("journal/wal.log"), &second_name).unwrap();
+    for copy in &copies {
+        assert!(is_in_a_file(&namespace, copy));
+    }
+
+    storage.delete_key(&key_id, "test").unwrap();
+    for copy in &copies {
+        assert!(!is_in_a_file(temp_dir.path(), copy));
+    }
+    assert_eq!(storage.load_key(&other, "test").unwrap(), b"data");
+}
+
+/// The server stopped while it removed the journal. What is in there was done before, so the next
+/// start must not do it again: it would restore keys that were deleted later.
+#[test]
+fn test_half_removed_journal_is_not_replayed() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let journal = temp_dir.path().join("namespaces/test/journal");
+    let key_id = KeyId::new("test-key");
+    storage.store_key(&key_id, b"data", "test").unwrap();
+    let content = fs::read(journal.join("wal.log")).unwrap();
+    storage.delete_key(&key_id, "test").unwrap();
+
+    // The next delete removes it as well.
+    for restart in [true, false] {
+        fs::write(journal.join("wal.old"), &content).unwrap();
+        if restart {
+            drop(storage);
+            let path = temp_dir.path().to_path_buf();
+            storage = EncryptedFileStorage::open(path, &[42u8; 32]).unwrap();
+        } else {
+            storage.store_key(&key_id, b"data", "test").unwrap();
+            storage.delete_key(&key_id, "test").unwrap();
+        }
+        assert!(!storage.key_exists(&key_id, "test").unwrap());
+        assert_eq!(fs::read_dir(&journal).unwrap().count(), 0);
+    }
+}
+
+/// The journal has a change that is not in the files yet, because a file could not be written. A
+/// delete must not remove the journal before that is done.
+#[test]
+fn test_delete_does_not_lose_other_changes() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let (changed, deleted) = (KeyId::new("changed"), KeyId::new("deleted"));
+    storage.store_key(&changed, b"old", "test").unwrap();
+    storage.store_key(&deleted, b"data", "test").unwrap();
+
+    // A folder is in the place of the file.
+    let metadata = temp_dir
+        .path()
+        .join("namespaces/test/keys/key-changed.meta");
+    fs::remove_file(&metadata).unwrap();
+    fs::create_dir(&metadata).unwrap();
+    storage.store_key(&changed, b"new", "test").unwrap();
+    let error = storage.delete_key(&deleted, "test").unwrap_err();
+    assert!(matches!(error, StorageError::Io(_)), "{error}");
+
+    // Now the file can be written, and the delete can be repeated.
+    fs::remove_dir(&metadata).unwrap();
+    let error = storage.delete_key(&deleted, "test").unwrap_err();
+    assert!(matches!(error, StorageError::KeyNotFound(_)), "{error}");
+    assert_eq!(storage.load_key(&changed, "test").unwrap(), b"new");
+    drop(storage);
+
+    let mut storage =
+        EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]).unwrap();
+    assert!(!storage.key_exists(&deleted, "test").unwrap());
+    assert_eq!(storage.load_key(&changed, "test").unwrap(), b"new");
+
+    // The same goes for another delete that could not remove a file.
+    let file = metadata.with_extension("enc");
+    let away = temp_dir.path().join("away");
+    fs::rename(&file, &away).unwrap();
+    fs::create_dir(&file).unwrap();
+    let error = storage.delete_key(&changed, "test").unwrap_err();
+    assert!(matches!(error, StorageError::Io(_)), "{error}");
+    fs::remove_dir(&file).unwrap();
+    fs::rename(&away, &file).unwrap();
+    storage.delete_key(&deleted, "test").unwrap_err();
+    assert!(!storage.key_exists(&changed, "test").unwrap());
+}
+
+/// A namespace needs no journal folder until something changes, and a full disk has no room for
+/// one. But a journal that can't be reached may have changes that the files don't have.
+#[test]
+#[cfg(unix)]
+fn test_start_without_a_journal_folder() {
+    let (temp_dir, mut storage) = create_test_storage();
+    storage.create_namespace("test").unwrap();
+    let key_id = KeyId::new("key");
+    storage.store_key(&key_id, b"data", "test").unwrap();
+    drop(storage);
+    let start = || EncryptedFileStorage::open(temp_dir.path().to_path_buf(), &[42u8; 32]);
+    let journal = temp_dir.path().join("namespaces/test/journal");
+    fs::remove_dir_all(&journal).unwrap();
+
+    let mut storage = start().unwrap();
+    assert!(!journal.exists());
+    assert_eq!(storage.load_key(&key_id, "test").unwrap(), b"data");
+    storage.delete_key(&key_id, "test").unwrap();
+    drop(storage);
+
+    fs::remove_dir_all(&journal).unwrap();
+    std::os::unix::fs::symlink(&journal, &journal).unwrap();
+    assert!(matches!(start().err(), Some(StorageError::Io(_))));
 }

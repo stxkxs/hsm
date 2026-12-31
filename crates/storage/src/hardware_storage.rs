@@ -40,7 +40,7 @@
 //! - **TEE Binding**: Keys can only be unsealed in the same TEE with matching measurements
 //! - **Confidentiality**: Key material never in plaintext on disk
 //! - **Integrity**: Checksums detect tampering
-//! - **Atomicity**: Write-ahead journaling ensures consistency
+//! - **Atomicity**: A new key file replaces the old one by a rename. There is no journal
 //!
 //! # Example
 //!
@@ -82,13 +82,15 @@
 //! # }
 //! ```
 
+use crate::files::sync_folder;
 use crate::{KeyId, StorageBackend, StorageError, StorageResult};
 use std::collections::HashMap;
+use std::io::{Error as IoError, ErrorKind};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::fs;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tracing::{debug, info};
+use tokio::io::AsyncWriteExt;
+use tracing::{debug, error, info};
 
 #[cfg(feature = "hardware")]
 use hsm_hardware_backend::{HardwareBackend, PlaintextKey, SealedKey};
@@ -169,6 +171,13 @@ impl HardwareStorageBackend {
         self.namespace_path(namespace).join("keys")
     }
 
+    /// Make sure that renamed and removed files of a namespace stay so after a power loss
+    async fn sync_keys(&self, namespace: &str) -> StorageResult<()> {
+        let path = self.keys_path(namespace);
+        let synced = tokio::task::spawn_blocking(move || sync_folder(&path));
+        Ok(synced.await.map_err(IoError::from)??)
+    }
+
     /// Get the path for a sealed key file
     fn sealed_key_path(&self, key_id: &KeyId, namespace: &str) -> PathBuf {
         self.keys_path(namespace)
@@ -198,9 +207,12 @@ impl HardwareStorageBackend {
         let temp_path = path.with_extension("sealed.tmp");
         let mut file = fs::File::create(&temp_path).await?;
         file.write_all(&serialized).await?;
+        // This returns the error of the write. `sync_all` doesn't.
+        file.flush().await?;
         file.sync_all().await?;
 
         fs::rename(&temp_path, &path).await?;
+        self.sync_keys(namespace).await?;
 
         debug!("Persisted sealed key {} to {:?}", key_id, path);
 
@@ -219,14 +231,13 @@ impl HardwareStorageBackend {
     async fn load_sealed_key(&self, key_id: &KeyId, namespace: &str) -> StorageResult<SealedKey> {
         let path = self.sealed_key_path(key_id, namespace);
 
-        if !path.exists() {
-            return Err(StorageError::KeyNotFound(key_id.as_str().to_string()));
-        }
-
         // Read file
-        let mut file = fs::File::open(&path).await?;
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer).await?;
+        let buffer = match fs::read(&path).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(StorageError::KeyNotFound(key_id.as_str().to_string()));
+            }
+            buffer => buffer?,
+        };
 
         // Deserialize
         let sealed: SealedKey = postcard::from_bytes(&buffer)
@@ -296,11 +307,11 @@ struct KeyMetadata {
 #[cfg(feature = "hardware")]
 #[async_trait::async_trait]
 impl StorageBackend for HardwareStorageBackend {
-    fn store_key(&mut self, key_id: &KeyId, data: &[u8], namespace: &str) -> StorageResult<()> {
+    fn store_keys(&mut self, keys: &[(&KeyId, &[u8])], namespace: &str) -> StorageResult<()> {
         // StorageBackend trait is sync, but we need async
         // Use tokio runtime to block on async operation
         let runtime = tokio::runtime::Handle::current();
-        runtime.block_on(async { self.store_key_async(key_id, data, namespace).await })
+        runtime.block_on(async { self.store_keys_async(keys, namespace).await })
     }
 
     fn load_key(&self, key_id: &KeyId, namespace: &str) -> StorageResult<Vec<u8>> {
@@ -383,15 +394,20 @@ impl HardwareStorageBackend {
         data: &[u8],
         namespace: &str,
     ) -> StorageResult<()> {
+        self.store_keys_async(&[(key_id, data)], namespace).await
+    }
+
+    /// Seal a key and store it. After an error, it can have the new content.
+    async fn seal_and_persist(
+        &self,
+        key_id: &KeyId,
+        data: &[u8],
+        namespace: &str,
+    ) -> StorageResult<()> {
         debug!(
             "Storing key {} in namespace {} (hardware-backed)",
             key_id, namespace
         );
-
-        // Verify namespace exists
-        if !self.keys_path(namespace).exists() {
-            return Err(StorageError::NamespaceNotFound(namespace.to_string()));
-        }
 
         // Seal key using hardware backend
         let plaintext = PlaintextKey::new(data.to_vec());
@@ -409,6 +425,47 @@ impl HardwareStorageBackend {
             key_id, sealed.metadata.backend_type
         );
 
+        Ok(())
+    }
+
+    /// Async version of store_keys
+    ///
+    /// If one of the keys can't be stored, the others get their old content back. So nothing
+    /// else may change them until this returns. There is no journal: if the system stops in
+    /// the middle, only some of the keys are stored.
+    pub async fn store_keys_async(
+        &self,
+        keys: &[(&KeyId, &[u8])],
+        namespace: &str,
+    ) -> StorageResult<()> {
+        // Verify namespace exists
+        if !self.keys_path(namespace).exists() {
+            return Err(StorageError::NamespaceNotFound(namespace.to_string()));
+        }
+
+        let mut old = Vec::new();
+        for &(key_id, _) in keys {
+            old.push(match self.load_sealed_key(key_id, namespace).await {
+                Err(StorageError::KeyNotFound(_)) => (key_id, None),
+                sealed => (key_id, Some(sealed?)),
+            });
+        }
+
+        for (stored, &(key_id, data)) in keys.iter().enumerate() {
+            let Err(e) = self.seal_and_persist(key_id, data, namespace).await else {
+                continue;
+            };
+            for (key_id, sealed) in &old[..=stored] {
+                let undone = match sealed {
+                    Some(sealed) => self.persist_sealed_key(key_id, sealed, namespace).await,
+                    None => self.delete_key_async(key_id, namespace).await,
+                };
+                if let Err(e) = undone {
+                    error!("Key {} is not as it was before: {}", key_id, e);
+                }
+            }
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -438,18 +495,20 @@ impl HardwareStorageBackend {
     pub async fn delete_key_async(&self, key_id: &KeyId, namespace: &str) -> StorageResult<()> {
         debug!("Deleting key {} from namespace {}", key_id, namespace);
 
+        // The temporary file stays if the system stops while it stores the key.
         let sealed_path = self.sealed_key_path(key_id, namespace);
-        let meta_path = self.metadata_path(key_id, namespace);
-
-        // Delete sealed key file
-        if sealed_path.exists() {
-            fs::remove_file(&sealed_path).await?;
+        for path in [
+            sealed_path.with_extension("sealed.tmp"),
+            sealed_path,
+            self.metadata_path(key_id, namespace),
+        ] {
+            match fs::remove_file(path).await {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                removed => removed?,
+            }
         }
-
-        // Delete metadata file
-        if meta_path.exists() {
-            fs::remove_file(&meta_path).await?;
-        }
+        // This fails if the folder is missing. The key may still be in there.
+        self.sync_keys(namespace).await?;
 
         // Remove from cache
         let cache_key = format!("{}:{}", namespace, key_id.as_str());

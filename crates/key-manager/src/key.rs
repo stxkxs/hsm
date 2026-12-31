@@ -218,6 +218,16 @@ impl Key {
         self.operation_count += 1;
     }
 
+    /// Make way for the new key of a rotation
+    ///
+    /// A compromised or destroyed key keeps its state: it must not decrypt or verify,
+    /// which a deactivated key can.
+    pub(crate) fn deactivate(&mut self) {
+        if matches!(self.state, KeyState::Pending | KeyState::Active) {
+            self.state = KeyState::Deactivated;
+        }
+    }
+
     pub fn has_reached_max_operations(&self) -> bool {
         if let Some(max) = self.policy.max_operations {
             self.operation_count >= max

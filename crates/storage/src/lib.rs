@@ -68,19 +68,29 @@
 //! 1. **Write Phase**: Before modifying data, operations are written to the journal
 //! 2. **Commit Phase**: Journal entries are fsynced to disk for durability
 //! 3. **Apply Phase**: The actual file operations are performed
-//! 4. **Clear Phase**: The next start replays the journal and then empties it
+//! 4. **Clear Phase**: Every start and every delete empties the journal
 //!
-//! If the disk is full, the caller gets an error. A new key that could not be
-//! stored does not appear at the next start either. A change to an existing key
-//! that is already in the journal is completed then.
+//! A change to one or more keys is made completely or not at all, on a full disk too.
+//! After an error, the keys are as they were before. A change that is in the journal is a
+//! success, even if a file can't be written then: the next delete or start completes it.
 //!
 //! On every startup:
 //!
 //! 1. The system scans all namespace directories for journal files
-//! 2. Each journal is replayed in sequence order
+//! 2. The last entry of each key in a journal is replayed
 //! 3. Operations are re-applied idempotently
 //! 4. Corrupted journal entries are skipped (resilient to partial writes)
-//! 5. Journals are truncated after successful recovery
+//! 5. Journals are emptied after successful recovery
+//!
+//! # Deleted Keys
+//!
+//! A delete overwrites the files of the key and the journal with random bytes, and then
+//! removes them. This does not reach older copies of the encrypted key: some file systems
+//! and SSDs write to a new place every time, a change that failed can leave its copy in
+//! blocks that are free now, and snapshots and backups keep what they have. Nobody can
+//! read such a copy without the master key.
+//!
+//! Deleting a namespace removes its files without overwriting them.
 //!
 //! # Examples
 //!
@@ -168,6 +178,7 @@
 pub mod backend;
 pub mod checksum;
 pub mod encrypted_fs;
+mod files;
 pub mod journal;
 pub mod master_key;
 

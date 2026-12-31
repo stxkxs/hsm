@@ -3,6 +3,7 @@
 //! Handles generation, storage, and loading of the master encryption key.
 
 use crate::backend::{StorageError, StorageResult};
+use crate::files::{sync_parent, write_restricted};
 use aes_gcm::{
     aead::{Aead, KeyInit, OsRng},
     Aes256Gcm, Nonce,
@@ -114,13 +115,12 @@ impl MasterKey {
         }
 
         let encrypted = self.encrypt_with_kek(kek)?;
-        fs::write(
-            path,
-            postcard::to_allocvec(&encrypted).map_err(|e| {
-                StorageError::Serialization(format!("Failed to serialize master key: {}", e))
-            })?,
-        )
-        .map_err(StorageError::Io)?;
+        let bytes = postcard::to_allocvec(&encrypted).map_err(|e| {
+            StorageError::Serialization(format!("Failed to serialize master key: {}", e))
+        })?;
+        // Nobody can read the stored keys without this file, so it must be on the disk first.
+        write_restricted(path, &bytes)?;
+        sync_parent(path)?;
 
         Ok(())
     }
@@ -303,6 +303,13 @@ mod tests {
         original_key.save(&key_path, &kek).unwrap();
 
         let loaded_key = MasterKey::load(&key_path, &kek).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         // Test that both keys can encrypt/decrypt the same way
         let plaintext = b"test data";

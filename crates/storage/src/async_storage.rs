@@ -223,6 +223,8 @@ impl AsyncFileStorage {
             .open(&temp_key_path)
             .await?;
         key_file.write_all(&record).await?;
+        // This returns the error of the write. `sync_all` doesn't.
+        key_file.flush().await?;
         key_file.sync_all().await?;
         drop(key_file);
 
@@ -307,12 +309,16 @@ impl AsyncFileStorage {
         self.master_key.decrypt(&encrypted)
     }
 
-    /// Securely delete a key with multi-pass overwrite
+    /// Delete a key with multi-pass overwrite
     ///
-    /// Implements DoD 5220.22-M 3-pass wipe:
+    /// Overwrites its files before removing them:
     /// 1. Random data
     /// 2. Zeros
     /// 3. Ones
+    ///
+    /// This does not reach older copies of the encrypted key: an update leaves the old
+    /// file in free blocks, some file systems and SSDs write to a new place every time,
+    /// and snapshots and backups keep what they have.
     pub async fn secure_delete(&self, key_id: &KeyId, namespace: &str) -> StorageResult<()> {
         let key_path = self.get_key_file_path(namespace, key_id);
         let meta_path = self.get_meta_file_path(namespace, key_id);
@@ -330,7 +336,7 @@ impl AsyncFileStorage {
         Ok(())
     }
 
-    /// Securely delete a single file with multi-pass overwrite
+    /// Delete a single file with multi-pass overwrite
     async fn secure_delete_file(&self, path: &Path) -> StorageResult<()> {
         use rand::RngCore;
 
