@@ -16,6 +16,8 @@ interface AuthContextType {
   user: User | null;
   isLoading: boolean;
   isAuthenticated: boolean;
+  /** The server has ended the session, not the user */
+  sessionEnded: boolean;
   login: (credentials: LoginRequest) => Promise<{ success: boolean; error?: string }>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
@@ -26,25 +28,23 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [sessionEnded, setSessionEnded] = useState(false);
   const router = useRouter();
 
   useEffect(() => {
+    hsmApi.onSessionEnded = () => {
+      setUser(null);
+      setSessionEnded(true);
+    };
+
     const initAuth = async () => {
-      const token = getAuthToken();
-      if (token) {
-        const storedUser = getStoredUser();
-        if (storedUser) {
-          setUser(storedUser);
-        }
-        // Verify token is still valid
+      if (getAuthToken()) {
+        setUser(getStoredUser());
+        // Without an answer, or with another error than an ended session, the user stays
         const response = await hsmApi.me();
         if (response.data?.user) {
           setUser(response.data.user);
           setStoredUser(response.data.user);
-        } else {
-          // Token invalid, clear auth
-          clearAuthToken();
-          setUser(null);
         }
       }
       setIsLoading(false);
@@ -61,6 +61,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setAuthToken(response.data.token);
         setStoredUser(response.data.user);
         setUser(response.data.user);
+        setSessionEnded(false);
         return { success: true };
       } else {
         return {
@@ -85,6 +86,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } finally {
       clearAuthToken();
       setUser(null);
+      setSessionEnded(false);
       setIsLoading(false);
       router.push("/login");
     }
@@ -104,6 +106,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         isLoading,
         isAuthenticated: !!user,
+        sessionEnded,
         login,
         logout,
         refreshUser,

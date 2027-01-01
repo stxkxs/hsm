@@ -34,11 +34,11 @@ export default function KeyDetailPage() {
   if (error || !key) {
     return (
       <>
-        <Header title="Key Not Found" />
+        <Header title="Key Details" description={keyId} />
         <PageContainer>
           <div className="flex flex-col items-center justify-center py-12">
             <p className="text-muted-foreground mb-4">
-              {error || "Key not found"}
+              Can&apos;t show the key: {error}
             </p>
             <Link href="/keys">
               <Button variant="ghost">

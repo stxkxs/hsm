@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Plus, RefreshCw, MoreHorizontal, Trash2, Eye } from "lucide-react";
 import { Header } from "@/components/layout/header";
 import { PageContainer } from "@/components/layout/page-container";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -40,6 +41,7 @@ import type { Namespace } from "@/lib/types";
 export default function NamespacesPage() {
   const [namespaces, setNamespaces] = useState<Namespace[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string>();
   const [createOpen, setCreateOpen] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const { user } = useAuth();
@@ -53,6 +55,7 @@ export default function NamespacesPage() {
       if (response.data) {
         setNamespaces(response.data);
       }
+      setLoadError(response.error?.message);
     } catch (err) {
       console.error("Failed to fetch namespaces:", err);
     } finally {
@@ -137,6 +140,10 @@ export default function NamespacesPage() {
               <div className="py-8 text-center">
                 <div className="inline-block h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
               </div>
+            ) : loadError ? (
+              <Alert variant="destructive">
+                <AlertDescription>Can&apos;t show the namespaces: {loadError}</AlertDescription>
+              </Alert>
             ) : (
               <Table>
                 <TableHeader>

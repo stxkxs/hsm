@@ -1,6 +1,5 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import {
   Select,
   SelectContent,
@@ -9,9 +8,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Label } from "@/components/ui/label";
-import { hsmApi } from "@/lib/api";
+import { useKeys } from "@/hooks/use-keys";
 import { algorithmDisplayName, truncateMiddle } from "@/lib/utils";
-import type { Key } from "@/lib/types";
 
 interface KeySelectorProps {
   value: string;
@@ -29,38 +27,13 @@ export function KeySelector({
   filterType = "all",
   label = "Select Key",
 }: KeySelectorProps) {
-  const [keys, setKeys] = useState<Key[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-
-  useEffect(() => {
-    const fetchKeys = async () => {
-      setIsLoading(true);
-      try {
-        const response = await hsmApi.listKeys();
-        if (response.data) {
-          let filteredKeys = response.data.keys.filter((k) => k.active);
-
-          if (filterType === "signing") {
-            filteredKeys = filteredKeys.filter((k) =>
-              signingAlgorithms.includes(k.algorithm)
-            );
-          } else if (filterType === "encryption") {
-            filteredKeys = filteredKeys.filter((k) =>
-              encryptionAlgorithms.includes(k.algorithm)
-            );
-          }
-
-          setKeys(filteredKeys);
-        }
-      } catch (error) {
-        console.error("Failed to fetch keys:", error);
-      } finally {
-        setIsLoading(false);
-      }
-    };
-
-    fetchKeys();
-  }, [filterType]);
+  const { keys: allKeys, isLoading, error } = useKeys();
+  const keys = allKeys.filter(
+    (key) =>
+      key.active &&
+      (filterType !== "signing" || signingAlgorithms.includes(key.algorithm)) &&
+      (filterType !== "encryption" || encryptionAlgorithms.includes(key.algorithm))
+  );
 
   return (
     <div className="space-y-2">
@@ -70,7 +43,9 @@ export function KeySelector({
           <SelectValue placeholder={isLoading ? "Loading keys..." : "Select a key"} />
         </SelectTrigger>
         <SelectContent>
-          {keys.length === 0 ? (
+          {error ? (
+            <div className="p-2 text-sm text-destructive">Can&apos;t show the keys: {error}</div>
+          ) : keys.length === 0 ? (
             <div className="p-2 text-sm text-muted-foreground">
               No {filterType !== "all" ? filterType : ""} keys available
             </div>
