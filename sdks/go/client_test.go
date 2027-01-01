@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -157,6 +158,40 @@ func TestHalfOpenCircuitClosesOnErrorAnswers(t *testing.T) {
 	breaker.recordStatus(404)
 	breaker.recordStatus(404)
 	assert.Equal(t, "closed", breaker.State())
+}
+
+func TestAuditLogFiltersHaveTheNamesThatTheServerKnows(t *testing.T) {
+	var sent *url.URL
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent = r.URL
+		_, _ = w.Write([]byte(`{"entries":[],"total":0}`))
+	}))
+	defer server.Close()
+	client := NewClient(ClientConfig{BaseURL: server.URL})
+
+	start := time.Date(2026, 1, 1, 0, 0, 0, 123456789, time.UTC)
+	end := time.Date(2026, 2, 1, 0, 0, 0, 0, time.FixedZone("", 3600))
+	_, err := client.GetAuditLog(context.Background(), &AuditLogOptions{
+		Namespace: "ns",
+		StartTime: &start,
+		EndTime:   &end,
+		UserID:    "svc/a&b",
+		Operation: "sign",
+		Limit:     10,
+		Cursor:    "42",
+	})
+
+	assert.NoError(t, err)
+	assert.Equal(t, "/audit", sent.Path)
+	assert.Equal(t, url.Values{
+		"namespace": {"ns"},
+		"start":     {"2026-01-01T00:00:00.123456789Z"},
+		"end":       {"2026-02-01T00:00:00+01:00"},
+		"actor":     {"svc/a&b"},
+		"operation": {"sign"},
+		"limit":     {"10"},
+		"cursor":    {"42"},
+	}, sent.Query())
 }
 
 func TestOperationCount(t *testing.T) {

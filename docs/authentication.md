@@ -438,7 +438,7 @@ All auth endpoints are rate-limited by default:
 All authentication events are logged:
 
 ```bash
-GET /audit/events?type=auth&user_id=user-123
+GET /audit?event_type=authentication&actor=user-123
 ```
 
 Events include:

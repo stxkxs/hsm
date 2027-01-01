@@ -12,7 +12,7 @@ use crate::types::{
     SignResponse, UserInfo, VerifyRequest, VerifyResponse, WebhookCreateRequest, WebhookResponse,
 };
 use axum::{
-    extract::{Path, Query, State},
+    extract::{rejection::QueryRejection, Path, Query, State},
     http::StatusCode,
     Extension, Json,
 };
@@ -23,6 +23,7 @@ use hsm_crypto_engine::asymmetric::{ecdsa, ed25519, rsa};
 use hsm_key_manager::{
     Error as KeyManagerError, KeyFilter, KeyId, KeySpec, KeyState, KeyType, KeyUsagePolicy,
 };
+use hsm_time::Timestamp;
 use hsm_webhooks::delivery::WebhookDeliverer;
 use hsm_webhooks::{
     EventFilter, Webhook, WebhookConfig, WebhookEvent, WebhookEventType, WebhookSigner,
@@ -1175,25 +1176,31 @@ pub async fn decrypt_data(
 // ============================================================================
 
 /// Query parameters for audit log
+///
+/// An unknown parameter is an error. If the server ignored it, the client would get entries
+/// that it didn't ask for.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditLogQuery {
     /// Namespace to read; the caller's own if absent
     pub namespace: Option<String>,
-    /// Start time filter (RFC 3339)
-    pub start: Option<String>,
-    /// End time filter (RFC 3339)
-    pub end: Option<String>,
+    /// Only entries from this time on
+    pub start: Option<Timestamp>,
+    /// Only entries up to this time
+    pub end: Option<Timestamp>,
     /// Event type filter
     pub event_type: Option<String>,
     /// Actor filter
     pub actor: Option<String>,
+    /// Operation filter
+    pub operation: Option<String>,
     /// Which entries come first, and so which are left out if more than `limit` match
     #[serde(default)]
     pub order: AuditLogOrder,
     /// Maximum results per page
     pub limit: Option<u32>,
-    /// Pagination cursor
-    pub cursor: Option<String>,
+    /// The `next_cursor` of the page before, which is the ID of its last entry
+    pub cursor: Option<u64>,
 }
 
 /// The order of audit log entries
@@ -1218,18 +1225,19 @@ pub enum AuditLogOrder {
 pub async fn get_audit_log(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
-    Query(query): Query<AuditLogQuery>,
+    query: std::result::Result<Query<AuditLogQuery>, QueryRejection>,
 ) -> Result<Json<AuditLogResponse>> {
+    // Authorization: only Auditor/Admin may read the audit trail, and only the
+    // part that belongs to their namespace.
+    require_rbac(&state, &identity, Permission::ViewAuditLogs)?;
+    let Query(query) = query.map_err(|error| ApiError::BadRequest(error.body_text()))?;
+    let namespace = resolve_namespace(&state, &identity, query.namespace.as_deref())?;
+
     tracing::info!(
         client = %identity.common_name,
         event_type = ?query.event_type,
         "Fetching audit log"
     );
-
-    // Authorization: only Auditor/Admin may read the audit trail, and only the
-    // part that belongs to their namespace.
-    require_rbac(&state, &identity, Permission::ViewAuditLogs)?;
-    let namespace = resolve_namespace(&state, &identity, query.namespace.as_deref())?;
 
     // Without an attached logger there is nothing to read.
     let Some(audit) = state.audit.as_ref() else {
@@ -1240,12 +1248,8 @@ pub async fn get_audit_log(
         }));
     };
 
-    // A time that is not valid RFC 3339 does not limit the result.
-    let parse = |time: &Option<String>| time.as_ref()?.parse::<hsm_time::Timestamp>().ok();
-    let (start, end) = (parse(&query.start), parse(&query.end));
-
     let limit = query.limit.unwrap_or(100) as usize;
-    let matches = |event: &hsm_audit::AuditEvent| {
+    let matches = |event: &AuditEvent| {
         event.namespace == namespace
             && query
                 .event_type
@@ -1255,19 +1259,36 @@ pub async fn get_audit_log(
                 .actor
                 .as_ref()
                 .is_none_or(|actor| event.client_id == *actor)
-            && start.is_none_or(|start| event.timestamp >= start)
-            && end.is_none_or(|end| event.timestamp <= end)
+            && query
+                .operation
+                .as_ref()
+                .is_none_or(|operation| event.operation == *operation)
+            && query.start.is_none_or(|start| event.timestamp >= start)
+            && query.end.is_none_or(|end| event.timestamp <= end)
     };
-    let (events, total) = match query.order {
-        AuditLogOrder::Asc => audit.find_events(limit, matches),
-        AuditLogOrder::Desc => audit.find_newest_events(limit, matches),
+    let follows = |event: &AuditEvent| {
+        query.cursor.is_none_or(|last| match query.order {
+            AuditLogOrder::Asc => event.sequence > last,
+            AuditLogOrder::Desc => event.sequence < last,
+        }) && matches(event)
     };
-    let entries = events.into_iter().map(audit_event_to_entry).collect();
+    let (events, left) = match query.order {
+        AuditLogOrder::Asc => audit.find_events(limit, follows),
+        AuditLogOrder::Desc => audit.find_newest_events(limit, follows),
+    };
+    let next_cursor = events
+        .last()
+        .filter(|_| events.len() < left)
+        .map(|last| last.sequence.to_string());
+    let total = match query.cursor {
+        None => left,
+        Some(_) => audit.find_events(0, matches).1,
+    };
 
     Ok(Json(AuditLogResponse {
-        entries,
+        entries: events.into_iter().map(audit_event_to_entry).collect(),
         total: total as u64,
-        next_cursor: None,
+        next_cursor,
     }))
 }
 

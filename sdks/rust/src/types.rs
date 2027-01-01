@@ -298,15 +298,21 @@ pub struct AuditLogResponse {
     pub next_cursor: Option<String>,
 }
 
-/// Audit log options.
+/// Audit log options. Without a filter, all entries match.
 #[derive(Debug, Clone, Default)]
 pub struct AuditLogOptions {
     pub namespace: Option<String>,
+    /// Only entries from this time on (RFC 3339).
     pub start_time: Option<String>,
+    /// Only entries up to this time (RFC 3339).
     pub end_time: Option<String>,
+    /// Only entries with this `actor`.
     pub user_id: Option<String>,
+    /// Only entries with this `action`.
     pub operation: Option<String>,
+    /// Maximum number of entries per page.
     pub limit: Option<u32>,
+    /// The `next_cursor` of the page before.
     pub cursor: Option<String>,
 }
 

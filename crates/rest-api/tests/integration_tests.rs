@@ -2007,14 +2007,131 @@ async fn test_audit_log_can_begin_with_the_newest_entries() {
     assert_eq!(ids("&limit=2&order=asc").await, all[..2]);
     assert_eq!(ids("&limit=2&order=desc").await, [all[2], all[1]]);
     assert!(ids("&limit=0&order=desc").await.is_empty());
+}
 
-    let unknown_order = Request::builder()
-        .uri("/audit?order=newest")
-        .header(header::AUTHORIZATION, format!("Bearer {admin}"))
-        .body(Body::empty())
-        .unwrap();
-    let response = create_router(state).oneshot(unknown_order).await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+/// Sign with the key, and return the entry about it.
+async fn sign_and_find_entry(state: &AppState, token: &str, key: &str) -> serde_json::Value {
+    let (sign, data) = (format!("/keys/{key}/sign"), "c2lnbmVk");
+    let data = serde_json::json!({ "data": data });
+    let (status, _) = call(state, token, Method::POST, &sign, data).await;
+    assert_eq!(status, StatusCode::OK);
+    let auditor = create_test_session(state, "auditor", vec![Role::Auditor]);
+    let uri = "/audit?event_type=sign&order=desc&limit=1";
+    let nothing = serde_json::Value::Null;
+    let (_, mut log) = call(state, &auditor, Method::GET, uri, nothing).await;
+    log["entries"][0].take()
+}
+
+/// Every filter leaves out the entries that don't match, also together with others.
+#[tokio::test]
+async fn test_audit_log_returns_only_the_entries_that_match() {
+    let (state, _logger, _dir) = test_app_state_with_audit();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let service = create_test_session(&state, "service", vec![Role::Operator]);
+    let key = generate_key_for(&state, &admin, "SIGN").await;
+    let mut signed = Vec::new();
+    for token in [&admin, &service, &service] {
+        signed.push(sign_and_find_entry(&state, token, &key).await);
+    }
+    let second = signed[1]["timestamp"].as_str().unwrap();
+    let second = second.replace('+', "%2B");
+
+    for (query, expected) in [
+        ("operation=sign".to_string(), &signed[..]),
+        ("operation=sign&actor=service".to_string(), &signed[1..]),
+        ("operation=sig".to_string(), &[]),
+        (format!("operation=sign&start={second}"), &signed[1..]),
+        (format!("operation=sign&end={second}"), &signed[..2]),
+        (format!("start={second}&end={second}"), &signed[1..2]),
+        (
+            format!("namespace=default&start={second}&actor=service&operation=sign&limit=1"),
+            &signed[1..2],
+        ),
+    ] {
+        let uri = format!("/audit?{query}");
+        let nothing = serde_json::Value::Null;
+        let (status, log) = call(&state, &admin, Method::GET, &uri, nothing).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {log}");
+        assert_eq!(log["entries"], serde_json::json!(expected), "{query}");
+    }
+}
+
+/// The pages have every entry once, also if there is a new entry in the meantime.
+#[tokio::test]
+async fn test_audit_log_has_pages() {
+    let (state, _logger, _dir) = test_app_state_with_audit();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let key = generate_key_for(&state, &admin, "SIGN").await;
+    let sign = async || sign_and_find_entry(&state, &admin, &key).await["id"].take();
+    let page = async |query: &str, cursor: &serde_json::Value| {
+        let cursor = cursor.as_str().map(|cursor| format!("&cursor={cursor}"));
+        let cursor = cursor.unwrap_or_default();
+        let uri = format!("/audit?operation=sign&{query}{cursor}");
+        let nothing = serde_json::Value::Null;
+        let (status, mut log) = call(&state, &admin, Method::GET, &uri, nothing).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {log}");
+        let entries = log["entries"].as_array().unwrap().iter();
+        let ids: Vec<_> = entries.map(|entry| entry["id"].clone()).collect();
+        (ids, log["next_cursor"].take(), log["total"].take())
+    };
+    let first = serde_json::Value::Null;
+    let mut ids = vec![sign().await, sign().await, sign().await, sign().await];
+
+    // With the oldest first, the new entry is on the last page.
+    let (page_1, next, _) = page("limit=2", &first).await;
+    ids.push(sign().await);
+    let (page_2, next, total) = page("limit=2", &next).await;
+    let (page_3, next, _) = page("limit=2", &next).await;
+    assert_eq!([page_1, page_2, page_3].concat(), ids);
+    assert!(next.is_null(), "{next}");
+    assert_eq!(total, 5);
+
+    // With the newest first, it would be before the first page.
+    let (page_1, next, _) = page("limit=2&order=desc", &first).await;
+    sign().await;
+    let (page_2, next, total) = page("limit=2&order=desc", &next).await;
+    let (page_3, next, _) = page("limit=2&order=desc", &next).await;
+    ids.reverse();
+    assert_eq!([page_1, page_2, page_3].concat(), ids);
+    assert!(next.is_null(), "{next}");
+    assert_eq!(total, 6);
+
+    // Nothing comes after a page that ends with the last entry.
+    let (entries, next, _) = page("limit=6", &first).await;
+    assert!(entries.len() == 6 && next.is_null(), "{entries:?} {next}");
+}
+
+/// Who asks for something that the server doesn't know gets an error, not all entries.
+#[tokio::test]
+async fn test_audit_log_refuses_a_query_that_it_does_not_understand() {
+    let (state, _logger, _dir) = test_app_state_with_audit();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let user = create_test_session(&state, "user", vec![Role::User]);
+    generate_key_for(&state, &admin, "SIGN").await;
+
+    for (parameter, value) in [
+        ("start", "yesterday"),
+        ("start", "2026-12-31"),
+        ("end", "2026-12-31T00:00:00"),
+        ("end", ""),
+        ("order", "newest"),
+        ("limit", "many"),
+        ("cursor", "first"),
+        ("cursor", "-1"),
+        ("start_time", "2026-12-31T00:00:00Z"),
+        ("user", "admin"),
+    ] {
+        let uri = format!("/audit?{parameter}={value}");
+        let nothing = serde_json::Value::Null;
+        let (status, answer) = call(&state, &admin, Method::GET, &uri, nothing.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {answer}");
+        assert_eq!(answer["error"], "BAD_REQUEST", "{uri}: {answer}");
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.contains(parameter), "{uri}: {answer}");
+
+        let (status, _) = call(&state, &user, Method::GET, &uri, nothing).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
 }
 
 /// (c continued) A failing audit write must fail the operation (fail-closed).
