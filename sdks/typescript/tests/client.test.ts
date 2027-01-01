@@ -131,6 +131,56 @@ describe('HsmClient', () => {
     });
   });
 
+  describe('audit log', () => {
+    it('should send the filters with the names that the server knows', async () => {
+      let sent = new URL('https://none.example.com');
+      vi.stubGlobal('fetch', async (url: string) => {
+        sent = new URL(url);
+        return Response.json({ entries: [], total: 0 });
+      });
+
+      await client.getAuditLog({
+        namespace: 'ns',
+        start_time: new Date('2026-01-01T00:00:00.5Z'),
+        end_time: '2026-02-01T00:00:00Z',
+        user_id: 'svc/a&b',
+        operation: 'sign',
+        limit: 10,
+        cursor: '42',
+      });
+
+      expect(sent.pathname).toBe('/audit');
+      expect(Object.fromEntries(sent.searchParams)).toEqual({
+        namespace: 'ns',
+        start: '2026-01-01T00:00:00.500Z',
+        end: '2026-02-01T00:00:00Z',
+        actor: 'svc/a&b',
+        operation: 'sign',
+        limit: '10',
+        cursor: '42',
+      });
+    });
+
+    it('should stream all pages, with the filters on each', async () => {
+      const queries: string[] = [];
+      vi.stubGlobal('fetch', async (url: string) => {
+        const { search } = new URL(url);
+        queries.push(search);
+        return Response.json(
+          search.includes('cursor')
+            ? { entries: [{ id: '2' }], total: 2 }
+            : { entries: [{ id: '1' }], total: 2, next_cursor: '1' }
+        );
+      });
+
+      const ids: string[] = [];
+      for await (const entry of client.streamAuditLog({ user_id: 'svc' })) ids.push(entry.id);
+
+      expect(ids).toEqual(['1', '2']);
+      expect(queries).toEqual(['?actor=svc', '?actor=svc&cursor=1']);
+    });
+  });
+
   describe('operation count', () => {
     it('should start at zero', () => {
       expect(client.getOperationCount()).toBe(0);

@@ -267,10 +267,10 @@ pub struct AuditLogResponse {
     /// Audit entries
     pub entries: Vec<AuditEntry>,
 
-    /// Total count
+    /// How many entries match, on all pages
     pub total: u64,
 
-    /// Next page cursor
+    /// Cursor of the next page. The last page has none
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }

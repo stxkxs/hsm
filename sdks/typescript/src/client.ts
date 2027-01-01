@@ -317,14 +317,14 @@ export class HsmClient implements KeyManagerClient {
     if (options?.start_time) {
       const time =
         options.start_time instanceof Date ? options.start_time.toISOString() : options.start_time;
-      params.set('start_time', time);
+      params.set('start', time);
     }
     if (options?.end_time) {
       const time =
         options.end_time instanceof Date ? options.end_time.toISOString() : options.end_time;
-      params.set('end_time', time);
+      params.set('end', time);
     }
-    if (options?.user_id) params.set('user_id', options.user_id);
+    if (options?.user_id) params.set('actor', options.user_id);
     if (options?.operation) params.set('operation', options.operation);
     if (options?.limit) params.set('limit', options.limit.toString());
     if (options?.cursor) params.set('cursor', options.cursor);
@@ -333,7 +333,10 @@ export class HsmClient implements KeyManagerClient {
     return this.get(`/audit${query ? `?${query}` : ''}`);
   }
 
-  /** Stream audit log entries with automatic pagination */
+  /**
+   * Yield all audit log entries that match, beginning with the oldest. `limit` is the size of
+   * a page here, not of the result.
+   */
   async *streamAuditLog(
     options?: Omit<AuditLogOptions, 'cursor'>
   ): AsyncGenerator<import('./types').AuditEntry> {

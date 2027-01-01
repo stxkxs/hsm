@@ -246,21 +246,21 @@ export interface AuditLogResponse {
   next_cursor?: string;
 }
 
-/** Audit log query options */
+/** Audit log query options. Without a filter, all entries match */
 export interface AuditLogOptions {
   /** Namespace filter */
   namespace?: string;
-  /** Start time (RFC 3339 or Date) */
+  /** Only entries from this time on (RFC 3339 or Date) */
   start_time?: string | Date;
-  /** End time (RFC 3339 or Date) */
+  /** Only entries up to this time (RFC 3339 or Date) */
   end_time?: string | Date;
-  /** User ID filter */
+  /** Only entries with this `actor` */
   user_id?: string;
-  /** Operation filter */
+  /** Only entries with this `action` */
   operation?: string;
   /** Maximum results per page */
   limit?: number;
-  /** Pagination cursor */
+  /** The `next_cursor` of the page before */
   cursor?: string;
 }
 

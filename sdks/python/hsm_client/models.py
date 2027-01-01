@@ -4,11 +4,10 @@ HSM Client Models
 Pydantic models for request and response types.
 """
 
-from datetime import datetime
 from enum import Enum
 from typing import Annotated, Any
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 # ============================================================================
 # Key Management Types
@@ -276,15 +275,19 @@ class AuditLogResponse(BaseModel):
 
 
 class AuditLogOptions(BaseModel):
-    """Audit log query options."""
+    """Audit log query options. Without a filter, all entries match."""
 
     namespace: str | None = None
-    start_time: str | datetime | None = None
-    end_time: str | datetime | None = None
-    user_id: str | None = None
-    operation: str | None = None
-    limit: int | None = None
-    cursor: str | None = None
+    start_time: str | AwareDatetime | None = Field(
+        default=None, description="Only entries from this time on (RFC 3339 if it is a string)"
+    )
+    end_time: str | AwareDatetime | None = Field(
+        default=None, description="Only entries up to this time (RFC 3339 if it is a string)"
+    )
+    user_id: str | None = Field(default=None, description="Only entries with this actor")
+    operation: str | None = Field(default=None, description="Only entries with this action")
+    limit: int | None = Field(default=None, description="Maximum number of entries per page")
+    cursor: str | None = Field(default=None, description="The next_cursor of the page before")
 
 
 # ============================================================================

@@ -172,7 +172,7 @@ All SDKs support:
 | Encryption | not available: the rest api answers `encrypt` and `decrypt` with 501 |
 | Hashing | sha-256, sha-384, sha-512, sha3 |
 | Batch Operations | sign/verify/encrypt multiple items in one request |
-| Streaming | stream audit logs in real-time |
+| Audit Log | read entries page by page, filtered by time, user and operation |
 | Session Management | automatic token refresh, session scoping |
 | Retry Logic | exponential backoff with jitter |
 

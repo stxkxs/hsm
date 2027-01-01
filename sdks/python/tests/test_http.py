@@ -6,9 +6,11 @@ actually puts on the wire, and the way it interprets responses, are both covered
 """
 
 import json
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
+import pydantic
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -558,23 +560,40 @@ class TestAuditLog:
         assert options.cursor is None
         assert options.namespace == "ns"
 
-    async def test_datetime_bounds_are_isoformatted(self, httpx_mock: HTTPXMock) -> None:
-        from datetime import datetime, timezone
-
+    async def test_filters_have_the_names_that_the_server_knows(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
         httpx_mock.add_response(json={"entries": [], "total": 0, "next_cursor": None})
         async with client() as c:
             await c.get_audit_log(
                 AuditLogOptions(
+                    namespace="ns",
                     start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
                     end_time="2026-02-01T00:00:00Z",
+                    user_id="svc/a&b",
+                    operation="sign",
+                    limit=10,
+                    cursor="42",
                 )
             )
 
         req = httpx_mock.get_request()
         assert req is not None
-        params = dict(req.url.params)
-        assert params["start_time"] == "2026-01-01T00:00:00+00:00"
-        assert params["end_time"] == "2026-02-01T00:00:00Z"
+        assert dict(req.url.params) == {
+            "namespace": "ns",
+            "start": "2026-01-01T00:00:00+00:00",
+            "end": "2026-02-01T00:00:00Z",
+            "actor": "svc/a&b",
+            "operation": "sign",
+            "limit": "10",
+            "cursor": "42",
+        }
+
+    def test_a_datetime_needs_a_timezone(self) -> None:
+        with pytest.raises(pydantic.ValidationError, match="timezone"):
+            AuditLogOptions(start_time=datetime(2026, 1, 1))
+        with pytest.raises(pydantic.ValidationError, match="timezone"):
+            AuditLogOptions(end_time=datetime(2026, 1, 1))
 
 
 class TestHealth:

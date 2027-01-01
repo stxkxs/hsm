@@ -37,6 +37,20 @@ When `audit.log` reaches 100 MB, which is about 260,000 entries, the server rena
 
 `GET /audit` searches the latest 100,000 entries and returns those of the client's own namespace: the 100 oldest, or as many as `limit` says. With `order=desc`, it returns the newest instead, and the newest of them first. Older entries, and the entries of all namespaces together, are only in the files.
 
+With these parameters, it returns only the entries that match all of them:
+
+| Parameter | Entries |
+|---|---|
+| `start` | From this time on, for example `2026-12-31T08:00:00Z` |
+| `end` | Up to this time |
+| `actor` | Of the client with exactly this name. The files call it `client_id` |
+| `operation` | With this operation. The answer calls it `action` |
+| `event_type` | Of this type |
+
+`total` says how many entries match. If the answer doesn't have all of them, its `next_cursor` leads to the next page: send the same request again, with this value as `cursor`.
+
+The server refuses a parameter that it doesn't know, and a value that it can't read. Otherwise, the client would get entries that it didn't ask for.
+
 ## Sign-ins and refused requests
 
 The log also says who used the server, and whom it refused:

@@ -155,13 +155,24 @@ Each entry of `resp.results` is either the success model (`SignResponse`) or a
 ## Audit log
 
 ```python
+from datetime import datetime, timedelta, timezone
+
 from hsm_client import AuditLogOptions
 
 page = await client.get_audit_log(AuditLogOptions(namespace="my-app", limit=100))
 
-async for entry in client.stream_audit_log(AuditLogOptions(namespace="my-app")):
-    print(entry.timestamp, entry.action, entry.result)
+# Every signature of one client in the last day
+options = AuditLogOptions(
+    start_time=datetime.now(timezone.utc) - timedelta(days=1),
+    user_id="payment-service",
+    operation="sign",
+)
+async for entry in client.stream_audit_log(options):
+    print(entry.timestamp, entry.resource, entry.result)
 ```
+
+Both begin with the oldest entry. `get_audit_log` returns one page, and its `next_cursor` is the
+`cursor` of the next one. `stream_audit_log` gets all pages.
 
 ## Health
 

@@ -487,16 +487,16 @@ class HsmClient:
                     if isinstance(options.start_time, datetime)
                     else options.start_time
                 )
-                params["start_time"] = time
+                params["start"] = time
             if options.end_time:
                 time = (
                     options.end_time.isoformat()
                     if isinstance(options.end_time, datetime)
                     else options.end_time
                 )
-                params["end_time"] = time
+                params["end"] = time
             if options.user_id:
-                params["user_id"] = options.user_id
+                params["actor"] = options.user_id
             if options.operation:
                 params["operation"] = options.operation
             if options.limit:
@@ -511,7 +511,10 @@ class HsmClient:
     async def stream_audit_log(
         self, options: AuditLogOptions | None = None
     ) -> AsyncIterator[AuditEntry]:
-        """Stream audit log entries with automatic pagination."""
+        """Yield all audit log entries that match, beginning with the oldest.
+
+        ``limit`` is the size of a page here, not of the result.
+        """
         base = options or AuditLogOptions()
         cursor: str | None = base.cursor
         while True:

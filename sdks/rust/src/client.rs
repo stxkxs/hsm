@@ -637,7 +637,7 @@ impl HsmClient {
         .await
     }
 
-    /// Get audit log entries.
+    /// Get one page of audit log entries, beginning with the oldest.
     pub async fn get_audit_log(
         &self,
         options: Option<AuditLogOptions>,
@@ -690,13 +690,13 @@ fn audit_log_path(options: Option<&AuditLogOptions>) -> String {
         params.push(format!("namespace={}", urlencoding::encode(ns)));
     }
     if let Some(start) = &opts.start_time {
-        params.push(format!("start_time={}", urlencoding::encode(start)));
+        params.push(format!("start={}", urlencoding::encode(start)));
     }
     if let Some(end) = &opts.end_time {
-        params.push(format!("end_time={}", urlencoding::encode(end)));
+        params.push(format!("end={}", urlencoding::encode(end)));
     }
     if let Some(user) = &opts.user_id {
-        params.push(format!("user_id={}", urlencoding::encode(user)));
+        params.push(format!("actor={}", urlencoding::encode(user)));
     }
     if let Some(op) = &opts.operation {
         params.push(format!("operation={}", urlencoding::encode(op)));
@@ -846,9 +846,9 @@ mod tests {
                 cursor: Some("c=1".into()),
             })),
             "/audit?namespace=prod\
-             &start_time=2026-07-31T00%3A00%3A00Z\
-             &end_time=2026-07-31T23%3A59%3A59Z\
-             &user_id=svc%2Fa%26b\
+             &start=2026-07-31T00%3A00%3A00Z\
+             &end=2026-07-31T23%3A59%3A59Z\
+             &actor=svc%2Fa%26b\
              &operation=sign%20key\
              &limit=100\
              &cursor=c%3D1"

@@ -186,15 +186,15 @@ type AuditLogResponse struct {
 	NextCursor string       `json:"next_cursor,omitempty"`
 }
 
-// AuditLogOptions represents options for querying audit logs.
+// AuditLogOptions represents options for querying audit logs. Without a filter, all entries match.
 type AuditLogOptions struct {
 	Namespace string
-	StartTime *time.Time
-	EndTime   *time.Time
-	UserID    string
-	Operation string
-	Limit     int
-	Cursor    string
+	StartTime *time.Time // Only entries from this time on
+	EndTime   *time.Time // Only entries up to this time
+	UserID    string     // Only entries with this Actor
+	Operation string     // Only entries with this Action
+	Limit     int        // Maximum number of entries per page
+	Cursor    string     // The NextCursor of the page before
 }
 
 // HealthResponse represents the health check response.

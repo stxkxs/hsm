@@ -574,7 +574,7 @@ func (c *Client) Decrypt(ctx context.Context, keyID string, ciphertext, nonce, t
 	return &resp, nil
 }
 
-// GetAuditLog gets audit log entries.
+// GetAuditLog gets one page of audit log entries, beginning with the oldest.
 func (c *Client) GetAuditLog(ctx context.Context, opts *AuditLogOptions) (*AuditLogResponse, error) {
 	path := "/audit"
 	if opts != nil {
@@ -583,13 +583,13 @@ func (c *Client) GetAuditLog(ctx context.Context, opts *AuditLogOptions) (*Audit
 			params.Set("namespace", opts.Namespace)
 		}
 		if opts.StartTime != nil {
-			params.Set("start_time", opts.StartTime.Format(time.RFC3339))
+			params.Set("start", opts.StartTime.Format(time.RFC3339Nano))
 		}
 		if opts.EndTime != nil {
-			params.Set("end_time", opts.EndTime.Format(time.RFC3339))
+			params.Set("end", opts.EndTime.Format(time.RFC3339Nano))
 		}
 		if opts.UserID != "" {
-			params.Set("user_id", opts.UserID)
+			params.Set("actor", opts.UserID)
 		}
 		if opts.Operation != "" {
 			params.Set("operation", opts.Operation)
