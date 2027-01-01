@@ -1,7 +1,10 @@
 // Package hsm provides a Go SDK for interacting with the HSM (Hardware Security Module) server.
 package hsm
 
-import "time"
+import (
+	"crypto/tls"
+	"time"
+)
 
 // KeyAlgorithm represents supported key algorithms.
 type KeyAlgorithm string
@@ -221,9 +224,12 @@ type ClientConfig struct {
 	BaseURL      string
 	SessionID    string
 	SessionToken string
-	Timeout      time.Duration
-	Headers      map[string]string
-	Retry        *RetryConfig
+	// TLS has the settings for TLS connections, for example from LoadTLSConfig.
+	// With a client certificate, the client signs in by itself.
+	TLS     *tls.Config
+	Timeout time.Duration
+	Headers map[string]string
+	Retry   *RetryConfig
 }
 
 // RetryConfig represents retry configuration.

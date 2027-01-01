@@ -1,6 +1,92 @@
 # Authentication
 
-HSM supports multiple authentication methods including social login, passwordless authentication, and account recovery.
+Clients sign in to the server with a certificate. The sections after that describe other methods: social login, passwordless authentication, and account recovery. The server doesn't offer these.
+
+## Client Certificates
+
+The server only accepts connections from clients with a certificate. With it, a client can sign in if it is in the list of clients.
+
+### The list of clients
+
+The list is a TOML file. It gives each client its namespace and its roles:
+
+```toml
+[[client]]
+common_name = "payment-service"
+namespace = "payments"
+roles = ["operator"]
+
+[[client]]
+common_name = "payment-auditor"
+namespace = "payments"
+roles = ["auditor"]
+```
+
+`common_name` is the Common Name (CN) in the subject of the client's certificate. It has to be exactly the same, with the same upper and lower case. The rest of the certificate gives no rights.
+
+`namespace` is the only namespace that the client can use. Its name has up to 255 letters, digits, `-` and `_`. It doesn't have to exist before.
+
+`roles` has one or more of these:
+
+| Role | May do |
+|---|---|
+| `admin` | Everything in its namespace. Only this role can delete keys and manage webhooks |
+| `operator` | Create, rotate and use keys, and see their metadata |
+| `user` | Use keys, and see their metadata |
+| `auditor` | See the metadata of keys, and the audit log |
+
+### Starting the server
+
+| Option | Environment variable | File |
+|---|---|---|
+| `--tls-cert` | `HSM_TLS_CERT` | Certificate of the server |
+| `--tls-key` | `HSM_TLS_KEY` | Its private key |
+| `--tls-ca` | `HSM_TLS_CA` | Certificate of the authority that issues the certificates of the clients |
+| `--clients-file` | `HSM_CLIENTS_FILE` | The list of clients |
+
+The server reads the list when it starts. To add, change or lock out a client, change the file and restart the server. This ends all sessions, and the clients sign in again. If the list has a mistake, the server says so and doesn't start.
+
+In Kubernetes, the list is in [`clients.toml`](../deploy/kubernetes/clients.toml). `kubectl apply -k deploy/kubernetes` makes a ConfigMap of it, and restarts the server if the list has changed.
+
+### Signing in
+
+The [SDKs](sdks.md#authentication) sign in by themselves. Without an SDK:
+
+```bash
+hsm() { curl -s --cacert ca.crt --cert client.crt --key client.key "$@"; }
+
+TOKEN=$(hsm -X POST https://hsm.example.com:8443/auth/login | jq -r .token)
+hsm -H "Authorization: Bearer $TOKEN" https://hsm.example.com:8443/keys
+```
+
+The answer to the sign-in says who the client is and how long the session lasts, in seconds:
+
+```json
+{
+  "token": "...",
+  "user": { "username": "payment-service", "roles": ["Operator"], "namespace": "payments" },
+  "expires_at": "2027-01-15T11:30:00.123456789+00:00",
+  "expires_in": 3600
+}
+```
+
+A session only works over connections with the same certificate. It ends
+
+- after one hour, or the number of seconds in `HSM_SESSION_TIMEOUT`,
+- when the certificate expires,
+- when the client signs out with `POST /auth/logout`, or
+- when the server restarts.
+
+A client can have 1,000 sessions at a time, for example one for each of its processes. If it signs in once more, the session that it hasn't used for the longest time ends.
+
+If the server refuses a sign-in, the client only learns that it failed. The [audit log](audit-log.md#sign-ins-and-refused-requests) has the reason.
+
+### What to look out for
+
+- Whoever gets a certificate with a name in the list is this client. So use an authority that issues certificates only for clients of the HSM.
+- The server doesn't know which certificates are revoked. If a private key is stolen, remove the client from the list and restart the server. Then give the client a certificate with a new name, and add this name to the list.
+- A proxy in front of the server has to pass TLS connections through. If it ends them, the server sees the certificate of the proxy, and everyone behind it is the same client.
+- The web console can't send a certificate yet. It only works with the development login, which release builds don't have.
 
 ## Social Login
 

@@ -1,46 +1,102 @@
-use hsm_auth::Role;
+//! Clients that authenticate with certificates of a real authority
 
-#[test]
-fn test_certificate_validator_basic() {
-    // This test requires actual certificates
-    // For now, we'll just ensure the structure compiles
+use hsm_auth::{AuthError, AuthService, ClientList, Role};
+use rcgen::{
+    BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType, IsCa, Issuer,
+    KeyPair,
+};
+use serde_json::json;
+
+fn params(subject: &[(DnType, &str)]) -> CertificateParams {
+    let mut names = DistinguishedName::new();
+    for (kind, value) in subject {
+        names.push(kind.clone(), *value);
+    }
+    let mut params = CertificateParams::default();
+    params.distinguished_name = names;
+    params
 }
 
-#[test]
-fn test_mtls_authenticator_role_extraction() {
-    // Test role extraction logic
-    let roles = extract_test_roles("admin-user", &None);
-    assert!(roles.contains(&Role::Admin));
-
-    let roles = extract_test_roles("operator-service", &None);
-    assert!(roles.contains(&Role::Operator));
-
-    let roles = extract_test_roles("regular-user", &None);
-    assert!(roles.contains(&Role::User));
-
-    let roles = extract_test_roles("auditor-bot", &None);
-    assert!(roles.contains(&Role::Auditor));
+struct Authority {
+    params: CertificateParams,
+    key: KeyPair,
 }
 
-// Helper function that mirrors the logic in MtlsAuthenticator
-fn extract_test_roles(common_name: &str, organization: &Option<String>) -> Vec<Role> {
-    let mut roles = Vec::new();
-
-    if common_name.contains("admin") {
-        roles.push(Role::Admin);
-    } else if common_name.contains("operator") {
-        roles.push(Role::Operator);
-    } else if common_name.contains("auditor") {
-        roles.push(Role::Auditor);
-    } else {
-        roles.push(Role::User);
+impl Authority {
+    fn new() -> Self {
+        let mut params = params(&[(DnType::CommonName, "Test CA")]);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        Self { params, key }
     }
 
-    if let Some(org) = organization {
-        if org.contains("admins") && !roles.contains(&Role::Admin) {
-            roles.push(Role::Admin);
-        }
+    /// A service that trusts this authority and has these clients
+    fn service(&self, clients: serde_json::Value) -> AuthService {
+        let authority = self.params.self_signed(&self.key).unwrap().pem();
+        let key = KeyPair::generate().unwrap();
+        let server = params(&[]).self_signed(&key).unwrap().pem();
+        let clients: ClientList = serde_json::from_value(json!({ "client": clients })).unwrap();
+        let (authority, server, key) =
+            (authority.as_bytes(), server.as_bytes(), key.serialize_pem());
+        AuthService::new(authority, server, key.as_bytes(), clients, 3600).unwrap()
     }
 
-    roles
+    fn issue(&self, params: &CertificateParams) -> Vec<u8> {
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        let key = KeyPair::generate().unwrap();
+        params.signed_by(&key, &issuer).unwrap().der().to_vec()
+    }
+}
+
+/// Whatever else is in a certificate, the rights of the client only come from the list.
+#[test]
+fn only_the_list_gives_rights() {
+    let authority = Authority::new();
+    let service = authority.service(json!([
+        { "common_name": "admin-service", "namespace": "production", "roles": ["user"] }
+    ]));
+    let mut params = params(&[
+        (DnType::CommonName, "admin-service"),
+        (DnType::OrganizationName, "admins"),
+        (DnType::OrganizationalUnitName, "staging"),
+    ]);
+    let roles = CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 99999, 1], b"admin".to_vec());
+    params.custom_extensions = vec![roles];
+
+    let certificate = authority.issue(&params);
+    let session = service.authenticate_and_create_session(&certificate);
+    let identity = session.unwrap().session.identity;
+    assert_eq!(identity.common_name, "admin-service");
+    assert_eq!(identity.namespace, "production");
+    assert_eq!(identity.roles, [Role::User]);
+
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "other-admin");
+    let certificate = authority.issue(&params);
+    let result = service.authenticator().authenticate(&certificate);
+    assert!(matches!(result, Err(AuthError::Unauthorized(_))));
+}
+
+/// The name of a client in the list is worthless if another authority confirms it.
+#[test]
+fn a_certificate_of_another_authority_is_refused() {
+    let authority = Authority::new();
+    let clients = json!([{ "common_name": "service-a", "namespace": "n", "roles": ["admin"] }]);
+    let authenticator = authority.service(clients).authenticator();
+    let params = params(&[(DnType::CommonName, "service-a")]);
+
+    assert!(authenticator
+        .authenticate(&authority.issue(&params))
+        .is_ok());
+    for certificate in [
+        Authority::new().issue(&params),
+        params
+            .self_signed(&KeyPair::generate().unwrap())
+            .unwrap()
+            .der()
+            .to_vec(),
+    ] {
+        assert!(authenticator.authenticate(&certificate).is_err());
+    }
 }

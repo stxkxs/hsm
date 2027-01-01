@@ -5,14 +5,17 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use hsm_client::{HsmClient, ClientConfig, KeyAlgorithm, KeyPurpose};
+//! use hsm_client::{ClientConfig, HsmClient, MtlsConfig};
+//! use std::fs::read;
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     // The certificate of the client, its private key, and the authority of the server
+//!     let ca = read("ca.crt")?;
+//!     let mtls = MtlsConfig::from_pem(&read("client.crt")?, &read("client.key")?, Some(&ca))?;
 //!     let client = HsmClient::new(ClientConfig {
-//!         base_url: "https://hsm.example.com".to_string(),
-//!         session_id: Some("session-id".to_string()),
-//!         session_token: Some("session-token".to_string()),
+//!         base_url: "https://hsm.example.com:8443".to_string(),
+//!         mtls: Some(mtls),
 //!         ..Default::default()
 //!     });
 //!
@@ -35,6 +38,7 @@
 mod client;
 mod crypto;
 mod error;
+mod mtls;
 mod types;
 
 pub use client::{
@@ -46,6 +50,7 @@ pub use crypto::{
     sha512, to_base64, to_hex,
 };
 pub use error::{HsmError, Result};
+pub use mtls::MtlsConfig;
 pub use types::{
     AuditEntry, AuditLogOptions, AuditLogResponse, BatchDecryptItem, BatchDecryptRequest,
     BatchDecryptResponse, BatchEncryptItem, BatchEncryptRequest, BatchEncryptResponse,

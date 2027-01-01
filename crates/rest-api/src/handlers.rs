@@ -3,7 +3,8 @@
 //! Handler functions for each REST endpoint.
 
 use crate::error::{ApiError, Result};
-use crate::middleware::{AppState, CurrentSession};
+use crate::middleware::{check_client_rate, AppState, CurrentSession};
+use crate::refusals::{log_failed_sign_in, origin};
 use crate::types::{
     AuditEntry, AuditLogResponse, ComponentStatus, CreateNamespaceRequest, DecryptRequest,
     DecryptResponse, DevLoginRequest, EncryptRequest, EncryptResponse, GenerateKeyRequest,
@@ -14,12 +15,12 @@ use crate::types::{
 };
 use axum::{
     extract::{rejection::QueryRejection, Path, Query, State},
-    http::StatusCode,
+    http::{request::Parts, StatusCode},
     Extension, Json,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use hsm_audit::{AuditEvent, AuditEventBuilder, EventType};
-use hsm_auth::{ClientIdentity, Permission};
+use hsm_auth::{ClientCertificate, ClientIdentity, Permission, SessionCreationResult};
 use hsm_crypto_engine::asymmetric::{ecdsa, ed25519, rsa};
 use hsm_key_manager::{
     Error as KeyManagerError, KeyFilter, KeyId, KeyMetadata, KeySpec, KeyState, KeyType,
@@ -359,6 +360,36 @@ fn to_key_state(state: KeyStateFilter) -> KeyState {
 // Authentication Endpoints
 // ============================================================================
 
+/// `POST /auth/login` — sign in with the client certificate of the connection.
+///
+/// The TLS handshake has already proven that the client has this certificate, so the request
+/// has no body. [`AppState::clients`] says what the client may do.
+pub async fn login(State(state): State<AppState>, parts: Parts) -> Result<Json<LoginResponse>> {
+    let certificate = parts.extensions.get::<ClientCertificate>().cloned();
+    let identity = match &certificate {
+        Some(certificate) => state
+            .clients
+            .identify(certificate)
+            .map_err(|e| e.to_string()),
+        None => Err("No client certificate".to_string()),
+    };
+    let identity = match identity {
+        Ok(identity) => identity,
+        Err(reason) => {
+            let name = certificate.and_then(|certificate| certificate.common_name);
+            let name = name.unwrap_or_default();
+            log_failed_sign_in(&state, "login", "", &name, &reason, &parts).await?;
+            return Err(ApiError::Unauthorized(reason));
+        }
+    };
+    check_client_rate(&state, &identity)?;
+
+    let response = begin_session(&state, identity, certificate, &parts).await?;
+    metrics::counter!("rest_api.auth.login").increment(1);
+
+    Ok(response)
+}
+
 /// Development login endpoint (for testing only)
 ///
 /// This endpoint is only available in development/debug builds.
@@ -376,15 +407,14 @@ fn to_key_state(state: KeyStateFilter) -> KeyState {
 #[cfg(debug_assertions)]
 pub async fn dev_login(
     State(state): State<AppState>,
-    parts: axum::http::request::Parts,
+    parts: Parts,
     Json(request): Json<DevLoginRequest>,
 ) -> Result<Json<LoginResponse>> {
     // Only allow "dev" password in development mode
     if request.password != "dev" {
         let reason = "Invalid credentials";
         let name = &request.username;
-        crate::refusals::log_failed_sign_in(&state, "login", "default", name, reason, &parts)
-            .await?;
+        log_failed_sign_in(&state, "login", "default", name, reason, &parts).await?;
         return Err(ApiError::Unauthorized(reason.to_string()));
     }
 
@@ -406,66 +436,73 @@ pub async fn dev_login(
         request.username.clone(),
         Some("Development".to_string()),
         "default".to_string(),
-        roles.clone(),
+        roles,
         format!("dev-{}", uuid::Uuid::new_v4()),
     );
 
-    // Without an entry in the audit log, there is no session.
-    audit_success(
-        &state,
-        EventType::Authentication,
-        "login",
-        &identity.namespace,
-        &identity.common_name,
-        None,
-    )
-    .await?;
-
-    // Create session
-    let session_result = state.sessions.create_session(identity);
-
-    // Calculate expiration (1 hour from now)
-    let expires_at = hsm_time::Timestamp::now() + hsm_time::Duration::hours(1);
-
-    // Format token as session_id:token
-    let token = format!(
-        "{}:{}",
-        session_result.session.id,
-        session_result.token.as_str()
-    );
-
-    let role_names: Vec<String> = roles.iter().map(|r| format!("{:?}", r)).collect();
-
-    let response = LoginResponse {
-        token,
-        user: UserInfo {
-            username: request.username,
-            roles: role_names,
-            namespace: "default".to_string(),
-        },
-        expires_at: expires_at.to_rfc3339(),
-    };
-
+    let response = begin_session(&state, identity, None, &parts).await?;
     metrics::counter!("rest_api.auth.dev_login").increment(1);
 
-    Ok(Json(response))
+    Ok(response)
+}
+
+/// Begin the session of a client that has proven who it is.
+///
+/// Without an entry in the audit log, there is no session.
+async fn begin_session(
+    state: &AppState,
+    identity: ClientIdentity,
+    certificate: Option<ClientCertificate>,
+    request: &Parts,
+) -> Result<Json<LoginResponse>> {
+    if let Some(audit) = &state.audit {
+        let entry = AuditEvent::builder()
+            .event_type(EventType::Authentication)
+            .operation("login")
+            .namespace(&identity.namespace)
+            .client_id(&identity.common_name)
+            .metadata(origin(request))
+            .success();
+        audit
+            .log(entry)
+            .await
+            .map_err(|e| ApiError::Internal(format!("audit write failed: {}", e)))?;
+    }
+
+    let SessionCreationResult { session, token } = match certificate {
+        Some(certificate) => state
+            .sessions
+            .create_session_for_certificate(identity, certificate),
+        None => state.sessions.create_session(identity),
+    };
+    let lifetime = session.expires_at - session.created_at;
+    Ok(Json(LoginResponse {
+        // Format token as session_id:token
+        token: format!("{}:{}", session.id, token.as_str()),
+        user: user_info(&session.identity),
+        expires_at: session.expires_at.to_rfc3339(),
+        expires_in: u64::try_from(lifetime.whole_seconds()).unwrap_or(0),
+    }))
+}
+
+fn user_info(identity: &ClientIdentity) -> UserInfo {
+    UserInfo {
+        username: identity.common_name.clone(),
+        roles: identity.roles.iter().map(|r| format!("{:?}", r)).collect(),
+        namespace: identity.namespace.clone(),
+    }
 }
 
 /// Get current user endpoint
 pub async fn me(
     State(_state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
+    Extension(session): Extension<CurrentSession>,
 ) -> Result<Json<MeResponse>> {
-    let role_names: Vec<String> = identity.roles.iter().map(|r| format!("{:?}", r)).collect();
-
     let response = MeResponse {
-        user: UserInfo {
-            username: identity.common_name.clone(),
-            roles: role_names,
-            namespace: identity.namespace.clone(),
-        },
-        session_id: identity.serial_number.clone(),
-        created_at: hsm_time::Timestamp::now().to_rfc3339(), // Would be stored in session
+        user: user_info(&identity),
+        session_id: session.id,
+        created_at: session.created_at.to_rfc3339(),
     };
 
     Ok(Json(response))
@@ -475,12 +512,12 @@ pub async fn me(
 pub async fn logout(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
-    Extension(CurrentSession(session)): Extension<CurrentSession>,
+    Extension(session): Extension<CurrentSession>,
 ) -> Result<StatusCode> {
     tracing::info!(client = %identity.common_name, "Logout");
 
     // The session ends even if the audit log can't be written.
-    if let Err(e) = state.sessions.delete_session(&session) {
+    if let Err(e) = state.sessions.delete_session(&session.id) {
         tracing::warn!(error = %e, client = %identity.common_name, "Another request has ended the session");
     }
     audit_success(
@@ -556,16 +593,16 @@ pub async fn generate_key(
     Extension(identity): Extension<ClientIdentity>,
     Json(request): Json<GenerateKeyRequest>,
 ) -> Result<(StatusCode, Json<GenerateKeyResponse>)> {
+    // Authorization: RBAC (layer 2) + namespace isolation (layer 1).
+    require_rbac(&state, &identity, Permission::GenerateKey)?;
+    let namespace = resolve_namespace(&state, &identity, request.namespace.as_deref())?;
+
     tracing::info!(
         client = %identity.common_name,
         algorithm = ?request.algorithm,
-        namespace = %request.namespace,
+        namespace = %namespace,
         "Generating new key"
     );
-
-    // Authorization: RBAC (layer 2) + namespace isolation (layer 1).
-    require_rbac(&state, &identity, Permission::GenerateKey)?;
-    let namespace = resolve_namespace(&state, &identity, Some(&request.namespace))?;
 
     // Convert to key-manager types
     let key_type = to_key_type(&request.algorithm)?;
@@ -1997,7 +2034,7 @@ mod tests {
                 key_id: None,
                 algorithm: KeyAlgorithm::Ed25519,
                 purpose: KeyPurpose::Sign,
-                namespace: "default".to_string(),
+                namespace: None,
                 labels: std::collections::HashMap::new(),
             }),
         )

@@ -7,10 +7,12 @@ use axum::http::{header, Method, Request, StatusCode};
 use hsm_audit::{
     AsyncAuditConfig, AsyncAuditLogger, AuditEvent, EventType, OperationResult, StorageConfig,
 };
-use hsm_auth::{ClientIdentity, Role, SessionManager};
+use hsm_auth::mtls::cert_validator::CertFingerprint;
+use hsm_auth::{ClientCertificate, ClientIdentity, Role, SessionManager};
 use hsm_key_manager::KeyId;
 use hsm_rest_api::create_router;
-use hsm_rest_api::middleware::{AppState, ClientCertificate};
+use hsm_rest_api::middleware::AppState;
+use hsm_time::Timestamp;
 use serde_json::{json, Value};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tempfile::TempDir;
@@ -77,18 +79,38 @@ impl Api {
         uri: &str,
         body: Value,
     ) -> StatusCode {
+        let certificate = certificate.map(certificate_of);
+        self.answer(certificate.as_ref(), authorization, method, uri, body)
+            .await
+            .0
+    }
+
+    async fn answer(
+        &self,
+        certificate: Option<&ClientCertificate>,
+        authorization: Option<&str>,
+        method: &str,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
         let mut request = Request::builder()
             .method(Method::from_bytes(method.as_bytes()).unwrap())
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/json")
-            .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 7], 4711))))
-            .extension(ClientCertificate(certificate.map(str::to_string)));
+            .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 7], 4711))));
+        if let Some(certificate) = certificate {
+            request = request.extension(certificate.clone());
+        }
         if let Some(authorization) = authorization {
             request = request.header(header::AUTHORIZATION, authorization);
         }
         let request = request.body(Body::from(body.to_string())).unwrap();
         let router = create_router(self.state.clone());
-        router.oneshot(request).await.unwrap().status()
+        let response = router.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let body = serde_json::from_slice(&body.unwrap()).unwrap_or_default();
+        (status, body)
     }
 
     fn entries(&self) -> Vec<AuditEvent> {
@@ -98,6 +120,17 @@ impl Api {
     /// Everything that is in the files
     fn text(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("audit.log")).unwrap()
+    }
+}
+
+/// A certificate with this common name, which is valid until tomorrow
+fn certificate_of(common_name: &str) -> ClientCertificate {
+    ClientCertificate {
+        common_name: Some(common_name.to_string()),
+        organization: None,
+        serial_number: "1f2e".to_string(),
+        expires_at: Timestamp::now() + hsm_time::Duration::days(1),
+        fingerprint: CertFingerprint::from_der(common_name.as_bytes()),
     }
 }
 
@@ -112,6 +145,302 @@ fn failure(entry: &AuditEvent) -> (&str, &str, &str, &str) {
         &entry.operation,
         reason.as_str(),
     )
+}
+
+mod login {
+    use super::*;
+    use hsm_auth::{RateLimitConfig, RateLimiter};
+    use hsm_time::Duration;
+
+    impl Api {
+        /// A server with a list of clients
+        fn with_clients() -> Self {
+            let mut api = Self::new();
+            let clients = json!({ "client": [
+                { "common_name": "service-a", "namespace": "team-a", "roles": ["operator"] },
+                { "common_name": "service-b", "namespace": "team-b", "roles": ["auditor", "user"] },
+            ] });
+            api.state = api
+                .state
+                .with_clients(serde_json::from_value(clients).unwrap());
+            api
+        }
+
+        async fn sign_in(&self, certificate: Option<&ClientCertificate>) -> (StatusCode, Value) {
+            self.answer(certificate, None, "POST", "/auth/login", Value::Null)
+                .await
+        }
+
+        /// Sign in, and return the header for the requests of the session.
+        async fn authorization(&self, certificate: &ClientCertificate) -> String {
+            let (status, answer) = self.sign_in(Some(certificate)).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            format!("Bearer {}", answer["token"].as_str().unwrap())
+        }
+
+        async fn me(
+            &self,
+            certificate: Option<&ClientCertificate>,
+            authorization: &str,
+        ) -> (StatusCode, Value) {
+            let authorization = Some(authorization);
+            self.answer(certificate, authorization, "GET", "/auth/me", Value::Null)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_signs_in_with_its_certificate() {
+        let api = Api::with_clients();
+        let certificate = certificate_of("service-a");
+        let (status, answer) = api.sign_in(Some(&certificate)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let user = json!({
+            "username": "service-a", "namespace": "team-a", "roles": ["Operator"]
+        });
+        assert_eq!(answer["user"], user);
+        assert_eq!(answer["expires_in"], 3600);
+
+        let token = answer["token"].as_str().unwrap();
+        let session = token.split_once(':').unwrap().0;
+        let session = api.state.sessions.get_session(session).unwrap();
+        assert_eq!(answer["expires_at"], session.expires_at.to_rfc3339());
+        assert_eq!(
+            session.expires_at,
+            session.created_at + Duration::seconds(3600)
+        );
+
+        let entries = api.entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].event_type, EventType::Authentication);
+        assert_eq!(entries[0].operation, "login");
+        assert_eq!(entries[0].client_id, "service-a");
+        assert_eq!(entries[0].namespace, "team-a");
+        assert_eq!(entries[0].result, OperationResult::Success);
+        assert_eq!(
+            entries[0].metadata,
+            Some(json!({
+                "request": "POST /auth/login",
+                "address": "192.0.2.7:4711",
+                "certificate": "service-a",
+            }))
+        );
+        assert!(!api.text().contains(token.split_once(':').unwrap().1));
+
+        let authorization = format!("Bearer {token}");
+        let (status, me) = api.me(Some(&certificate), &authorization).await;
+        assert_eq!(status, StatusCode::OK, "{me}");
+        assert_eq!(
+            me,
+            json!({
+                "user": user,
+                "session_id": session.id,
+                "created_at": session.created_at.to_rfc3339(),
+            })
+        );
+    }
+
+    /// A new key belongs to the namespace of its client, unless the request says otherwise.
+    #[tokio::test]
+    async fn a_new_key_is_in_the_namespace_of_the_client() {
+        let api = Api::with_clients();
+        let certificate = certificate_of("service-a");
+        let authorization = api.authorization(&certificate).await;
+        let (certificate, authorization) = (Some(&certificate), Some(authorization.as_str()));
+        let key = json!({ "algorithm": "ED25519", "purpose": "SIGN" });
+        let (status, key) = api
+            .answer(certificate, authorization, "POST", "/keys", key)
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{key}");
+        let uri = format!("/keys/{}", key["key_id"].as_str().unwrap());
+        let (status, key) = api
+            .answer(certificate, authorization, "GET", &uri, Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{key}");
+        assert_eq!(key["namespace"], "team-a");
+    }
+
+    /// The client has the rights from the list, and no others.
+    #[tokio::test]
+    async fn the_list_says_what_a_client_may_do() {
+        let api = Api::with_clients();
+        let new_key = |namespace: &str| json!({ "algorithm": "ED25519", "purpose": "SIGN", "namespace": namespace });
+        for (name, method, uri, body, expected) in [
+            (
+                "service-a",
+                "POST",
+                "/keys",
+                new_key("team-a"),
+                StatusCode::CREATED,
+            ),
+            (
+                "service-a",
+                "POST",
+                "/keys",
+                new_key("team-b"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "service-a",
+                "GET",
+                "/audit",
+                Value::Null,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "service-b",
+                "POST",
+                "/keys",
+                new_key("team-b"),
+                StatusCode::FORBIDDEN,
+            ),
+            ("service-b", "GET", "/keys", Value::Null, StatusCode::OK),
+            ("service-b", "GET", "/audit", Value::Null, StatusCode::OK),
+        ] {
+            let certificate = certificate_of(name);
+            let authorization = api.authorization(&certificate).await;
+            let (status, answer) = api
+                .answer(Some(&certificate), Some(&authorization), method, uri, body)
+                .await;
+            assert_eq!(status, expected, "{name} {method} {uri}: {answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nobody_else_signs_in() {
+        let api = Api::with_clients();
+        let mut expired = certificate_of("service-a");
+        expired.expires_at = Timestamp::now() - Duration::seconds(1);
+        let mut ambiguous = certificate_of("service-a");
+        ambiguous.common_name = None;
+        for (certificate, name, reason) in [
+            (None, "", "No client certificate"),
+            (
+                Some(certificate_of("admin")),
+                "admin",
+                "Unauthorized: the client is not in the list",
+            ),
+            (Some(expired), "service-a", "Certificate expired"),
+            (
+                Some(ambiguous),
+                "",
+                "Invalid certificate: it doesn't have exactly one common name",
+            ),
+        ] {
+            let before = api.entries().len();
+            let (status, answer) = api.sign_in(certificate.as_ref()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+            assert_eq!(answer["message"], "Authentication failed", "{answer}");
+            let entries = api.entries();
+            assert_eq!(entries.len(), before + 1);
+            assert_eq!(entries[before].event_type, EventType::Authentication);
+            assert_eq!(failure(&entries[before]), ("", name, "login", reason));
+        }
+        // Without a list, there are no clients.
+        let (status, _) = Api::new().sign_in(Some(&certificate_of("service-a"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(api.state.sessions.active_session_count(), 0);
+    }
+
+    /// The token alone is worthless, also for another client and for the same client with
+    /// another certificate.
+    #[tokio::test]
+    async fn a_session_needs_its_certificate() {
+        let api = Api::with_clients();
+        let certificate = certificate_of("service-a");
+        let authorization = api.authorization(&certificate).await;
+        let mut renewed = certificate.clone();
+        renewed.fingerprint = CertFingerprint::from_der(b"renewed");
+        for other in [None, Some(certificate_of("service-b")), Some(renewed)] {
+            let before = api.entries().len();
+            let (status, _) = api.me(other.as_ref(), &authorization).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{other:?}");
+            let entries = api.entries();
+            assert_eq!(entries.len(), before + 1);
+            let reason = "Invalid session: The session belongs to another client certificate";
+            assert_eq!(
+                failure(&entries[before]),
+                ("team-a", "service-a", "authenticate", reason)
+            );
+        }
+        let (status, _) = api.me(Some(&certificate), &authorization).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_session_ends_with_the_certificate() {
+        let api = Api::with_clients();
+        let mut certificate = certificate_of("service-a");
+        certificate.expires_at = Timestamp::now() + Duration::minutes(5);
+        let (status, answer) = api.sign_in(Some(&certificate)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["expires_at"], certificate.expires_at.to_rfc3339());
+        let seconds = answer["expires_in"].as_u64().unwrap();
+        assert!((1..300).contains(&seconds), "{seconds}");
+    }
+
+    #[tokio::test]
+    async fn nobody_signs_in_without_an_entry() {
+        let api = Api::with_clients();
+        api.log.shutdown().await;
+        for name in ["service-a", "mallory"] {
+            let (status, _) = api.sign_in(Some(&certificate_of(name))).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
+        }
+        assert_eq!(api.state.sessions.active_session_count(), 0);
+    }
+
+    /// A client can't begin as many sessions as it likes.
+    #[tokio::test]
+    async fn sign_ins_count_for_the_limits_of_a_client() {
+        for (per_identity_rps, per_namespace_rps) in [(1, 1000), (1000, 1)] {
+            let mut api = Api::with_clients();
+            api.state.rate_limiter = Arc::new(RateLimiter::with_config(RateLimitConfig {
+                per_identity_rps,
+                per_namespace_rps,
+                ..Default::default()
+            }));
+            let certificate = certificate_of("service-a");
+            let mut signed_in = 0;
+            // With one request per second, this only fails if each takes a second.
+            for _ in 0..10 {
+                match api.sign_in(Some(&certificate)).await.0 {
+                    StatusCode::OK => signed_in += 1,
+                    status => assert_eq!(status, StatusCode::TOO_MANY_REQUESTS),
+                }
+            }
+            assert!((1..10).contains(&signed_in), "{signed_in} of 10");
+            assert_eq!(api.state.sessions.active_session_count(), signed_in);
+        }
+    }
+
+    /// Many attempts with one certificate have few entries, and don't hide the others.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_failed_sign_ins_have_an_entry_each() {
+        let api = Api::with_clients();
+        for name in ["mallory", "trudy"] {
+            let certificate = certificate_of(name);
+            for _ in 0..30 {
+                let (status, _) = api.sign_in(Some(&certificate)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
+            }
+        }
+        let of = |name: &str| {
+            let mut entries = api.entries();
+            entries.retain(|e| e.metadata.as_ref().unwrap()["certificate"] == json!(name));
+            entries
+        };
+        assert_eq!((of("mallory").len(), of("trudy").len()), (10, 10));
+        tokio::time::sleep(2 * HOUR).await;
+        for name in ["mallory", "trudy"] {
+            let entries = of(name);
+            assert_eq!(entries.len(), 11);
+            assert_eq!(
+                failure(&entries[10]),
+                ("", "", "login", "20 more in the same hour")
+            );
+        }
+    }
 }
 
 #[cfg(debug_assertions)]

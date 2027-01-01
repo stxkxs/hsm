@@ -1,0 +1,7 @@
+# The clients that may sign in with their certificates; see docs/authentication.md.
+# Whoever can change this list decides who may use the keys.
+#
+# [[client]]
+# common_name = "payment-service"
+# namespace = "payments"
+# roles = ["operator"]

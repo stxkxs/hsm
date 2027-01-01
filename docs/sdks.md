@@ -31,65 +31,59 @@ hsm-client = "0.1"
 
 ## Quick Start
 
+The server only accepts clients with a certificate, and the client has to be in its [list of clients](authentication.md#client-certificates). Each example needs three files: the certificate of the client, its private key, and the certificate of the authority that issued the certificate of the server.
+
 ### TypeScript
 
 ```typescript
-import { HsmClient } from '@hsm/client';
+import { readFileSync } from 'node:fs';
+import { createClient } from '@hsm/client';
 
-const client = new HsmClient({
-  baseUrl: 'https://hsm.example.com',
-  apiKey: process.env.HSM_API_KEY,
+const client = createClient({
+  baseUrl: 'https://hsm.example.com:8443',
+  mtls: {
+    cert: readFileSync('client.crt'),
+    key: readFileSync('client.key'),
+    ca: readFileSync('ca.crt'),
+  },
 });
 
 // generate a key
-const key = await client.keys.create({
-  algorithm: 'ed25519',
-  name: 'my-signing-key',
-});
+const key = await client.keys.generateEd25519();
 
 // sign a message
-const signature = await client.crypto.sign({
-  keyId: key.id,
-  message: Buffer.from('hello world'),
-});
+const { signature } = await client.sign(key.key_id, { data: 'hello world' });
 
 // verify
-const valid = await client.crypto.verify({
-  keyId: key.id,
-  message: Buffer.from('hello world'),
-  signature,
-});
+const { valid } = await client.verify(key.key_id, { data: 'hello world', signature });
+console.log(valid);
 ```
 
 ### Python
 
 ```python
 import asyncio
-from hsm_client import HsmClient
 
-async def main():
-    async with HsmClient(
-        base_url="https://hsm.example.com",
-        api_key=os.environ["HSM_API_KEY"],
+from hsm_client import create_client
+
+
+async def main() -> None:
+    async with create_client(
+        "https://hsm.example.com:8443",
+        client_cert="client.crt",
+        client_key="client.key",
+        ca_cert="ca.crt",
     ) as client:
         # generate a key
-        key = await client.keys.create(
-            algorithm="ed25519",
-            name="my-signing-key",
-        )
+        key = await client.keys.generate_ed25519()
 
         # sign a message
-        signature = await client.crypto.sign(
-            key_id=key.id,
-            message=b"hello world",
-        )
+        signed = await client.sign(key.key_id, b"hello world")
 
         # verify
-        valid = await client.crypto.verify(
-            key_id=key.id,
-            message=b"hello world",
-            signature=signature,
-        )
+        result = await client.verify(key.key_id, b"hello world", signed.signature)
+        print(result.valid)
+
 
 asyncio.run(main())
 ```
@@ -100,62 +94,76 @@ asyncio.run(main())
 package main
 
 import (
-    "context"
-    "os"
+	"context"
+	"fmt"
+	"log"
 
-    hsm "github.com/stxkxs/hsm/sdks/go"
+	hsm "github.com/stxkxs/hsm/sdks/go"
 )
 
 func main() {
-    client := hsm.NewClient(
-        hsm.WithBaseURL("https://hsm.example.com"),
-        hsm.WithAPIKey(os.Getenv("HSM_API_KEY")),
-    )
+	tlsConfig, err := hsm.LoadTLSConfig("client.crt", "client.key", "ca.crt")
+	if err != nil {
+		log.Fatal(err)
+	}
+	client := hsm.NewClient(hsm.ClientConfig{
+		BaseURL: "https://hsm.example.com:8443",
+		TLS:     tlsConfig,
+	})
+	ctx := context.Background()
 
-    ctx := context.Background()
+	// generate a key
+	key, err := client.GenerateKey(ctx, hsm.GenerateKeyRequest{
+		Algorithm: hsm.KeyAlgorithmEd25519,
+		Purpose:   hsm.KeyPurposeSign,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
 
-    // generate a key
-    key, err := client.Keys.Create(ctx, &hsm.CreateKeyRequest{
-        Algorithm: "ed25519",
-        Name:      "my-signing-key",
-    })
+	// sign a message
+	signed, err := client.Sign(ctx, key.KeyID, []byte("hello world"), "")
+	if err != nil {
+		log.Fatal(err)
+	}
 
-    // sign a message
-    signature, err := client.Crypto.Sign(ctx, &hsm.SignRequest{
-        KeyID:   key.ID,
-        Message: []byte("hello world"),
-    })
-
-    // verify
-    valid, err := client.Crypto.Verify(ctx, &hsm.VerifyRequest{
-        KeyID:     key.ID,
-        Message:   []byte("hello world"),
-        Signature: signature,
-    })
+	// verify
+	result, err := client.Verify(ctx, key.KeyID, []byte("hello world"), signed.Signature)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(result.Valid)
 }
 ```
 
 ### Rust
 
 ```rust
-use hsm_client::{HsmClient, Config};
+use hsm_client::{ClientConfig, HsmClient, MtlsConfig};
+use std::fs::read;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = HsmClient::new(Config {
-        base_url: "https://hsm.example.com".into(),
-        api_key: std::env::var("HSM_API_KEY")?,
+    let mtls = MtlsConfig::from_pem(
+        &read("client.crt")?,
+        &read("client.key")?,
+        Some(&read("ca.crt")?),
+    )?;
+    let client = HsmClient::new(ClientConfig {
+        base_url: "https://hsm.example.com:8443".to_string(),
+        mtls: Some(mtls),
         ..Default::default()
-    })?;
+    });
 
     // generate a key
-    let key = client.keys().create("ed25519", "my-signing-key").await?;
+    let key = client.keys().generate_ed25519(None, None, None).await?;
 
     // sign a message
-    let signature = client.crypto().sign(&key.id, b"hello world").await?;
+    let signed = client.sign(&key.key_id, b"hello world", None).await?;
 
     // verify
-    let valid = client.crypto().verify(&key.id, b"hello world", &signature).await?;
+    let result = client.verify(&key.key_id, b"hello world", &signed.signature).await?;
+    println!("{}", result.valid);
 
     Ok(())
 }
@@ -174,34 +182,25 @@ All SDKs support:
 | Hashing | sha-256, sha-384, sha-512, sha3 |
 | Batch Operations | sign/verify/encrypt multiple items in one request |
 | Audit Log | read entries page by page, filtered by time, user and operation |
-| Session Management | automatic token refresh, session scoping |
+| Session Management | sign-in with a client certificate, renewed by itself |
 | Retry Logic | exponential backoff with jitter |
 
 ## Authentication
 
-All SDKs support multiple authentication methods:
+With a certificate, the SDKs sign in by themselves: before the first request, before the session ends, and after a restart of the server. They keep the session in memory only.
 
-```typescript
-// api key
-const client = new HsmClient({ apiKey: 'hsm_...' });
+| | Certificate and private key | Authority of the server |
+|---|---|---|
+| TypeScript | `mtls.cert` and `mtls.key`, PEM | `mtls.ca`, PEM |
+| Python | `client_cert` and `client_key`, paths | `ca_cert`, a path |
+| Go | `TLS`, for example from `LoadTLSConfig` | `TLS.RootCAs` |
+| Rust | `mtls`, from `MtlsConfig::from_pem` | The third parameter of `from_pem` |
 
-// mtls
-const client = new HsmClient({
-  mtls: {
-    cert: fs.readFileSync('client.crt'),
-    key: fs.readFileSync('client.key'),
-  },
-});
+With an authority, the SDKs trust only this one for the server. Without it, they trust those that the system or the SDK trusts.
 
-// oidc
-const client = new HsmClient({
-  oidc: {
-    issuer: 'https://auth.example.com',
-    clientId: 'hsm-client',
-    clientSecret: process.env.OIDC_SECRET,
-  },
-});
-```
+In TypeScript, `mtls` needs Node.js. A browser sends the certificates that it has by itself, and a page can't choose one.
+
+If you already have a session, for example from the development login, give the SDK its ID and its token instead: the two parts of the token that the server returns, before and after the colon.
 
 ## Error Handling
 

@@ -41,6 +41,8 @@ spec:
             # Client-auth CA: enables mandatory mTLS. Without it the server
             # refuses to start (unless HSM_ALLOW_INSECURE_TRANSPORT is set).
             - "--tls-ca=/tls/ca.crt"
+            # The clients that may sign in, with their namespaces and roles.
+            - "--clients-file=/etc/hsm/clients.toml"
             # Master key sourced from a mounted file (not the environment), so it
             # is not visible via /proc or inherited by child processes.
             - "--master-key-file=/secrets/master-key/HSM_MASTER_KEY"
@@ -57,6 +59,9 @@ spec:
           volumeMounts:
             - name: tls-certs
               mountPath: /tls
+              readOnly: true
+            - name: clients
+              mountPath: /etc/hsm
               readOnly: true
             - name: master-key
               mountPath: /secrets/master-key
@@ -111,6 +116,9 @@ spec:
         - name: tls-certs
           secret:
             secretName: hsm-tls
+        - name: clients
+          configMap:
+            name: hsm-clients
         - name: master-key
           secret:
             secretName: hsm-master-key

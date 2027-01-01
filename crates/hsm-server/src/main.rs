@@ -21,8 +21,9 @@
 //! # Start with environment variables
 //! HSM_REST_PORT=8443 HSM_METRICS_PORT=9090 hsm-server
 //!
-//! # Start with TLS
-//! hsm-server --tls-cert server.crt --tls-key server.key
+//! # Start with TLS. The clients in the list sign in with certificates of the CA
+//! hsm-server --tls-cert server.crt --tls-key server.key --tls-ca client-ca.crt \
+//!     --clients-file clients.toml
 //! ```
 
 use anyhow::{Context, Result};
@@ -46,16 +47,20 @@ use tracing::{error, info, warn, Level};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use hsm_audit::{AsyncAuditConfig, AsyncAuditLogger, StorageConfig as AuditStorageConfig};
-use hsm_auth::{CertificateValidator, SessionManager};
+use hsm_auth::{ClientCertificate, ClientList, SessionManager};
 use hsm_backup::{recover_master_key, SerializableShare};
 use hsm_crypto_engine::kdf::hkdf;
 use hsm_key_manager::{DefaultKeyManager, KeyFilter, KeyManager};
-use hsm_rest_api::middleware::{AppState, ClientCertificate};
+use hsm_rest_api::middleware::AppState;
 use hsm_storage::{EncryptedFileStorage, MasterKey, StorageBackend};
 
 /// Sets the key of the audit checkpoint apart from other keys that are derived
 /// from the master key. With another label, the server refuses existing logs.
 const AUDIT_KEY_LABEL: &[u8] = b"hsm-audit-checkpoint-key-v1";
+
+/// How often the server forgets expired sessions. Until then, the audit log can say whose
+/// session a request names.
+const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Shared state for the metrics/health server
 #[derive(Clone)]
@@ -101,6 +106,14 @@ struct Args {
     /// TLS CA certificate for client authentication (enables mTLS)
     #[arg(long, env = "HSM_TLS_CA")]
     tls_ca: Option<String>,
+
+    /// List of the clients that may sign in with a certificate (TOML).
+    ///
+    /// Each client has an entry with the common name in its certificate, its namespace and
+    /// its roles (admin, operator, user, auditor). Without an entry, a client can't sign
+    /// in. The server reads the list when it starts. Needs `--tls-ca`.
+    #[arg(long, env = "HSM_CLIENTS_FILE")]
+    clients_file: Option<String>,
 
     /// Allow running WITHOUT TLS and/or WITHOUT mTLS client authentication.
     ///
@@ -322,6 +335,39 @@ fn check_transport_security(
     Ok(())
 }
 
+/// Read the list of the clients that may sign in with a certificate.
+fn load_clients(args: &Args) -> Result<ClientList> {
+    let Some(path) = args.clients_file.as_deref() else {
+        warn!("HSM_CLIENTS_FILE is not set: no client can sign in with a certificate");
+        return Ok(ClientList::default());
+    };
+    if args.tls_ca.is_none() {
+        anyhow::bail!(
+            "HSM_CLIENTS_FILE needs HSM_TLS_CA: without it, the server asks no client for a \
+             certificate"
+        );
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read HSM_CLIENTS_FILE: {path}"))?;
+    let clients: ClientList = toml::from_str(&text)
+        .with_context(|| format!("HSM_CLIENTS_FILE is not a valid list of clients: {path}"))?;
+    if clients.is_empty() {
+        warn!("No client can sign in with a certificate: {path} names none");
+    } else {
+        info!("{} client(s) can sign in with a certificate", clients.len());
+    }
+    Ok(clients)
+}
+
+/// Forget expired sessions from time to time. Otherwise, they would fill the memory.
+async fn remove_expired_sessions(sessions: Arc<SessionManager>) {
+    let mut interval = tokio::time::interval(SESSION_CLEANUP_INTERVAL);
+    loop {
+        interval.tick().await;
+        sessions.cleanup_expired();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -351,6 +397,7 @@ async fn main() -> Result<()> {
         args.tls_ca.is_some(),
         args.allow_insecure_transport,
     )?;
+    let clients = load_clients(&args)?;
 
     // Initialize metrics collector
     let metrics_collector =
@@ -358,6 +405,7 @@ async fn main() -> Result<()> {
 
     // Initialize components
     let session_manager = Arc::new(SessionManager::new(args.session_timeout));
+    tokio::spawn(remove_expired_sessions(session_manager.clone()));
     // The master key encrypts stored keys and protects the audit log. It is only
     // there when HSM_DATA_DIR is configured.
     let master_key = match args.data_dir {
@@ -377,6 +425,7 @@ async fn main() -> Result<()> {
     // Create REST API state, wiring the authorization managers (RBAC,
     // namespaces, ACLs are constructed inside AppState) and the audit logger.
     let app_state = AppState::with_key_manager(session_manager.clone(), key_manager.clone())
+        .with_clients(clients)
         .with_audit_logger(audit_logger);
 
     // Build REST API router
@@ -680,14 +729,17 @@ async fn serve_tls(
                         }
                     };
 
-                    // For the audit log: who sends the requests of this connection
+                    // Who sends the requests of this connection. The handshake has checked
+                    // the certificate.
                     let certificates = tls_stream.get_ref().1.peer_certificates();
-                    let name = certificates.and_then(|certificates| {
-                        CertificateValidator::extract_common_name(certificates.first()?).ok()
+                    let certificate = certificates.and_then(|certificates| {
+                        ClientCertificate::from_der(certificates.first()?)
+                            .inspect_err(|e| warn!("Can't read the certificate of {addr}: {e}"))
+                            .ok()
                     });
                     let app = ServiceBuilder::new()
                         .layer(Extension(ConnectInfo(addr)))
-                        .layer(Extension(ClientCertificate(name)))
+                        .option_layer(certificate.map(Extension))
                         .service(app);
 
                     let io = TokioIo::new(tls_stream);
@@ -1208,61 +1260,285 @@ mod tests {
         .with_custom_certificate_verifier(Arc::new(NoVerify))
     }
 
+    // --- Clients with certificates --------------------------------------------
+
+    /// An authority that issues certificates
+    struct Authority {
+        params: rcgen::CertificateParams,
+        key: rcgen::KeyPair,
+        /// The certificate of this authority, if another one has issued it
+        certificate: Option<rcgen::Certificate>,
+    }
+
+    /// The certificate and the private key of a client or of the server
+    struct Credentials {
+        certificate: rcgen::Certificate,
+        key: rcgen::KeyPair,
+        /// What the client sends after its own certificate
+        issuer: Option<rustls_pki_types::CertificateDer<'static>>,
+    }
+
+    impl Authority {
+        fn new() -> Self {
+            let (params, key) = Self::params("authority");
+            Self {
+                params,
+                key,
+                certificate: None,
+            }
+        }
+
+        /// An authority whose certificate this one has issued
+        fn delegate(&self, common_name: &str) -> Self {
+            let (params, key) = Self::params(common_name);
+            let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
+            let certificate = Some(params.signed_by(&key, &issuer).expect("certificate"));
+            Self {
+                params,
+                key,
+                certificate,
+            }
+        }
+
+        fn params(common_name: &str) -> (rcgen::CertificateParams, rcgen::KeyPair) {
+            let mut params = rcgen::CertificateParams::default();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.distinguished_name = name(common_name);
+            (params, rcgen::KeyPair::generate().expect("key"))
+        }
+
+        fn issue(&self, common_name: &str) -> Credentials {
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params.distinguished_name = name(common_name);
+            let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
+            let key = rcgen::KeyPair::generate().expect("key");
+            let certificate = params.signed_by(&key, &issuer).expect("certificate");
+            let issuer = self.certificate.as_ref().map(|own| own.der().clone());
+            Credentials {
+                certificate,
+                key,
+                issuer,
+            }
+        }
+    }
+
+    fn name(common_name: &str) -> rcgen::DistinguishedName {
+        let mut name = rcgen::DistinguishedName::new();
+        name.push(rcgen::DnType::CommonName, common_name);
+        name
+    }
+
+    /// A server that only accepts connections with certificates of its authority
+    struct TlsServer {
+        address: SocketAddr,
+        log: Arc<AsyncAuditLogger>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl TlsServer {
+        async fn start(authority: &Authority, clients: ClientList) -> Self {
+            ensure_crypto_provider();
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = |name| dir.path().join(name).to_str().expect("UTF-8").to_string();
+            let file = |name, content: String| {
+                std::fs::write(path(name), content).expect("write");
+                path(name)
+            };
+            let server = authority.issue("server");
+            let ca = authority.params.self_signed(&authority.key).unwrap();
+            let config = build_tls_config(
+                &file("server.crt", server.certificate.pem()),
+                &file("server.key", server.key.serialize_pem()),
+                Some(&file("ca.crt", ca.pem())),
+            )
+            .expect("config");
+
+            let log = Arc::new(open_audit_log(&path("audit"), None).expect("new log"));
+            let state = AppState::new(Arc::new(SessionManager::new(3600)))
+                .with_clients(clients)
+                .with_audit_logger(log.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(serve_tls(
+                listener,
+                hsm_rest_api::create_router(state),
+                tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+                CancellationToken::new(),
+                ServeTlsConfig::new(10, 10),
+            ));
+            let _dir = dir;
+            Self { address, log, _dir }
+        }
+
+        /// Send a request over a new connection, and return the status and the body of the
+        /// answer. The server refuses the connection without a valid certificate.
+        async fn send(
+            &self,
+            client: Option<&Credentials>,
+            request: &str,
+            token: &str,
+        ) -> std::io::Result<(u16, serde_json::Value)> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let config = client_config_trust_all();
+            let config = match client {
+                Some(Credentials {
+                    certificate,
+                    key,
+                    issuer,
+                }) => {
+                    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+                    let own = certificate.der().clone();
+                    config
+                        .with_client_auth_cert(
+                            [own].into_iter().chain(issuer.clone()).collect(),
+                            key,
+                        )
+                        .expect("client config")
+                }
+                None => config.with_no_client_auth(),
+            };
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let stream = tokio::net::TcpStream::connect(self.address).await?;
+            let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+            let mut stream = connector.connect(name, stream).await?;
+            let request = format!(
+                "{request} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await?;
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await?;
+            let (head, body) = answer.split_once("\r\n\r\n").expect("an answer");
+            let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+            Ok((status, serde_json::from_str(body).unwrap_or_default()))
+        }
+    }
+
     /// Whoever reads the audit log must be able to tell where a request without a session
     /// came from.
     #[tokio::test]
     async fn audit_log_names_the_certificate_and_address_of_a_client() {
-        use rustls_pki_types::{PrivateKeyDer, ServerName};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let authority = Authority::new();
+        let server = TlsServer::start(&authority, ClientList::default()).await;
+        let client = authority.issue("service-a");
+        let (status, _) = server.send(Some(&client), "GET /keys", "").await.unwrap();
+        assert_eq!(status, 401);
 
-        ensure_crypto_provider();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = |name| dir.path().join(name).to_str().expect("UTF-8").to_string();
-
-        // The server accepts this certificate, which it also has itself.
-        let key = rcgen::KeyPair::generate().expect("key");
-        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-        params.distinguished_name = rcgen::DistinguishedName::new();
-        let common_name = rcgen::DnType::CommonName;
-        params.distinguished_name.push(common_name, "service-a");
-        let certificate = params.self_signed(&key).expect("certificate");
-        std::fs::write(path("cert.pem"), certificate.pem()).expect("write");
-        std::fs::write(path("key.pem"), key.serialize_pem()).expect("write");
-        let (cert_path, key_path) = (path("cert.pem"), path("key.pem"));
-        let config = build_tls_config(&cert_path, &key_path, Some(&cert_path)).expect("config");
-
-        let log = Arc::new(open_audit_log(&path("audit"), None).expect("new log"));
-        let sessions = Arc::new(SessionManager::new(3600));
-        let state = AppState::new(sessions).with_audit_logger(log.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(serve_tls(
-            listener,
-            hsm_rest_api::create_router(state),
-            tokio_rustls::TlsAcceptor::from(Arc::new(config)),
-            CancellationToken::new(),
-            ServeTlsConfig::new(10, 10),
-        ));
-
-        let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
-        let config = client_config_trust_all()
-            .with_client_auth_cert(vec![certificate.der().clone()], key)
-            .expect("client config");
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
-        let client_address = stream.local_addr().unwrap().to_string();
-        let name = ServerName::try_from("localhost").unwrap();
-        let mut stream = connector.connect(name, stream).await.expect("handshake");
-        let request = b"GET /keys HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-        stream.write_all(request).await.expect("write");
-        let mut answer = Vec::new();
-        let _ = stream.read_to_end(&mut answer).await;
-        assert!(answer.starts_with(b"HTTP/1.1 401 "));
-
-        let (entries, _) = log.find_events(usize::MAX, |_| true);
+        let (entries, _) = server.log.find_events(usize::MAX, |_| true);
         assert_eq!(entries.len(), 1);
         let metadata = entries[0].metadata.as_ref().expect("metadata");
         assert_eq!(metadata["certificate"], "service-a");
-        assert_eq!(metadata["address"], client_address);
+        let address: SocketAddr = metadata["address"].as_str().unwrap().parse().unwrap();
+        assert_eq!(address.ip(), server.address.ip());
+        assert_ne!(address.port(), server.address.port());
+    }
+
+    /// The certificate of the connection is the proof, for the sign-in and for each request.
+    #[tokio::test]
+    async fn clients_in_the_list_sign_in_with_their_certificates() {
+        let clients = r#"
+            [[client]]
+            common_name = "service-a"
+            namespace = "production"
+            roles = ["operator"]
+
+            [[client]]
+            common_name = "service-b"
+            namespace = "production"
+            roles = ["operator"]
+        "#;
+        let authority = Authority::new();
+        let server = TlsServer::start(&authority, toml::from_str(clients).unwrap()).await;
+        let (first, second) = (authority.issue("service-a"), authority.issue("service-b"));
+
+        let login = "POST /auth/login";
+        let (status, answer) = server.send(Some(&first), login, "").await.unwrap();
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["user"]["username"], "service-a");
+        assert_eq!(answer["user"]["namespace"], "production");
+        let token = answer["token"].as_str().unwrap();
+        let (status, answer) = server.send(Some(&first), "GET /keys", token).await.unwrap();
+        assert_eq!((status, &answer["total"]), (200, &0.into()), "{answer}");
+
+        // Another client can't use the session, nor the same one with another certificate.
+        for other in [&second, &authority.issue("service-a")] {
+            let (status, _) = server.send(Some(other), "GET /keys", token).await.unwrap();
+            assert_eq!(status, 401);
+        }
+        // If there is another authority in between, the client is still the one that its
+        // own certificate names.
+        let client = authority.delegate("service-a").issue("service-b");
+        let (status, answer) = server.send(Some(&client), login, "").await.unwrap();
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["user"]["username"], "service-b");
+        // A certificate alone is not enough.
+        let unknown = authority.issue("admin");
+        let (status, _) = server.send(Some(&unknown), login, "").await.unwrap();
+        assert_eq!(status, 401);
+        // Only certificates of this authority count, and nothing works without one.
+        let foreign = Authority::new().issue("service-a");
+        for client in [Some(&foreign), None] {
+            for request in [login, "GET /keys", "GET /health"] {
+                assert!(server.send(client, request, token).await.is_err());
+            }
+        }
+    }
+
+    /// With a list, the server starts only if it can use it.
+    #[test]
+    fn a_list_of_clients_has_to_be_valid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("clients.toml");
+        let load = |content: Option<&str>, options: &[&str]| {
+            let _ = std::fs::remove_file(&path);
+            if let Some(content) = content {
+                std::fs::write(&path, content).expect("write");
+            }
+            let path = path.to_str().unwrap();
+            let args = ["hsm-server", "--clients-file", path];
+            load_clients(&Args::parse_from(args.iter().chain(options)))
+        };
+        let client = "[[client]]\ncommon_name = \"a\"\nnamespace = \"n\"\nroles = [\"user\"]\n";
+        let tls_ca = ["--tls-ca", "ca.crt"];
+        assert_eq!(load(Some(client), &tls_ca).unwrap().len(), 1);
+        assert!(load(Some("# no client yet"), &tls_ca).unwrap().is_empty());
+
+        let error =
+            |content, options: &[&str]| format!("{:#}", load(content, options).unwrap_err());
+        assert!(error(None, &tls_ca).contains("failed to read HSM_CLIENTS_FILE"));
+        assert!(error(Some(client), &[]).contains("HSM_CLIENTS_FILE needs HSM_TLS_CA"));
+        for (content, message) in [
+            ("[[client]", "line 1"),
+            ("[[clients]]", "unknown field `clients`"),
+            (&client.replace("user", "root"), "invalid role: root"),
+            (&client.repeat(2), "client \"a\" is in the list twice"),
+        ] {
+            let error = error(Some(content), &tls_ca);
+            assert!(error.contains("not a valid list of clients"), "{error}");
+            assert!(error.contains(message), "{error}");
+        }
+
+        let args = Args::parse_from(["hsm-server"]);
+        assert!(load_clients(&args).unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_sessions_do_not_stay_in_memory() {
+        let sessions = Arc::new(SessionManager::new(-1));
+        tokio::spawn(remove_expired_sessions(sessions.clone()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let [expired, valid] = ["a", "b"].map(|name| {
+            let (name, namespace) = (name.to_string(), "n".to_string());
+            let identity =
+                hsm_auth::ClientIdentity::new(name, None, namespace, vec![], String::new());
+            sessions.create_session(identity).session.id
+        });
+        sessions.extend_session(&valid, 24 * 60 * 60).unwrap();
+        assert!(sessions.get_session(&expired).is_ok());
+
+        tokio::time::sleep(SESSION_CLEANUP_INTERVAL).await;
+        assert!(sessions.get_session(&expired).is_err());
+        assert!(sessions.get_session(&valid).is_ok());
     }
 }

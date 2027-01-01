@@ -9,7 +9,7 @@
 //!
 //! - Full key lifecycle management (create, read, delete, rotate)
 //! - Cryptographic operations (sign, verify)
-//! - Bearer token and mTLS authentication
+//! - Sign-in with client certificates
 //! - Pagination for key listing
 //! - CORS support for browser clients
 //! - Audit log access
@@ -54,6 +54,9 @@
 //! | POST   | `/keys/:id/encrypt`| Not implemented (501)         | Yes           |
 //! | POST   | `/keys/:id/decrypt`| Not implemented (501)         | Yes           |
 //! | GET    | `/audit`          | Get audit log entries          | Yes (Auditor) |
+//! | POST   | `/auth/login`     | Sign in with a certificate     | No            |
+//! | POST   | `/auth/logout`    | End the session                | Yes           |
+//! | GET    | `/auth/me`        | Who the client is              | Yes           |
 //! | GET    | `/health`         | Health check                   | No            |
 //! | GET    | `/ready`          | Readiness check                | No            |
 //!
@@ -139,26 +142,41 @@
 //!
 //! ## Authentication
 //!
-//! All endpoints (except `/health` and `/ready`) require authentication.
-//! Two methods are supported:
+//! A client signs in with the certificate that it uses for the connection:
 //!
-//! ### Bearer Token Authentication
+//! ```text
+//! POST /auth/login
+//! ```
 //!
-//! Include the session token in the `Authorization` header:
+//! The Common Name in the certificate has to be in the server's list of clients
+//! ([`AppState::with_clients`](middleware::AppState::with_clients)), which also has the
+//! client's namespace and roles. The answer has the token of the session and the number of
+//! seconds until it ends:
+//!
+//! ```json
+//! {
+//!   "token": "...",
+//!   "user": {"username": "payment-service", "roles": ["Operator"], "namespace": "payments"},
+//!   "expires_at": "2027-01-15T11:30:00.123456789+00:00",
+//!   "expires_in": 3600
+//! }
+//! ```
+//!
+//! All other endpoints, except `/health` and `/ready`, need this token:
 //!
 //! ```text
 //! POST /keys HTTP/1.1
 //! Host: hsm.example.com
-//! Authorization: Bearer <session-token>
+//! Authorization: Bearer <token>
 //! Content-Type: application/json
 //!
-//! {"algorithm": "Ed25519", "namespace": "default"}
+//! {"algorithm": "ED25519", "purpose": "SIGN"}
 //! ```
 //!
-//! ### mTLS Client Certificate
+//! The session only works with the certificate that the client signed in with, and ends
+//! with it at the latest. Without a list, nobody can sign in this way.
 //!
-//! Present a valid client certificate during the TLS handshake. The server
-//! extracts identity from the certificate's Common Name (CN) field.
+//! Debug builds also have `POST /auth/dev-login`, with a name and a password.
 //!
 //! ## Request/Response Examples
 //!
@@ -228,9 +246,8 @@
 //! Content-Type: application/json
 //!
 //! {
-//!   "error": "unauthorized",
-//!   "message": "Invalid or expired session token",
-//!   "code": "AUTH_TOKEN_INVALID"
+//!   "error": "UNAUTHORIZED",
+//!   "message": "Authentication failed"
 //! }
 //! ```
 //!

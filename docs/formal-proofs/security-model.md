@@ -40,7 +40,7 @@ No statement uses `HSM_ideal`. [proof-sketches/composition-proof.md](proof-sketc
 | Expiry | Stored, never checked | Checked each time the key is used |
 | Limits on what a key may do | None | Signing, encrypting and the number of operations can be limited |
 | Roles | A client has one role. Without a role it counts as `user` | A client can have several roles. Without a role it may do nothing |
-| Sessions | Tied to the client's IP address | The REST API checks the session's token and expiry, not the address |
+| Sessions | Tied to the client's IP address | The REST API checks the session's token, its expiry and the client's certificate, not the address |
 | Checking the audit log | Compares the lengths of hashes | `HashChain` and the verifier in `crates/audit` compare the hashes |
 
 ## How the code is checked

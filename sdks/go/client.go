@@ -3,6 +3,8 @@ package hsm
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +26,8 @@ type Client struct {
 	tokenManager   *TokenManager
 	circuitBreaker *CircuitBreaker
 	retryStrategy  *RetryStrategy
+	signsIn        bool          // whether the client has a certificate
+	signingIn      chan struct{} // holds a value while a request signs in
 	Keys           *KeyManager
 }
 
@@ -37,19 +42,60 @@ func NewClient(config ClientConfig) *Client {
 
 	baseURL := strings.TrimSuffix(config.BaseURL, "/")
 
+	httpClient := &http.Client{
+		Timeout: config.Timeout,
+	}
+	signsIn := false
+	if config.TLS != nil {
+		httpClient.Transport = &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			TLSClientConfig:     config.TLS.Clone(),
+			TLSHandshakeTimeout: 10 * time.Second,
+			IdleConnTimeout:     90 * time.Second,
+			ForceAttemptHTTP2:   true,
+		}
+		signsIn = len(config.TLS.Certificates) > 0 || config.TLS.GetClientCertificate != nil
+	}
+
 	client := &Client{
-		baseURL: baseURL,
-		httpClient: &http.Client{
-			Timeout: config.Timeout,
-		},
+		baseURL:        baseURL,
+		httpClient:     httpClient,
 		headers:        config.Headers,
 		tokenManager:   NewTokenManager(config.SessionID, config.SessionToken),
 		circuitBreaker: NewCircuitBreaker(5, 30*time.Second, 2),
 		retryStrategy:  NewRetryStrategy(config.Retry),
+		signsIn:        signsIn,
+		signingIn:      make(chan struct{}, 1),
 	}
 
 	client.Keys = &KeyManager{client: client}
 	return client
+}
+
+// LoadTLSConfig reads the settings of a client that signs in with a certificate.
+// The PEM files have the certificate of the client, its private key, and the
+// authorities that may issue the certificate of the server. Without a caFile
+// (""), these are the authorities that the system trusts.
+func LoadTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
+	certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, err
+	}
+	config := &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		MinVersion:   tls.VersionTLS12,
+	}
+	if caFile != "" {
+		authorities, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, err
+		}
+		config.RootCAs = x509.NewCertPool()
+		if !config.RootCAs.AppendCertsFromPEM(authorities) {
+			return nil, fmt.Errorf("%s has no certificate in PEM format", caFile)
+		}
+	}
+	return config, nil
 }
 
 // TokenManager handles session tokens.
@@ -57,6 +103,7 @@ type TokenManager struct {
 	mu             sync.RWMutex
 	sessionID      string
 	sessionToken   string
+	renewAt        time.Time // zero if the end of the session is unknown
 	operationCount int
 	maxOperations  int
 }
@@ -72,20 +119,28 @@ func NewTokenManager(sessionID, sessionToken string) *TokenManager {
 
 // SetCredentials sets new credentials.
 func (tm *TokenManager) SetCredentials(sessionID, sessionToken string) {
+	tm.setSession(sessionID, sessionToken, time.Time{})
+}
+
+func (tm *TokenManager) setSession(sessionID, sessionToken string, renewAt time.Time) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	tm.sessionID = sessionID
 	tm.sessionToken = sessionToken
+	tm.renewAt = renewAt
 	tm.operationCount = 0
+}
+
+// endsSoon checks if it is time for a new session.
+func (tm *TokenManager) endsSoon() bool {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return !tm.renewAt.IsZero() && !time.Now().Before(tm.renewAt)
 }
 
 // ClearCredentials clears credentials.
 func (tm *TokenManager) ClearCredentials() {
-	tm.mu.Lock()
-	defer tm.mu.Unlock()
-	tm.sessionID = ""
-	tm.sessionToken = ""
-	tm.operationCount = 0
+	tm.setSession("", "", time.Time{})
 }
 
 // IsAuthenticated checks if authenticated.
@@ -285,8 +340,67 @@ func (rs *RetryStrategy) Sleep(ctx context.Context, attempt int) error {
 	}
 }
 
-// request makes an HTTP request.
-func (c *Client) request(ctx context.Context, method, path string, body interface{}, attempt int) ([]byte, error) {
+// request makes a request. A client with a certificate signs in for it if necessary.
+func (c *Client) request(ctx context.Context, method, path string, body interface{}) ([]byte, error) {
+	if !c.signsIn || path == "/health" || path == "/ready" {
+		return c.send(ctx, method, path, body, c.tokenManager.GetAuthorizationHeader(), 0)
+	}
+
+	session, err := c.session(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	answer, err := c.send(ctx, method, path, body, session, 0)
+	var refused *AuthenticationError
+	if !errors.As(err, &refused) {
+		return answer, err
+	}
+	// The server may have forgotten the session, for example because of a restart.
+	session, err = c.session(ctx, session)
+	if err != nil {
+		return nil, err
+	}
+	return c.send(ctx, method, path, body, session, 0)
+}
+
+// session returns the authorization header of a session, and signs in if there is
+// none. refused is the header of a session that the server has refused, or "".
+func (c *Client) session(ctx context.Context, refused string) (string, error) {
+	// Requests that run at the same time share one sign-in.
+	select {
+	case c.signingIn <- struct{}{}:
+		defer func() { <-c.signingIn }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+
+	session := c.tokenManager.GetAuthorizationHeader()
+	if session != "" && session != refused && !c.tokenManager.endsSoon() {
+		return session, nil
+	}
+	if !strings.HasPrefix(strings.ToLower(c.baseURL), "https://") {
+		return "", NewValidationError("a client certificate needs a BaseURL with https://", "BaseURL")
+	}
+	data, err := c.send(ctx, "POST", "/auth/login", nil, "", 0)
+	if err != nil {
+		return "", err
+	}
+	var answer struct {
+		Token     string `json:"token"`
+		ExpiresIn int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(data, &answer); err != nil {
+		return "", err
+	}
+	id, token, _ := strings.Cut(answer.Token, ":")
+	// Sign in again when a tenth of the time is left.
+	lifetime := time.Duration(answer.ExpiresIn) * time.Second
+	c.tokenManager.setSession(id, token, time.Now().Add(lifetime*9/10))
+	return "Bearer " + answer.Token, nil
+}
+
+// send sends an HTTP request, and repeats it after temporary failures.
+func (c *Client) send(ctx context.Context, method, path string, body interface{}, authorization string, attempt int) ([]byte, error) {
 	if !c.circuitBreaker.CanRequest() {
 		return nil, &BaseError{Message: "circuit breaker is open", Code: "CIRCUIT_OPEN"}
 	}
@@ -312,9 +426,8 @@ func (c *Client) request(ctx context.Context, method, path string, body interfac
 		req.Header.Set(k, v)
 	}
 
-	authHeader := c.tokenManager.GetAuthorizationHeader()
-	if authHeader != "" {
-		req.Header.Set("Authorization", authHeader)
+	if authorization != "" {
+		req.Header.Set("Authorization", authorization)
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -339,7 +452,7 @@ func (c *Client) request(ctx context.Context, method, path string, body interfac
 			if err := c.retryStrategy.Sleep(ctx, attempt); err != nil {
 				return nil, err
 			}
-			return c.request(ctx, method, path, body, attempt+1)
+			return c.send(ctx, method, path, body, authorization, attempt+1)
 		}
 
 		return nil, parseErrorResponse(resp.StatusCode, errorBody)
@@ -352,17 +465,17 @@ func (c *Client) request(ctx context.Context, method, path string, body interfac
 
 // get makes a GET request.
 func (c *Client) get(ctx context.Context, path string) ([]byte, error) {
-	return c.request(ctx, "GET", path, nil, 0)
+	return c.request(ctx, "GET", path, nil)
 }
 
 // post makes a POST request.
 func (c *Client) post(ctx context.Context, path string, body interface{}) ([]byte, error) {
-	return c.request(ctx, "POST", path, body, 0)
+	return c.request(ctx, "POST", path, body)
 }
 
 // delete makes a DELETE request.
 func (c *Client) delete(ctx context.Context, path string) ([]byte, error) {
-	return c.request(ctx, "DELETE", path, nil, 0)
+	return c.request(ctx, "DELETE", path, nil)
 }
 
 // SetCredentials sets session credentials.

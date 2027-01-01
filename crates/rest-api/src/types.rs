@@ -55,17 +55,13 @@ pub struct GenerateKeyRequest {
     /// Key purpose
     pub purpose: KeyPurpose,
 
-    /// Namespace for the key (default: "default")
-    #[serde(default = "default_namespace")]
-    pub namespace: String,
+    /// Namespace for the key (default: the client's own namespace)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 
     /// Optional labels/tags for the key
     #[serde(default)]
     pub labels: std::collections::HashMap<String, String>,
-}
-
-fn default_namespace() -> String {
-    "default".to_string()
 }
 
 /// Response after generating a key
@@ -311,6 +307,10 @@ pub struct LoginResponse {
 
     /// Token expiration (RFC 3339)
     pub expires_at: String,
+
+    /// Seconds until then. Use this to sign in again in time, because the clock of the
+    /// client can differ from the clock of the server.
+    pub expires_in: u64,
 }
 
 /// User information
@@ -453,7 +453,7 @@ mod tests {
             key_id: Some("test-key".to_string()),
             algorithm: KeyAlgorithm::Ed25519,
             purpose: KeyPurpose::Sign,
-            namespace: "default".to_string(),
+            namespace: None,
             labels: std::collections::HashMap::new(),
         };
 

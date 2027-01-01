@@ -4,11 +4,14 @@ use super::session_data::{Session, SessionCreationResult};
 use super::token::{HashedToken, SessionToken};
 use super::{SessionId, TemplateId};
 use crate::error::{AuthError, Result};
-use crate::mtls::ClientIdentity;
+use crate::mtls::{ClientCertificate, ClientIdentity};
 use crate::rbac::Permission;
 use dashmap::DashMap;
 use hsm_time::{Duration, Timestamp};
 use std::sync::Arc;
+
+/// How many sessions a client can have with its certificates at the same time
+pub(super) const MAX_SESSIONS_OF_A_CLIENT: usize = 1_000;
 
 /// Session manager for tracking active client sessions with lock-free concurrency.
 ///
@@ -225,6 +228,43 @@ impl SessionManager {
         result
     }
 
+    /// Create a session for a client that has signed in with a certificate.
+    ///
+    /// Only requests that come with the same certificate may use the session, and it
+    /// never lasts longer than the certificate. Check such requests with
+    /// [`Self::validate_session_with_certificate`].
+    ///
+    /// A client can have 1,000 such sessions. One more ends the session that it hasn't used
+    /// for the longest time, so that no client fills the memory.
+    pub fn create_session_for_certificate(
+        &self,
+        identity: ClientIdentity,
+        certificate: ClientCertificate,
+    ) -> SessionCreationResult {
+        self.make_room(&identity.common_name);
+        let result = Session::create_for_certificate(identity, self.default_ttl, certificate);
+        self.sessions
+            .insert(result.session.id.clone(), result.session.clone());
+        metrics::counter!("auth.session.created").increment(1);
+        result
+    }
+
+    /// End the sessions that a client hasn't used for the longest time until it can have
+    /// one more.
+    fn make_room(&self, client: &str) {
+        let mut sessions: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|s| s.certificate.is_some() && s.identity.common_name == client)
+            .map(|s| (s.last_accessed, s.id.clone()))
+            .collect();
+        let excess = (sessions.len() + 1).saturating_sub(MAX_SESSIONS_OF_A_CLIENT);
+        sessions.sort_unstable();
+        for (_, id) in &sessions[..excess] {
+            self.sessions.remove(id);
+        }
+    }
+
     /// Create a scoped session with restricted permissions
     ///
     /// Scoped sessions are restricted to specific operations, keys, or have
@@ -360,6 +400,7 @@ impl SessionManager {
             token_hash,
             operation_count: 0,
             tls_fingerprint: parent.tls_fingerprint.clone(),
+            certificate: parent.certificate.clone(),
             client_ip: parent.client_ip.clone(),
             user_agent: parent.user_agent.clone(),
             scope: Some(effective_scope.clone()),
@@ -424,6 +465,7 @@ impl SessionManager {
                 "Invalid session token".to_string(),
             ));
         }
+        require_certificate(&session_ref, None)?;
 
         // Check operation limit
         if session_ref.is_operation_limit_reached() {
@@ -594,6 +636,7 @@ impl SessionManager {
             metrics::counter!("auth.session.expired").increment(1);
             return Err(AuthError::SessionExpired);
         }
+        require_certificate(&session_ref, None)?;
 
         session_ref.touch();
         metrics::counter!("auth.session.validated").increment(1);
@@ -604,10 +647,27 @@ impl SessionManager {
     ///
     /// This method validates the session by checking both the session ID and token.
     /// Uses constant-time token comparison to prevent timing attacks.
+    ///
+    /// Refuses a session that belongs to a certificate. See
+    /// [`Self::validate_session_with_certificate`].
     pub fn validate_session_with_token(
         &self,
         session_id: &str,
         token: &SessionToken,
+    ) -> Result<Session> {
+        self.validate_session_with_certificate(session_id, token, None)
+    }
+
+    /// Validate a session for a request that came with `certificate`.
+    ///
+    /// Checks the token like [`Self::validate_session_with_token`]. If the session belongs
+    /// to a certificate, the request needs the same one, so the token is worthless without
+    /// the private key of the client.
+    pub fn validate_session_with_certificate(
+        &self,
+        session_id: &str,
+        token: &SessionToken,
+        certificate: Option<&ClientCertificate>,
     ) -> Result<Session> {
         let mut session_ref = self
             .sessions
@@ -626,6 +686,7 @@ impl SessionManager {
                 "Invalid session token".to_string(),
             ));
         }
+        require_certificate(&session_ref, certificate)?;
 
         // Check if token rotation is recommended
         let needs_rotation = session_ref.increment_operation();
@@ -664,6 +725,7 @@ impl SessionManager {
                 "Invalid session token".to_string(),
             ));
         }
+        require_certificate(&session_ref, None)?;
 
         // Session hijacking detection: IP check
         if let Some(ref stored_ip) = session_ref.client_ip {
@@ -842,6 +904,17 @@ impl SessionManager {
         });
         removed
     }
+}
+
+/// Refuse a session that belongs to another certificate than the request.
+fn require_certificate(session: &Session, certificate: Option<&ClientCertificate>) -> Result<()> {
+    if session.belongs_to(certificate) {
+        return Ok(());
+    }
+    metrics::counter!("auth.session.certificate_mismatch").increment(1);
+    Err(AuthError::InvalidSession(
+        "The session belongs to another client certificate".to_string(),
+    ))
 }
 
 impl Default for SessionManager {

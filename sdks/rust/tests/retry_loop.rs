@@ -1,11 +1,8 @@
 //! End-to-end coverage for the request/retry path against a real HTTP server.
 //!
-//! `HsmClient::request` used to retry by recursively awaiting itself, which does
-//! not compile without boxing. It is now an iterative loop, so these tests pin
-//! down the behaviour that rewrite has to preserve: retryable statuses are
-//! retried up to `max_retries`, non-retryable statuses fail immediately, the
-//! circuit breaker opens after enough failures, and a successful response is
-//! decoded.
+//! Retryable statuses are retried up to `max_retries`, non-retryable statuses
+//! fail immediately, the circuit breaker opens after enough failures, and a
+//! successful response is decoded.
 
 use hsm_client::{CircuitState, ClientConfig, HsmClient, HsmError, KeyState, ListKeysOptions};
 use std::collections::HashMap;
@@ -18,6 +15,7 @@ fn config(base_url: String, max_retries: u32) -> ClientConfig {
         base_url,
         session_id: Some("sess".into()),
         session_token: Some("tok".into()),
+        mtls: None,
         timeout: Duration::from_secs(5),
         headers: HashMap::new(),
         retry: Some(hsm_client::RetryConfig {

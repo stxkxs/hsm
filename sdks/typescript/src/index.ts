@@ -7,16 +7,20 @@
  *
  * @example Basic Usage
  * ```typescript
+ * import { readFileSync } from 'node:fs';
  * import { createClient } from '@hsm/client';
  *
  * const client = createClient({
- *   baseUrl: 'https://hsm.example.com',
- *   sessionId: 'session-id',
- *   sessionToken: 'session-token',
+ *   baseUrl: 'https://hsm.example.com:8443',
+ *   mtls: {
+ *     cert: readFileSync('client.crt'),
+ *     key: readFileSync('client.key'),
+ *     ca: readFileSync('ca.crt'), // the authority of the server
+ *   },
  * });
  *
  * // Generate a key
- * const key = await client.keys.generateEd25519({ namespace: 'my-app' });
+ * const key = await client.keys.generateEd25519();
  *
  * // Sign data
  * const { signature } = await client.sign(key.key_id, {
@@ -88,6 +92,7 @@ export { HsmClient, createClient } from './client';
 export type {
   // Client config
   HsmClientConfig,
+  MtlsConfig,
   RetryConfig,
   SessionScope,
   // Key management
