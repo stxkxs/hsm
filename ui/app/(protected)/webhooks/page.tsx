@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import { Plus, RefreshCw, MoreHorizontal, Trash2, Play, ExternalLink } from "lucide-react";
 import { Header } from "@/components/layout/header";
 import { PageContainer } from "@/components/layout/page-container";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -41,6 +42,7 @@ import type { Webhook } from "@/lib/types";
 export default function WebhooksPage() {
   const [webhooks, setWebhooks] = useState<Webhook[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string>();
   const [createOpen, setCreateOpen] = useState(false);
   const [url, setUrl] = useState("");
   const [secret, setSecret] = useState("");
@@ -55,6 +57,7 @@ export default function WebhooksPage() {
       if (response.data) {
         setWebhooks(response.data);
       }
+      setLoadError(response.error?.message);
     } catch (err) {
       console.error("Failed to fetch webhooks:", err);
     } finally {
@@ -159,6 +162,10 @@ export default function WebhooksPage() {
               <div className="py-8 text-center">
                 <div className="inline-block h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
               </div>
+            ) : loadError ? (
+              <Alert variant="destructive">
+                <AlertDescription>Can&apos;t show the webhooks: {loadError}</AlertDescription>
+              </Alert>
             ) : webhooks.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-16 text-center">
                 <div className="flex h-12 w-12 items-center justify-center rounded-full bg-muted mb-4">

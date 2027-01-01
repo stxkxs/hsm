@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Plus, RefreshCw } from "lucide-react";
 import { Header } from "@/components/layout/header";
 import { PageContainer } from "@/components/layout/page-container";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -18,7 +19,7 @@ export default function KeysPage() {
   const [search, setSearch] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteKeyId, setDeleteKeyId] = useState<string | null>(null);
-  const { keys, isLoading, refetch } = useKeys();
+  const { keys, isLoading, error: loadError, refetch } = useKeys();
   const { success, error } = useToast();
 
   const filteredKeys = keys.filter(
@@ -82,6 +83,10 @@ export default function KeysPage() {
             <div className="p-8 text-center">
               <div className="inline-block h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
             </div>
+          ) : loadError ? (
+            <Alert variant="destructive" className="m-4 w-auto">
+              <AlertDescription>Can&apos;t show the keys: {loadError}</AlertDescription>
+            </Alert>
           ) : (
             <KeyList
               keys={filteredKeys}

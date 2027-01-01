@@ -1,4 +1,4 @@
-import { getAuthToken } from "./auth";
+import { clearAuthToken, getAuthToken } from "./auth";
 import type {
   LoginRequest,
   LoginResponse,
@@ -38,11 +38,15 @@ import type {
 const API_BASE = "/api/hsm";
 
 class ApiClient {
+  /** Called when the server no longer accepts the session */
+  onSessionEnded?: () => void;
+
   private async fetch<T>(
     url: string,
-    options?: RequestInit
+    options?: RequestInit,
+    withSession = true
   ): Promise<ApiResponse<T>> {
-    const token = getAuthToken();
+    const token = withSession ? getAuthToken() : null;
     const headers: HeadersInit = {
       "Content-Type": "application/json",
       ...(token && { Authorization: `Bearer ${token}` }),
@@ -56,11 +60,14 @@ class ApiClient {
       });
 
       if (!response.ok) {
-        const error: ApiError = await response.json().catch(() => ({
-          code: "UNKNOWN",
-          message: response.statusText || `HTTP ${response.status}`,
-        }));
-        return { error };
+        // Only this answer means that the session has ended. By now, there may be a new one.
+        if (response.status === 401 && withSession && token === getAuthToken()) {
+          clearAuthToken();
+          this.onSessionEnded?.();
+        }
+        const message = response.statusText || `HTTP ${response.status}`;
+        const body: Partial<ApiError> | null = await response.json().catch(() => null);
+        return { error: { code: "UNKNOWN", message, ...body } };
       }
 
       // Handle 204 No Content responses
@@ -92,10 +99,8 @@ class ApiClient {
   // Auth
   async login(credentials: LoginRequest): Promise<ApiResponse<LoginResponse>> {
     // Use dev-login endpoint for development
-    return this.fetch(`${API_BASE}/auth/dev-login`, {
-      method: "POST",
-      body: JSON.stringify(credentials),
-    });
+    const options = { method: "POST", body: JSON.stringify(credentials) };
+    return this.fetch(`${API_BASE}/auth/dev-login`, options, false);
   }
 
   async logout(): Promise<ApiResponse<void>> {

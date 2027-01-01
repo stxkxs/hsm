@@ -23,7 +23,7 @@ export function LoginForm() {
   const [showPassword, setShowPassword] = useState(false);
   const [showDevHint, setShowDevHint] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { login, isLoading } = useAuth();
+  const { login, isLoading, sessionEnded } = useAuth();
   const router = useRouter();
 
   const {
@@ -76,6 +76,11 @@ export function LoginForm() {
               {error && (
                 <div className="rounded-lg bg-destructive/10 border border-destructive/20 p-3 text-sm text-destructive">
                   {error}
+                </div>
+              )}
+              {sessionEnded && !error && (
+                <div className="rounded-lg bg-muted border border-border p-3 text-sm" role="status">
+                  Your session has ended. Please sign in again.
                 </div>
               )}
 
