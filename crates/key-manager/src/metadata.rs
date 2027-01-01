@@ -3,11 +3,12 @@ use hsm_time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Key metadata (everything except the key material itself)
+/// Key metadata (everything except the secret key material)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyMetadata {
     pub id: KeyId,
     pub key_type: KeyType,
+    pub public_material: Option<Vec<u8>>, // None for symmetric keys
     pub state: KeyState,
     pub namespace: String,
     pub created_at: Timestamp,
@@ -17,7 +18,6 @@ pub struct KeyMetadata {
     pub previous_version: Option<KeyId>,
     pub operation_count: u64,
     pub labels: HashMap<String, String>,
-    pub fingerprint: String, // SHA-256 of public key or key ID
 }
 
 impl KeyMetadata {
@@ -25,6 +25,7 @@ impl KeyMetadata {
         Self {
             id: key.id,
             key_type: key.key_type,
+            public_material: key.public_material.clone(),
             state: key.state,
             namespace: key.namespace.clone(),
             created_at: key.created_at,
@@ -34,15 +35,7 @@ impl KeyMetadata {
             previous_version: key.previous_version,
             operation_count: key.operation_count,
             labels: HashMap::new(),
-            fingerprint: Self::compute_fingerprint(&key.id),
         }
-    }
-
-    fn compute_fingerprint(key_id: &KeyId) -> String {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(key_id.as_string().as_bytes());
-        format!("{:x}", hasher.finalize())
     }
 }
 

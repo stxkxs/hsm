@@ -93,7 +93,7 @@ export function KeyDetail({ keyData }: KeyDetailProps) {
           </CardHeader>
           <CardContent>
             <div className="relative">
-              <pre className="rounded-lg bg-muted p-4 text-sm font-mono overflow-x-auto break-all whitespace-pre-wrap">
+              <pre className="rounded-lg bg-muted p-4 pr-14 text-sm font-mono overflow-x-auto break-all whitespace-pre-wrap">
                 {keyData.public_key}
               </pre>
               <Button

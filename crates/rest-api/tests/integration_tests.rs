@@ -1924,6 +1924,54 @@ async fn test_purpose_is_reported_as_created() {
     }
 }
 
+/// Who looks a key up gets its public key, which verifies its signatures without the server.
+#[tokio::test]
+async fn test_public_key_is_reported_as_created() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use hsm_crypto_engine::asymmetric::{ecdsa, ed25519, rsa};
+
+    let state = test_app_state();
+    let token = create_test_session(&state, "operator", vec![Role::Operator]);
+    let get = async |uri: &str| {
+        let nothing = serde_json::Value::Null;
+        call(&state, &token, Method::GET, uri, nothing).await.1
+    };
+    let post = async |uri: &str, body: serde_json::Value| {
+        call(&state, &token, Method::POST, uri, body).await.1
+    };
+    let uri = |key: &serde_json::Value| format!("/keys/{}", key["key_id"].as_str().unwrap());
+    let bytes = |text: &serde_json::Value| BASE64.decode(text.as_str().unwrap()).unwrap();
+
+    for algorithm in ["ED25519", "ECDSA_P256", "ECDSA_P384", "RSA2048"] {
+        let request = serde_json::json!({ "algorithm": algorithm, "purpose": "SIGN" });
+        let old = post("/keys", request).await;
+        let new = post(&format!("{}/rotate", uri(&old)), serde_json::json!({})).await;
+        assert_ne!(old["public_key"], new["public_key"], "{algorithm}");
+
+        let list = get("/keys").await;
+        for key in [&old, &new] {
+            let public_key = &key["public_key"];
+            let found = get(&uri(key)).await;
+            assert_eq!(&found["public_key"], public_key, "{algorithm}");
+            let mut keys = list["keys"].as_array().unwrap().iter();
+            let listed = keys.find(|listed| listed["key_id"] == key["key_id"]);
+            assert_eq!(&listed.unwrap()["public_key"], public_key, "{algorithm}");
+        }
+
+        let data = serde_json::json!({ "data": BASE64.encode("signed") });
+        let signed = post(&format!("{}/sign", uri(&new)), data).await;
+        let signature = bytes(&signed["signature"]);
+        let public_key = bytes(&get(&uri(&new)).await["public_key"]);
+        let valid = match algorithm {
+            "ED25519" => ed25519::Ed25519Engine::verify(&public_key, b"signed", &signature),
+            "ECDSA_P256" => ecdsa::EcdsaEngine::verify_p256(&public_key, b"signed", &signature),
+            "ECDSA_P384" => ecdsa::EcdsaEngine::verify_p384(&public_key, b"signed", &signature),
+            _ => rsa::RsaEngine::verify_pkcs1v15_sha256(&public_key, b"signed", &signature),
+        };
+        assert!(valid.unwrap(), "{algorithm}");
+    }
+}
+
 /// The pages have every key once, oldest first, also if keys come and go in the meantime.
 #[tokio::test]
 async fn test_list_keys_has_pages() {

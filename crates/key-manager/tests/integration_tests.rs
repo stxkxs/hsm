@@ -175,7 +175,7 @@ fn test_key_policy_enforcement() {
 }
 
 #[test]
-fn test_metadata_fingerprint() {
+fn test_metadata_has_the_public_key() {
     let manager = DefaultKeyManager::new();
 
     let spec = KeySpec {
@@ -186,11 +186,13 @@ fn test_metadata_fingerprint() {
     };
 
     let key_id = manager.generate_key(spec).unwrap();
-    let metadata = manager.get_metadata(&key_id, "test").unwrap();
+    let key = manager.get_key(&key_id, "test").unwrap();
+    assert!(key.public_material.is_some());
 
-    // Fingerprint should be non-empty and consistent
-    assert!(!metadata.fingerprint.is_empty());
-    assert_eq!(metadata.fingerprint.len(), 64); // SHA-256 hex = 64 chars
+    let metadata = manager.get_metadata(&key_id, "test").unwrap();
+    assert_eq!(metadata.public_material, key.public_material);
+    let listed = manager.list_keys("test", KeyFilter::default()).unwrap();
+    assert_eq!(listed[0].public_material, key.public_material);
 }
 
 #[test]
