@@ -139,14 +139,14 @@ export class KeyManager {
   }
 
   /**
-   * List all keys
+   * List one page of keys, beginning with the oldest
    */
   async list(options?: ListKeysOptions): Promise<ListKeysResponse> {
     return this.client.listKeys(options);
   }
 
   /**
-   * List all keys with automatic pagination
+   * List the keys of all pages, beginning with the oldest
    */
   async *listAll(options?: Omit<ListKeysOptions, 'cursor'>): AsyncGenerator<KeyMetadata> {
     let cursor: string | undefined;

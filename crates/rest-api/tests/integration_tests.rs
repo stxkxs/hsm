@@ -1924,6 +1924,129 @@ async fn test_purpose_is_reported_as_created() {
     }
 }
 
+/// The pages have every key once, oldest first, also if keys come and go in the meantime.
+#[tokio::test]
+async fn test_list_keys_has_pages() {
+    let state = test_app_state();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let create = async || generate_key_for(&state, &admin, "SIGN").await;
+    let page = async |limit: usize, cursor: &serde_json::Value| {
+        let cursor = cursor.as_str().map(|cursor| format!("&cursor={cursor}"));
+        let uri = format!("/keys?limit={limit}{}", cursor.unwrap_or_default());
+        let nothing = serde_json::Value::Null;
+        let (status, mut list) = call(&state, &admin, Method::GET, &uri, nothing).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {list}");
+        let keys = list["keys"].as_array().unwrap().iter();
+        let ids: Vec<_> = keys.map(|key| key["key_id"].clone()).collect();
+        (ids, list["next_cursor"].take(), list["total"].take())
+    };
+    let first = serde_json::Value::Null;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(create().await);
+    }
+
+    let (page_1, next, total) = page(2, &first).await;
+    assert_eq!(total, 4);
+    // The last key of this page is deleted, and there are two new ones.
+    let uri = format!("/keys/{}", ids[1]);
+    let (status, _) = call(&state, &admin, Method::DELETE, &uri, first.clone()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    ids.extend([create().await, create().await]);
+    let (page_2, next, total) = page(2, &next).await;
+    let (page_3, next, _) = page(2, &next).await;
+    assert_eq!([page_1, page_2, page_3].concat(), ids);
+    assert!(next.is_null(), "{next}");
+    assert_eq!(total, 5);
+
+    // Who only wants to know how many there are asks for no keys.
+    let (keys, next, total) = page(0, &first).await;
+    assert!(keys.is_empty() && next.is_null(), "{keys:?} {next}");
+    assert_eq!(total, 5);
+}
+
+/// The filter knows each state by the name that the SDKs send.
+#[tokio::test]
+async fn test_list_keys_returns_only_the_keys_in_a_state() {
+    use hsm_key_manager::{KeyId, KeyState};
+
+    let state = test_app_state();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let nothing = serde_json::Value::Null;
+    let mut keys = Vec::new();
+    for key_state in [
+        KeyState::Active,
+        KeyState::Deactivated,
+        KeyState::Compromised,
+        KeyState::Destroyed,
+        KeyState::Active,
+    ] {
+        let id = generate_key_for(&state, &admin, "SIGN").await;
+        let key_id = KeyId::from_string(&id).unwrap();
+        state
+            .key_manager
+            .update_state(&key_id, "default", key_state)
+            .unwrap();
+        keys.push(id);
+    }
+
+    for (query, expected) in [
+        ("state=ACTIVE", vec![&keys[0], &keys[4]]),
+        ("state=INACTIVE", vec![&keys[1]]),
+        ("state=COMPROMISED", vec![&keys[2]]),
+        ("state=DESTROYED", vec![&keys[3]]),
+    ] {
+        let uri = format!("/keys?{query}");
+        let (status, list) = call(&state, &admin, Method::GET, &uri, nothing.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {list}");
+        let listed = list["keys"].as_array().unwrap().iter();
+        let ids: Vec<_> = listed.map(|key| key["key_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, expected, "{query}");
+        assert_eq!(list["total"], expected.len(), "{query}");
+    }
+
+    // The filter also holds for the next page.
+    let uri = "/keys?state=ACTIVE&limit=1";
+    let (_, list) = call(&state, &admin, Method::GET, uri, nothing.clone()).await;
+    let uri = format!("{uri}&cursor={}", list["next_cursor"].as_str().unwrap());
+    let (_, list) = call(&state, &admin, Method::GET, &uri, nothing).await;
+    assert_eq!(list["keys"][0]["key_id"], keys[4]);
+    assert_eq!(list["total"], 2);
+}
+
+/// Who asks for something that the server doesn't know gets an error, not all keys.
+#[tokio::test]
+async fn test_list_keys_refuses_a_query_that_it_does_not_understand() {
+    let state = test_app_state();
+    let admin = create_test_session(&state, "admin", vec![Role::Admin]);
+    let nobody = create_test_session(&state, "nobody", vec![]);
+    let key_id = generate_key_for(&state, &admin, "SIGN").await;
+
+    for (parameter, value) in [
+        ("state", "active"),
+        ("state", "DEACTIVATED"),
+        ("state", ""),
+        ("limit", "all"),
+        ("limit", "-1"),
+        ("cursor", "first"),
+        ("cursor", &key_id),
+        ("cursor", &format!("yesterday_{key_id}")),
+        ("cursor", "2026-12-31T00:00:00Z_1"),
+        ("status", "active"),
+    ] {
+        let uri = format!("/keys?{parameter}={value}");
+        let nothing = serde_json::Value::Null;
+        let (status, answer) = call(&state, &admin, Method::GET, &uri, nothing.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {answer}");
+        assert_eq!(answer["error"], "BAD_REQUEST", "{uri}: {answer}");
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.contains(parameter), "{uri}: {answer}");
+
+        let (status, _) = call(&state, &nobody, Method::GET, &uri, nothing).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+}
+
 /// (c continued) A non-auditor (plain User) must NOT be able to read the audit
 /// log even though events exist.
 #[tokio::test]

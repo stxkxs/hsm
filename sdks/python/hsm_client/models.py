@@ -39,7 +39,7 @@ class KeyState(str, Enum):
     """Key state."""
 
     ACTIVE = "ACTIVE"
-    INACTIVE = "INACTIVE"
+    INACTIVE = "INACTIVE"  # the old key after a rotation
     COMPROMISED = "COMPROMISED"
     DESTROYED = "DESTROYED"
 
@@ -82,17 +82,17 @@ class ListKeysResponse(BaseModel):
     """List keys response."""
 
     keys: list[KeyMetadata] = Field(..., description="List of keys")
-    total: int = Field(..., description="Total count")
+    total: int = Field(..., description="How many keys match, on all pages together")
     next_cursor: str | None = Field(default=None, description="Next page cursor")
 
 
 class ListKeysOptions(BaseModel):
-    """List keys options."""
+    """List keys options. Without a filter, all keys match."""
 
     namespace: str | None = None
-    limit: int | None = None
-    cursor: str | None = None
-    state: KeyState | None = None
+    limit: int | None = Field(default=None, description="Maximum number of keys per page")
+    cursor: str | None = Field(default=None, description="The next_cursor of the page before")
+    state: KeyState | None = Field(default=None, description="Only keys in this state")
 
 
 # ============================================================================

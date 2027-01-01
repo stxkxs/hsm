@@ -31,7 +31,7 @@ type KeyState string
 
 const (
 	KeyStateActive      KeyState = "ACTIVE"
-	KeyStateInactive    KeyState = "INACTIVE"
+	KeyStateInactive    KeyState = "INACTIVE" // the old key after a rotation
 	KeyStateCompromised KeyState = "COMPROMISED"
 	KeyStateDestroyed   KeyState = "DESTROYED"
 )
@@ -70,16 +70,16 @@ type KeyMetadata struct {
 // ListKeysResponse represents the response for listing keys.
 type ListKeysResponse struct {
 	Keys       []KeyMetadata `json:"keys"`
-	Total      int64         `json:"total"`
+	Total      int64         `json:"total"` // How many keys match, on all pages together
 	NextCursor string        `json:"next_cursor,omitempty"`
 }
 
-// ListKeysOptions represents options for listing keys.
+// ListKeysOptions represents options for listing keys. Without a filter, all keys match.
 type ListKeysOptions struct {
 	Namespace string
-	Limit     int
-	Cursor    string
-	State     KeyState
+	Limit     int      // Maximum number of keys per page
+	Cursor    string   // The NextCursor of the page before
+	State     KeyState // Only keys in this state
 }
 
 // SignRequest represents a request to sign data.

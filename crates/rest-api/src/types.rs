@@ -121,16 +121,27 @@ pub struct KeyMetadataResponse {
     pub active: bool,
 }
 
+/// Key state, as a filter for the list of keys
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum KeyStateFilter {
+    Active,
+    /// The old key after a rotation
+    Inactive,
+    Compromised,
+    Destroyed,
+}
+
 /// List keys response
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListKeysResponse {
     /// List of keys
     pub keys: Vec<KeyMetadataResponse>,
 
-    /// Total count (for pagination)
+    /// How many keys match, on all pages together
     pub total: u64,
 
-    /// Next page cursor (if more results available)
+    /// What the request for the next page sends as `cursor`; absent on the last page
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }
