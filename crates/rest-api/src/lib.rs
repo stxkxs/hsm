@@ -109,6 +109,18 @@
 //! The server overwrites the files with the encrypted key before it removes them. Older
 //! copies can remain on the disk, and in its backups and snapshots.
 //!
+//! ### Public keys
+//!
+//! Every answer about a key has its `public_key`, in base64. With it, everybody can check the
+//! key's signatures without the server. The formats are:
+//!
+//! | Algorithm                       | Public key                         | Signature                  |
+//! |---------------------------------|------------------------------------|----------------------------|
+//! | `ED25519`                       | 32 bytes, as in RFC 8032           | 64 bytes, as in RFC 8032   |
+//! | `ECDSA_P256`                    | Uncompressed SEC 1 point, 65 bytes | SHA-256; r and s, 64 bytes |
+//! | `ECDSA_P384`                    | Uncompressed SEC 1 point, 97 bytes | SHA-384; r and s, 96 bytes |
+//! | `RSA2048`, `RSA3072`, `RSA4096` | `RSAPublicKey` of PKCS #1, in DER  | SHA-256; PKCS #1 v1.5      |
+//!
 //! ## Quick Start
 //!
 //! ```rust,no_run
@@ -157,37 +169,35 @@
 //! Content-Type: application/json
 //!
 //! {
-//!   "algorithm": "Ed25519",
-//!   "namespace": "production",
-//!   "label": "signing-key-001"
+//!   "algorithm": "ED25519",
+//!   "purpose": "SIGN",
+//!   "namespace": "production"
 //! }
 //!
 //! Response 201 Created:
 //! {
-//!   "id": "key_abc123",
-//!   "algorithm": "Ed25519",
-//!   "namespace": "production",
-//!   "created_at": "2024-01-15T10:30:00Z",
-//!   "status": "active"
+//!   "key_id": "5f0c...",
+//!   "algorithm": "ED25519",
+//!   "purpose": "SIGN",
+//!   "public_key": "c5hF1XEtq7W1QN/3r6GPMiegAZ+dTTKhVh5EXNowXI8=",
+//!   "created_at": "2027-01-15T10:30:00.123456789Z"
 //! }
 //! ```
 //!
 //! ### Sign Data
 //!
 //! ```text
-//! POST /keys/key_abc123/sign
+//! POST /keys/5f0c.../sign
 //! Content-Type: application/json
 //!
 //! {
-//!   "data": "SGVsbG8gV29ybGQ=",  // base64-encoded message
-//!   "encoding": "base64"
+//!   "data": "SGVsbG8gV29ybGQ="   // base64-encoded message
 //! }
 //!
 //! Response 200 OK:
 //! {
-//!   "signature": "MEUCIQD2...",   // base64-encoded signature
-//!   "key_id": "key_abc123",
-//!   "algorithm": "Ed25519"
+//!   "signature": "u0b7xQ...",    // base64-encoded signature
+//!   "algorithm": "ED25519"
 //! }
 //! ```
 //!

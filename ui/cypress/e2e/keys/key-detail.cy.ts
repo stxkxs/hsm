@@ -2,6 +2,7 @@
 
 describe('Key Detail Page', () => {
   let testKeyId: string
+  let publicKey: string
 
   beforeEach(() => {
     cy.setupAuth()
@@ -12,6 +13,7 @@ describe('Key Detail Page', () => {
     // Create a test key
     cy.createKeyViaApi({ algorithm: 'ED25519', purpose: 'SIGN' }).then((key) => {
       testKeyId = key.key_id
+      publicKey = key.public_key!
       cy.visit(`/keys/${testKeyId}`)
       // Wait for API and page to load
       cy.wait('@getKey')
@@ -46,6 +48,10 @@ describe('Key Detail Page', () => {
   describe('Public Key Display', () => {
     it('displays the public key section', () => {
       cy.contains(/public.*key/i).should('exist')
+    })
+
+    it('displays the public key that the key was created with', () => {
+      cy.contains('pre', publicKey).should('be.visible')
     })
   })
 
