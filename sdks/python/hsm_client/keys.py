@@ -55,7 +55,7 @@ class KeyManager:
             key_id=key_id,
             algorithm=algorithm,
             purpose=purpose,
-            namespace=namespace or "default",
+            namespace=namespace,
             labels=labels or {},
         )
         return await self._client.generate_key(request)

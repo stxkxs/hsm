@@ -35,12 +35,13 @@ from hsm_client import KeyAlgorithm, create_client
 
 async def main() -> None:
     async with create_client(
-        "https://hsm.example.com",
-        session_id="session-id",
-        session_token="session-token",
+        "https://hsm.example.com:8443",
+        client_cert="client.crt",
+        client_key="client.key",
+        ca_cert="ca.crt",
     ) as client:
         # Generate an Ed25519 signing key
-        key = await client.keys.generate_ed25519(namespace="my-app")
+        key = await client.keys.generate_ed25519()
 
         # Sign some data (bytes and str are both accepted)
         signed = await client.sign(key.key_id, b"Hello, World!")
@@ -66,7 +67,19 @@ call `await client.close()` when you are done so the underlying connection pool 
 
 ## Authentication
 
-Credentials are sent as an `Authorization: Bearer <session_id>:<session_token>` header.
+With a client certificate, the client signs in before its first request. It signs in again before the
+session ends, and when the server has restarted.
+
+- `client_cert` is the path of the certificate, in the PEM format.
+- `client_key` is the path of its private key. Leave it out if the key is in the same file.
+- `ca_cert` is the path of the authority that issued the certificate of the server. With it, the client
+  trusts only this one. Without it, it trusts the authorities of `certifi`.
+
+The [server's list of clients](https://github.com/stxkxs/hsm/blob/main/docs/authentication.md) has to have
+the name in the certificate.
+
+If you already have a session, use `session_id` and `session_token` instead, or set them later. They are
+sent as an `Authorization: Bearer <session_id>:<session_token>` header.
 
 ```python
 client.set_credentials("session-id", "session-token")

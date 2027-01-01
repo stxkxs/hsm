@@ -7,7 +7,7 @@ Pydantic models for request and response types.
 from enum import Enum
 from typing import Annotated, Any
 
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, FilePath, model_validator
 
 # ============================================================================
 # Key Management Types
@@ -50,7 +50,9 @@ class GenerateKeyRequest(BaseModel):
     key_id: str | None = Field(default=None, description="Unique key identifier")
     algorithm: KeyAlgorithm = Field(..., description="Key algorithm")
     purpose: KeyPurpose = Field(default=KeyPurpose.GENERAL, description="Key purpose")
-    namespace: str = Field(default="default", description="Namespace for the key")
+    namespace: str | None = Field(
+        default=None, description="Namespace for the key (default: the client's own namespace)"
+    )
     labels: dict[str, str] = Field(default_factory=dict, description="Key labels")
 
 
@@ -345,11 +347,33 @@ class SessionScope(BaseModel):
 
 
 class HsmClientConfig(BaseModel):
-    """HSM Client configuration."""
+    """HSM Client configuration.
+
+    With a client certificate, the client signs in by itself.
+    """
 
     base_url: str = Field(..., description="Base URL of the HSM server")
     session_id: str | None = Field(default=None, description="Session ID")
     session_token: str | None = Field(default=None, description="Session token")
+    client_cert: FilePath | None = Field(default=None, description="Client certificate (PEM file)")
+    client_key: FilePath | None = Field(
+        default=None,
+        description="Private key of the certificate (PEM file), unless it is in the same file",
+    )
+    ca_cert: FilePath | None = Field(
+        default=None,
+        description="Authorities that may issue the server's certificate (PEM file). "
+        "Default: the authorities that httpx trusts",
+    )
     timeout: float = Field(default=30.0, description="Request timeout in seconds")
     headers: dict[str, str] = Field(default_factory=dict, description="Custom headers")
     retry: RetryConfig | None = None
+
+    @model_validator(mode="after")
+    def _check_certificates(self) -> "HsmClientConfig":
+        if self.client_key and not self.client_cert:
+            raise ValueError("client_key needs client_cert")
+        uses_tls = self.base_url.lower().startswith("https://")
+        if (self.client_cert or self.ca_cert) and not uses_tls:
+            raise ValueError("client_cert and ca_cert need a base_url with https://")
+        return self

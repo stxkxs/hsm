@@ -48,9 +48,10 @@ cargo test --workspace
 HSM_ALLOW_INSECURE_TRANSPORT=true cargo run --bin hsm-server
 
 # Production: provide a server certificate, key, and a client-auth CA so the
-# crypto API is served over mutually-authenticated TLS:
+# crypto API is served over mutually-authenticated TLS, and a list of the clients
+# that may sign in (see docs/authentication.md):
 #   HSM_TLS_CERT=server.crt HSM_TLS_KEY=server.key HSM_TLS_CA=client-ca.crt \
-#     cargo run --bin hsm-server
+#     HSM_CLIENTS_FILE=clients.toml cargo run --release --bin hsm-server
 #
 # For encrypted persistent storage that survives restarts, also provide a data
 # directory and a master key. The master key also protects the audit log. It may
@@ -165,16 +166,17 @@ grpcurl -plaintext -d '{
 
 #### Authentication
 - **mTLS (Mutual TLS)**: All clients must present valid X.509 certificates signed by the HSM's CA
-- **OIDC/OAuth2**: Integration with identity providers (Okta, Auth0, Azure AD, Google)
-- **Session Management**: Time-limited sessions with automatic expiration
+- **Client List**: A file gives each client its namespace and roles, by the name in its certificate. [docs/authentication.md](docs/authentication.md) describes it
+- **OIDC/OAuth2**: Integration with identity providers (Okta, Auth0, Azure AD, Google), in the `hsm-auth` library only
+- **Session Management**: Time-limited sessions with automatic expiration, which only work with the client's certificate
 - **Rate Limiting**: Configurable per-client and per-namespace rate limits
 
 #### Authorization
 - **RBAC (Role-Based Access Control)**: Fine-grained permissions system
-  - `KeyAdmin`: Create, delete, rotate keys
-  - `KeyUser`: Sign, encrypt, decrypt operations
-  - `Auditor`: Read-only access to audit logs
-  - `NamespaceAdmin`: Manage namespace configuration
+  - `admin`: Everything in its namespace, such as deleting keys
+  - `operator`: Create, rotate and use keys
+  - `user`: Use keys
+  - `auditor`: Read-only access to the audit log and the metadata of keys
 - **ACLs (Access Control Lists)**: Per-key access restrictions
 - **Namespace Isolation**: Complete logical separation between tenants
 
@@ -756,11 +758,11 @@ ls -la /var/lib/hsm
 # Verify certificates
 openssl verify -CAfile ca-cert.pem client-cert.pem
 
-# Check certificate dates
-openssl x509 -in client-cert.pem -noout -dates
+# Check certificate dates, and the name (CN), which has to be in the list of clients
+openssl x509 -in client-cert.pem -noout -dates -subject
 
-# Enable debug logging
-export RUST_LOG=debug
+# The audit log has the reasons for refused sign-ins and requests
+grep '"event_type":"authentication"' "$HSM_AUDIT_DIR/audit.log" | tail
 ```
 
 **Performance degradation:**

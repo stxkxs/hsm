@@ -26,8 +26,8 @@
 //! │          │                          Extract identity fields      │
 //! │          │                          - Common Name (CN)           │
 //! │          │                          - Organization              │
-//! │          │                          - Organizational Unit (OU)  │
 //! │          │                          - Serial Number             │
+//! │          │                          Look up CN in ClientList    │
 //! │          │                                      │                │
 //! │          ▼                                      ▼                │
 //! │    ┌──────────────────────────────────────────────┐             │
@@ -75,13 +75,9 @@
 //! 3. **Identity Extraction**: Parse X.509 fields to extract client identity:
 //!    - **CN (Common Name)**: Primary client identifier
 //!    - **Organization**: Client's organizational affiliation
-//!    - **Organizational Unit (OU)**: Maps to namespace (default: "default")
 //!    - **Serial Number**: Unique certificate identifier for revocation
-//! 4. **Role Assignment**: Roles derived from CN pattern or cert extensions
-//!    - `admin` in CN → Admin role
-//!    - `operator` in CN → Operator role
-//!    - `auditor` in CN → Auditor role
-//!    - Default → User role
+//! 4. **Role Assignment**: A certificate only says who the client is. Its namespace and its
+//!    roles come from the [`ClientList`], and a client that isn't in the list is refused
 //!
 //! # RBAC Model
 //!
@@ -162,8 +158,7 @@
 //!
 //! Namespaces provide logical separation of keys and resources:
 //!
-//! - Extracted from certificate's Organizational Unit (OU) field
-//! - Default namespace: `"default"`
+//! - Each client has one namespace, which is in the [`ClientList`]
 //! - Clients can only access keys in authorized namespaces
 //! - Namespace access is explicitly granted via `NamespaceManager`
 //! - Prevents cross-tenant data access in multi-tenant deployments
@@ -180,6 +175,8 @@
 //! # Security Features
 //!
 //! ## Session Hijacking Detection
+//! - A session can belong to the certificate of the client. Its token is then worthless
+//!   without the private key
 //! - Stores client IP address and User-Agent at session creation
 //! - Validates IP consistency on each request (optional)
 //! - Increments `auth.session.hijacking_attempt` metric on mismatch
@@ -202,7 +199,7 @@
 //! ## Basic authentication and authorization
 //!
 //! ```rust,no_run
-//! use hsm_auth::{AuthService, Permission};
+//! use hsm_auth::{AuthService, ClientList, Permission};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! // Initialize auth service with certificates
@@ -210,7 +207,11 @@
 //! let server_cert = std::fs::read("server.pem")?;
 //! let server_key = std::fs::read("server.key")?;
 //!
-//! let auth_service = AuthService::new(&ca_cert, &server_cert, &server_key, 3600)?; // 1 hour session TTL
+//! // Which clients there are, and what they may do
+//! let clients: ClientList = serde_json::from_slice(&std::fs::read("clients.json")?)?;
+//!
+//! // 1 hour session TTL
+//! let auth_service = AuthService::new(&ca_cert, &server_cert, &server_key, clients, 3600)?;
 //!
 //! // Authenticate client and create session
 //! let client_cert_der = std::fs::read("client.der")?;
@@ -237,13 +238,14 @@
 //! ## Multi-layer authorization
 //!
 //! ```rust,no_run
-//! use hsm_auth::{AuthService, Permission};
+//! use hsm_auth::{AuthService, ClientList, Permission};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! # let ca_cert = std::fs::read("ca.pem")?;
 //! # let server_cert = std::fs::read("server.pem")?;
 //! # let server_key = std::fs::read("server.key")?;
-//! # let auth_service = AuthService::new(&ca_cert, &server_cert, &server_key, 3600)?;
+//! # let clients = ClientList::default();
+//! # let auth_service = AuthService::new(&ca_cert, &server_cert, &server_key, clients, 3600)?;
 //! # let client_cert_der = std::fs::read("client.der")?;
 //! # let result = auth_service.authenticate_and_create_session(&client_cert_der)?;
 //! # let identity = &result.session.identity;
@@ -345,7 +347,9 @@ pub mod session;
 pub use acl::{AclManager, KeyAcl, KeyId};
 pub use audit::{AuditEvent, AuditEventType, AuditLogger, AuditSeverity};
 pub use error::{AuthError, Result};
-pub use mtls::{CertificateValidator, ClientIdentity, MtlsAuthenticator};
+pub use mtls::{
+    CertificateValidator, ClientCertificate, ClientIdentity, ClientList, MtlsAuthenticator,
+};
 pub use namespace::NamespaceManager;
 pub use rate_limit::{RateLimitConfig, RateLimiter};
 pub use rbac::{Permission, PermissionFlags, RbacPolicy, Role};
@@ -380,9 +384,15 @@ impl AuthService {
         ca_cert: &[u8],
         server_cert: &[u8],
         server_key: &[u8],
+        clients: ClientList,
         session_ttl_seconds: i64,
     ) -> Result<Self> {
-        let authenticator = Arc::new(MtlsAuthenticator::new(ca_cert, server_cert, server_key)?);
+        let authenticator = Arc::new(MtlsAuthenticator::new(
+            ca_cert,
+            server_cert,
+            server_key,
+            clients,
+        )?);
         let rbac = Arc::new(RbacPolicy::new());
         let namespaces = Arc::new(NamespaceManager::new());
         let sessions = Arc::new(SessionManager::new(session_ttl_seconds));

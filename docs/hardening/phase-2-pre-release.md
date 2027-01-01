@@ -5,7 +5,7 @@
 >
 > | Fix | Implemented in |
 > | --- | --- |
-> | 1. RBAC roles from cert extensions | `crates/auth/src/mtls/authenticator.rs:277` — `extract_roles` reads OID `1.3.6.1.4.1.99999.1`, CN only as logged fallback |
+> | 1. RBAC roles from cert extensions | `crates/auth/src/mtls/clients.rs` — roles come from the server's list of clients, and nothing in a certificate gives one |
 > | 2. Webhook anti-SSRF URL validation | `crates/webhooks/src/config.rs:112` — `validate_url` requires https; `is_private_ip` (144) rejects loopback/link-local/private ranges |
 > | 3. RSA blind-signature constant-time compare | `crates/crypto-engine/src/blind/rsa_blind.rs:252` — `ct_eq` over key-size-padded bytes |
 > | 4. Secure file deletion | `crates/storage/src/files.rs` — `overwrite_and_remove`: overwrite with random bytes + `sync`, then remove. The [threat model](../formal-proofs/threat-model.md) says what this does not reach |

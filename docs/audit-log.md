@@ -57,14 +57,14 @@ The log also says who used the server, and whom it refused:
 
 | `event_type` | `operation` | Entry about |
 |---|---|---|
-| `authentication` | `login` | A sign-in, which only development builds have. If it failed, `client_id` is the name that was given |
+| `authentication` | `login` | A sign-in. If it failed, `client_id` is the common name in the client's certificate |
 | `authentication` | `logout` | A sign-out. It ends the session, also if the entry can't be written |
 | `authentication` | `authenticate` | A request without a valid session, for example because it has expired. If the request names a session, the entry says whose it is |
 | `access_denied` | What the client asked for, for example `delete_key` | A request that the server refused. The reason names the missing permission, or the namespace or key that the client may not use |
 
 The entry about a sign-in comes before the session, so nobody gets a session without an entry. If the client closes the connection in between, there is an entry but no session.
 
-Entries about a failed sign-in or a refused request also have `metadata`, which only the files show, not `GET /audit`:
+Entries about a sign-in or a refused request also have `metadata`, which only the files show, not `GET /audit`:
 
 | Name | Value |
 |---|---|
@@ -74,7 +74,7 @@ Entries about a failed sign-in or a refused request also have `metadata`, which 
 
 Clients without a session must not push the older entries out of the log. So only the first ten failed sign-ins in an hour, and the first ten requests without a valid session, have an entry each. When the hour is over, or when the server stops, one more entry has the number of the others. Only a crash loses this number. The server counts separately for each certificate, and for each client whose session is named, so that many requests of one kind don't hide the others.
 
-If a request names no session that the server knows, its entry has no namespace. It's then only in the files, not in `GET /audit`. A connection that fails before the first request, for example because the client has no valid certificate, is only in the output of the server.
+An entry has no namespace if the server refused a certificate, or if the request names no session that the server knows. It's then only in the files, not in `GET /audit`. The server knows a session until one hour after its end at most. A connection that fails before the first request, for example because the client has no valid certificate, is only in the output of the server.
 
 A request can also fail for another reason, for example because there is no such key or because the client sends too many requests. It has no entry then, with two exceptions: a change that fails has its two entries, and a signature that the key can't make or that isn't valid has one.
 

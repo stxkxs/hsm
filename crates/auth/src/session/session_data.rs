@@ -1,7 +1,7 @@
 use super::scope::{SessionScope, SessionTemplate};
 use super::token::{HashedToken, SessionToken};
 use super::{SessionId, TemplateId};
-use crate::mtls::ClientIdentity;
+use crate::mtls::{ClientCertificate, ClientIdentity};
 use crate::rbac::Permission;
 use hsm_time::{Duration, Timestamp};
 use sha2::{Digest, Sha256};
@@ -74,6 +74,9 @@ pub struct Session {
     /// TLS fingerprint (JA3) for hijacking detection
     pub tls_fingerprint: Option<String>,
 
+    /// The certificate that the session belongs to, if the client signed in with one
+    pub certificate: Option<ClientCertificate>,
+
     /// Session metadata for hijacking detection
     pub client_ip: Option<String>,
     pub user_agent: Option<String>,
@@ -129,6 +132,7 @@ impl Session {
             token_hash,
             operation_count: 0,
             tls_fingerprint: None,
+            certificate: None,
             client_ip: None,
             user_agent: None,
             scope: None,
@@ -190,6 +194,35 @@ impl Session {
         SessionCreationResult {
             session,
             token: result.token,
+        }
+    }
+
+    /// Create a session for a client that has signed in with a certificate.
+    ///
+    /// Only requests that come with the same certificate may use the session, and it
+    /// never lasts longer than the certificate.
+    pub fn create_for_certificate(
+        identity: ClientIdentity,
+        ttl_seconds: i64,
+        certificate: ClientCertificate,
+    ) -> SessionCreationResult {
+        let mut result = Self::create(identity, ttl_seconds);
+        result.session.certificate = Some(certificate);
+        result.session.end_with_certificate();
+        result
+    }
+
+    /// Whether a request may use this session that came with `certificate`
+    pub fn belongs_to(&self, certificate: Option<&ClientCertificate>) -> bool {
+        match &self.certificate {
+            Some(own) => certificate.is_some_and(|other| other.fingerprint == own.fingerprint),
+            None => true,
+        }
+    }
+
+    fn end_with_certificate(&mut self) {
+        if let Some(certificate) = &self.certificate {
+            self.expires_at = self.expires_at.min(certificate.expires_at);
         }
     }
 
@@ -297,5 +330,6 @@ impl Session {
     /// Extend the session expiration
     pub fn extend(&mut self, additional_seconds: i64) {
         self.expires_at += Duration::seconds(additional_seconds);
+        self.end_with_certificate();
     }
 }

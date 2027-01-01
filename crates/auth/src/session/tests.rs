@@ -1,6 +1,9 @@
+use super::manager::MAX_SESSIONS_OF_A_CLIENT;
 use super::*;
-use crate::mtls::ClientIdentity;
+use crate::mtls::cert_validator::CertFingerprint;
+use crate::mtls::{ClientCertificate, ClientIdentity};
 use crate::rbac::{Permission, Role};
+use hsm_time::{Duration, Timestamp};
 
 fn create_test_identity(cn: &str) -> ClientIdentity {
     ClientIdentity::new(
@@ -322,6 +325,150 @@ fn test_hijacking_detection_ip() {
             None,
         )
         .is_err());
+}
+
+// === Sessions of a certificate ===
+
+/// The certificate with this content, which is valid for `validity` from now on
+fn certificate(content: &[u8], validity: Duration) -> ClientCertificate {
+    ClientCertificate {
+        common_name: Some("client1".to_string()),
+        organization: None,
+        serial_number: "123456".to_string(),
+        expires_at: Timestamp::now() + validity,
+        fingerprint: CertFingerprint::from_der(content),
+    }
+}
+
+#[test]
+#[allow(deprecated)] // validate_session has to refuse the session, too
+fn a_session_of_a_certificate_needs_the_same_certificate() {
+    let manager = SessionManager::new(3600);
+    let [own, other] = [b"own", b"new"].map(|content| certificate(content, Duration::days(1)));
+    let SessionCreationResult { session, token } =
+        manager.create_session_for_certificate(create_test_identity("client1"), own.clone());
+    let validate = |certificate: Option<&ClientCertificate>| {
+        manager.validate_session_with_certificate(&session.id, &token, certificate)
+    };
+
+    assert_eq!(validate(Some(&own)).unwrap().id, session.id);
+    for certificate in [Some(&other), None] {
+        let error = validate(certificate).unwrap_err().to_string();
+        assert_eq!(
+            error, "Invalid session: The session belongs to another client certificate",
+            "{certificate:?}"
+        );
+    }
+    let guess = SessionToken::new();
+    assert!(manager
+        .validate_session_with_certificate(&session.id, &guess, Some(&own))
+        .is_err());
+
+    // Nothing else gives access without the certificate.
+    let id = &session.id;
+    assert!(manager.validate_session_with_token(id, &token).is_err());
+    assert!(manager
+        .validate_scoped_session(id, &token, None, None)
+        .is_err());
+    assert!(manager
+        .validate_session_with_metadata(id, &token, None, None, None)
+        .is_err());
+    assert!(manager.validate_session(id).is_err());
+
+    // A session without a certificate doesn't need one.
+    let result = manager.create_session(create_test_identity("client1"));
+    for certificate in [Some(&own), None] {
+        assert!(manager
+            .validate_session_with_certificate(&result.session.id, &result.token, certificate)
+            .is_ok());
+    }
+}
+
+#[test]
+fn a_session_never_lasts_longer_than_the_certificate() {
+    let manager = SessionManager::new(3600);
+    let create = |certificate: &ClientCertificate| {
+        let identity = create_test_identity("client1");
+        manager.create_session_for_certificate(identity, certificate.clone())
+    };
+
+    let short = certificate(b"short", Duration::minutes(5));
+    let id = create(&short).session.id;
+    let end = || manager.get_session(&id).unwrap().expires_at;
+    assert_eq!(end(), short.expires_at);
+    manager.extend_session(&id, 3600).unwrap();
+    assert_eq!(end(), short.expires_at);
+
+    let long = certificate(b"long", Duration::days(1));
+    let session = create(&long).session;
+    assert_eq!(
+        session.expires_at,
+        session.created_at + Duration::seconds(3600)
+    );
+
+    let expired = certificate(b"expired", Duration::seconds(-1));
+    let SessionCreationResult { session, token } = create(&expired);
+    assert!(matches!(
+        manager.validate_session_with_certificate(&session.id, &token, Some(&expired)),
+        Err(crate::AuthError::SessionExpired)
+    ));
+}
+
+/// Otherwise, a client could fill the memory of the server.
+#[test]
+fn a_client_has_a_limited_number_of_sessions() {
+    let manager = SessionManager::new(3600);
+    let own = certificate(b"own", Duration::days(1));
+    let sign_in =
+        |name| manager.create_session_for_certificate(create_test_identity(name), own.clone());
+    let can_use = |result: &SessionCreationResult| {
+        manager
+            .validate_session_with_certificate(&result.session.id, &result.token, Some(&own))
+            .is_ok()
+    };
+    let other_client = sign_in("client2");
+    let sessions: Vec<_> = (0..MAX_SESSIONS_OF_A_CLIENT)
+        .map(|_| sign_in("client1"))
+        .collect();
+    for result in &sessions[..2] {
+        let mut session = manager.sessions.get_mut(&result.session.id).unwrap();
+        session.last_accessed = Timestamp::now() - Duration::minutes(1);
+    }
+    assert!(can_use(&sessions[0]));
+
+    // One more ends the session that the client hasn't used for the longest time.
+    let newest = sign_in("client1");
+    assert!(!can_use(&sessions[1]));
+    for result in [&other_client, &sessions[0], &sessions[2], &newest] {
+        assert!(can_use(result));
+    }
+    let count = manager.active_session_count();
+    assert_eq!(count, MAX_SESSIONS_OF_A_CLIENT + 1);
+}
+
+#[test]
+fn a_delegated_session_needs_the_certificate_of_its_parent() {
+    let manager = SessionManager::new(3600);
+    let own = certificate(b"own", Duration::days(1));
+    let parent = create_test_identity("client1");
+    let id = manager
+        .create_session_for_certificate(parent, own.clone())
+        .session
+        .id;
+    {
+        let mut session = manager.sessions.get_mut(&id).unwrap();
+        session.allow_delegation = true;
+        session.max_delegation_depth = 1;
+    }
+    let SessionCreationResult { session, token } = manager
+        .delegate_session(&id, SessionScope::new(), 60)
+        .unwrap();
+    assert!(manager
+        .validate_session_with_token(&session.id, &token)
+        .is_err());
+    assert!(manager
+        .validate_session_with_certificate(&session.id, &token, Some(&own))
+        .is_ok());
 }
 
 #[test]

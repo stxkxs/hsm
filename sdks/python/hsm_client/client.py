@@ -6,9 +6,11 @@ Main client class for interacting with the HSM server.
 
 import asyncio
 import random
+import ssl
 import time
 from collections.abc import AsyncIterator
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -16,6 +18,7 @@ import httpx
 
 from hsm_client.crypto import normalize_to_base64
 from hsm_client.exceptions import (
+    AuthenticationError,
     HsmError,
     NetworkError,
     TimeoutError,
@@ -61,6 +64,7 @@ class TokenManager:
     ) -> None:
         self._session_id = session_id
         self._session_token = session_token
+        self._renew_at: float | None = None
         self._operation_count = 0
         self._max_operations = max_operations_before_rotation
 
@@ -72,21 +76,32 @@ class TokenManager:
     def session_token(self) -> str | None:
         return self._session_token
 
-    def set_credentials(self, session_id: str, session_token: str) -> None:
-        """Set new credentials."""
+    def set_credentials(
+        self,
+        session_id: str,
+        session_token: str,
+        expires_in: float | None = None,
+    ) -> None:
+        """Set new credentials, which are valid for ``expires_in`` seconds if that is known."""
         self._session_id = session_id
         self._session_token = session_token
+        self._renew_at = None if expires_in is None else time.monotonic() + 0.9 * expires_in
         self._operation_count = 0
 
     def clear_credentials(self) -> None:
         """Clear credentials."""
         self._session_id = None
         self._session_token = None
+        self._renew_at = None
         self._operation_count = 0
 
     def is_authenticated(self) -> bool:
         """Check if authenticated."""
         return self._session_id is not None and self._session_token is not None
+
+    def ends_soon(self) -> bool:
+        """Check if less than a tenth of the session's time is left."""
+        return self._renew_at is not None and time.monotonic() >= self._renew_at
 
     def get_authorization_header(self) -> str | None:
         """Get authorization header value."""
@@ -212,6 +227,19 @@ class RetryStrategy:
         await asyncio.sleep(delay)
 
 
+def _tls_settings(config: HsmClientConfig) -> ssl.SSLContext | bool:
+    """Return the TLS settings for httpx."""
+    if config.ca_cert:
+        context = ssl.create_default_context(cafile=config.ca_cert)
+    elif config.client_cert:
+        context = httpx.create_ssl_context()
+    else:
+        return True
+    if config.client_cert:
+        context.load_cert_chain(config.client_cert, config.client_key)
+    return context
+
+
 class HsmClient:
     """HSM Client for interacting with HSM server."""
 
@@ -222,7 +250,9 @@ class HsmClient:
         self._token_manager = TokenManager(config.session_id, config.session_token)
         self._circuit_breaker = CircuitBreaker()
         self._retry_strategy = RetryStrategy(config.retry)
-        self._client = httpx.AsyncClient(timeout=config.timeout)
+        self._signs_in = config.client_cert is not None
+        self._sign_in_lock = asyncio.Lock()
+        self._client = httpx.AsyncClient(timeout=config.timeout, verify=_tls_settings(config))
         self.keys = KeyManager(self)
 
     async def __aenter__(self) -> "HsmClient":
@@ -240,18 +270,52 @@ class HsmClient:
         method: str,
         path: str,
         body: dict[str, Any] | None = None,
+    ) -> Any:
+        """Make a request. A client with a certificate signs in for it if necessary."""
+        if not self._signs_in or path in ("/health", "/ready"):
+            session = self._token_manager.get_authorization_header()
+            return await self._send(method, path, body, session)
+
+        session = await self._session()
+        try:
+            return await self._send(method, path, body, session)
+        except AuthenticationError:
+            # The server may have forgotten the session, for example because of a restart.
+            session = await self._session(refused=session)
+            return await self._send(method, path, body, session)
+
+    async def _session(self, refused: str | None = None) -> str:
+        """Return the authorization header of a session, and sign in if there is none.
+
+        ``refused`` is the header of a session that the server has refused.
+        """
+        # Requests that run at the same time share one sign-in.
+        async with self._sign_in_lock:
+            session = self._token_manager.get_authorization_header()
+            if session and session != refused and not self._token_manager.ends_soon():
+                return session
+            answer = await self._send("POST", "/auth/login")
+            session_id, _, session_token = answer["token"].partition(":")
+            self._token_manager.set_credentials(session_id, session_token, answer["expires_in"])
+            return f"Bearer {answer['token']}"
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        authorization: str | None = None,
         attempt: int = 0,
     ) -> Any:
-        """Make an HTTP request."""
+        """Send an HTTP request, and repeat it after temporary failures."""
         if not self._circuit_breaker.can_request():
             raise HsmError("Circuit breaker is open", code="CIRCUIT_OPEN")
 
         url = f"{self._base_url}{path}"
         headers = {"Content-Type": "application/json", **self._headers}
 
-        auth_header = self._token_manager.get_authorization_header()
-        if auth_header:
-            headers["Authorization"] = auth_header
+        if authorization:
+            headers["Authorization"] = authorization
 
         try:
             response = await self._client.request(
@@ -270,7 +334,7 @@ class HsmClient:
 
                 if self._retry_strategy.should_retry(response.status_code, attempt):
                     await self._retry_strategy.sleep(attempt)
-                    return await self._request(method, path, body, attempt + 1)
+                    return await self._send(method, path, body, authorization, attempt + 1)
 
                 raise parse_error_response(response.status_code, error_body)
 
@@ -285,14 +349,19 @@ class HsmClient:
             self._circuit_breaker.record_failure()
             if self._retry_strategy.should_retry_error(e, attempt):
                 await self._retry_strategy.sleep(attempt)
-                return await self._request(method, path, body, attempt + 1)
+                return await self._send(method, path, body, authorization, attempt + 1)
             raise TimeoutError(str(e) or "Request timed out") from e
 
         except httpx.NetworkError as e:
             self._circuit_breaker.record_failure()
             if self._retry_strategy.should_retry_error(e, attempt):
                 await self._retry_strategy.sleep(attempt)
-                return await self._request(method, path, body, attempt + 1)
+                return await self._send(method, path, body, authorization, attempt + 1)
+            raise NetworkError(str(e) or "The connection was closed") from e
+
+        except ssl.SSLError as e:
+            # The server has refused the certificate. httpx doesn't translate this error.
+            self._circuit_breaker.record_failure()
             raise NetworkError(str(e)) from e
 
     async def _get(self, path: str) -> Any:
@@ -550,15 +619,21 @@ def create_client(
     *,
     session_id: str | None = None,
     session_token: str | None = None,
+    client_cert: str | Path | None = None,
+    client_key: str | Path | None = None,
+    ca_cert: str | Path | None = None,
     timeout: float = 30.0,
     headers: dict[str, str] | None = None,
     retry: RetryConfig | None = None,
 ) -> HsmClient:
-    """Create a new HSM client."""
+    """Create a new HSM client. See :class:`HsmClientConfig` for the options."""
     config = HsmClientConfig(
         base_url=base_url,
         session_id=session_id,
         session_token=session_token,
+        client_cert=None if client_cert is None else Path(client_cert),
+        client_key=None if client_key is None else Path(client_key),
+        ca_cert=None if ca_cert is None else Path(ca_cert),
         timeout=timeout,
         headers=headers or {},
         retry=retry,

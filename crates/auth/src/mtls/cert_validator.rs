@@ -395,44 +395,6 @@ impl CertificateValidator {
         Ok(())
     }
 
-    /// Extract common name from certificate subject
-    pub fn extract_common_name(cert_der: &[u8]) -> Result<String> {
-        let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
-            AuthError::CertificateParsingError(format!("DER parsing failed: {}", e))
-        })?;
-
-        for attr in cert.subject().iter_common_name() {
-            if let Ok(cn) = attr.as_str() {
-                return Ok(cn.to_string());
-            }
-        }
-        Err(AuthError::IdentityNotFound)
-    }
-
-    /// Extract organization from certificate subject
-    pub fn extract_organization(cert_der: &[u8]) -> Option<String> {
-        let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
-
-        for attr in cert.subject().iter_organization() {
-            if let Ok(org) = attr.as_str() {
-                return Some(org.to_string());
-            }
-        }
-        None
-    }
-
-    /// Extract organizational unit from certificate subject
-    pub fn extract_organizational_unit(cert_der: &[u8]) -> Option<String> {
-        let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
-
-        for attr in cert.subject().iter_organizational_unit() {
-            if let Ok(ou) = attr.as_str() {
-                return Some(ou.to_string());
-            }
-        }
-        None
-    }
-
     /// Get certificate serial number as a hex string
     pub fn get_serial_number(cert_der: &[u8]) -> Result<String> {
         let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {

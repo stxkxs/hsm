@@ -6,8 +6,15 @@
 
 import { CircuitBreaker, RetryStrategy, TokenManager } from './auth';
 import { normalizeToBase64 } from './crypto';
-import { HsmError, NetworkError, parseErrorResponse, TimeoutError } from './errors';
+import {
+  AuthenticationError,
+  HsmError,
+  NetworkError,
+  parseErrorResponse,
+  TimeoutError,
+} from './errors';
 import { KeyManager, type KeyManagerClient } from './keys';
+import { createMtlsFetch, type Fetch } from './mtls';
 import type {
   AuditLogOptions,
   AuditLogResponse,
@@ -45,6 +52,10 @@ export class HsmClient implements KeyManagerClient {
   private readonly tokenManager: TokenManager;
   private readonly circuitBreaker: CircuitBreaker;
   private readonly retryStrategy: RetryStrategy;
+  /** Sends requests with the client certificate, if there is one */
+  private readonly mtlsFetch?: Fetch;
+  /** The sign-in that is running */
+  private signingIn?: Promise<string>;
 
   /** Key management operations */
   public readonly keys: KeyManager;
@@ -59,6 +70,12 @@ export class HsmClient implements KeyManagerClient {
     });
     this.circuitBreaker = new CircuitBreaker();
     this.retryStrategy = new RetryStrategy(config.retry);
+    if (config.mtls) {
+      if (!/^https:/i.test(this.baseUrl)) {
+        throw new HsmError('mtls needs a baseUrl with https://');
+      }
+      this.mtlsFetch = createMtlsFetch(config.mtls);
+    }
     this.keys = new KeyManager(this);
   }
 
@@ -66,7 +83,60 @@ export class HsmClient implements KeyManagerClient {
   // HTTP Request Helpers
   // ===========================================================================
 
-  private async request<T>(method: string, path: string, body?: unknown, attempt = 0): Promise<T> {
+  /** Make a request. A client with a certificate signs in for it if necessary. */
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    if (!this.mtlsFetch || path === '/health' || path === '/ready') {
+      return this.send(method, path, body, this.tokenManager.getAuthorizationHeader());
+    }
+
+    const session = await this.session();
+    try {
+      return await this.send(method, path, body, session);
+    } catch (error) {
+      if (!(error instanceof AuthenticationError)) {
+        throw error;
+      }
+      // The server may have forgotten the session, for example because of a restart.
+      return this.send(method, path, body, await this.session(session));
+    }
+  }
+
+  /**
+   * Get the authorization header of a session, and sign in if there is none
+   *
+   * `refused` is the header of a session that the server has refused.
+   */
+  private async session(refused?: string): Promise<string> {
+    const session = this.tokenManager.getAuthorizationHeader();
+    if (session && session !== refused && !this.tokenManager.endsSoon()) {
+      return session;
+    }
+    // Requests that run at the same time share one sign-in.
+    this.signingIn ??= this.signIn().finally(() => {
+      this.signingIn = undefined;
+    });
+    return this.signingIn;
+  }
+
+  private async signIn(): Promise<string> {
+    const answer = await this.send<{ token: string; expires_in: number }>('POST', '/auth/login');
+    const separator = answer.token.indexOf(':');
+    this.tokenManager.setCredentials(
+      answer.token.slice(0, separator),
+      answer.token.slice(separator + 1),
+      answer.expires_in
+    );
+    return `Bearer ${answer.token}`;
+  }
+
+  /** Send a request, and repeat it after temporary failures */
+  private async send<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    authorization?: string | null,
+    attempt = 0
+  ): Promise<T> {
     // Check circuit breaker
     if (!this.circuitBreaker.canRequest()) {
       throw new HsmError('Circuit breaker is open', { code: 'CIRCUIT_OPEN' });
@@ -78,17 +148,15 @@ export class HsmClient implements KeyManagerClient {
       ...this.headers,
     };
 
-    // Add authorization header if authenticated
-    const authHeader = this.tokenManager.getAuthorizationHeader();
-    if (authHeader) {
-      headers.Authorization = authHeader;
+    if (authorization) {
+      headers.Authorization = authorization;
     }
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const response = await fetch(url, {
+      const response = await (this.mtlsFetch ?? fetch)(url, {
         method,
         headers,
         body: body ? JSON.stringify(body) : undefined,
@@ -104,7 +172,7 @@ export class HsmClient implements KeyManagerClient {
         // Check if we should retry
         if (this.retryStrategy.shouldRetry(response.status, attempt)) {
           await this.retryStrategy.sleep(attempt);
-          return this.request(method, path, body, attempt + 1);
+          return this.send(method, path, body, authorization, attempt + 1);
         }
 
         throw parseErrorResponse(response.status, errorBody);
@@ -136,7 +204,7 @@ export class HsmClient implements KeyManagerClient {
         if (this.retryStrategy.shouldRetryError(error, attempt)) {
           this.circuitBreaker.recordFailure();
           await this.retryStrategy.sleep(attempt);
-          return this.request(method, path, body, attempt + 1);
+          return this.send(method, path, body, authorization, attempt + 1);
         }
 
         this.circuitBreaker.recordFailure();

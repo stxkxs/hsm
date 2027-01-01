@@ -1,5 +1,6 @@
 //! HSM Client Types
 
+use crate::mtls::MtlsConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -381,6 +382,8 @@ pub struct ClientConfig {
     pub base_url: String,
     pub session_id: Option<String>,
     pub session_token: Option<String>,
+    /// Certificate of the client. With one, the client signs in by itself.
+    pub mtls: Option<MtlsConfig>,
     pub timeout: Duration,
     pub headers: HashMap<String, String>,
     pub retry: Option<RetryConfig>,
@@ -392,6 +395,7 @@ impl Default for ClientConfig {
             base_url: String::new(),
             session_id: None,
             session_token: None,
+            mtls: None,
             timeout: Duration::from_secs(30),
             headers: HashMap::new(),
             retry: None,

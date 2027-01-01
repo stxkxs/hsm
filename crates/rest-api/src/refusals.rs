@@ -2,7 +2,7 @@
 //! not signed in or lacks a permission.
 
 use crate::error::{ApiError, Refusal, Result};
-use crate::middleware::{AppState, ClientCertificate};
+use crate::middleware::AppState;
 use axum::{
     extract::{ConnectInfo, MatchedPath, RawPathParams, Request, State},
     http::{request::Parts, Method},
@@ -11,7 +11,7 @@ use axum::{
     Extension, RequestPartsExt,
 };
 use hsm_audit::{AuditEvent, AuditEventBuilder, EventType};
-use hsm_auth::ClientIdentity;
+use hsm_auth::{ClientCertificate, ClientIdentity};
 use hsm_key_manager::KeyId;
 use serde_json::json;
 use std::collections::HashMap;
@@ -34,7 +34,7 @@ struct Attempts {
     /// The client whose session the requests name. Empty if there is none.
     namespace: String,
     client: String,
-    /// See [`ClientCertificate`]
+    /// The common name in the certificate of the connection
     certificate: Option<String>,
 }
 
@@ -181,7 +181,7 @@ async fn log_failure(state: &AppState, entry: AuditEventBuilder, reason: &str) -
 }
 
 /// What a client asked for, and where it is
-fn origin(request: &Parts) -> serde_json::Value {
+pub(crate) fn origin(request: &Parts) -> serde_json::Value {
     let address = request.extensions.get::<ConnectInfo<SocketAddr>>();
     json!({
         "request": beginning(&format!("{} {}", request.method, request.uri.path())),
@@ -191,8 +191,8 @@ fn origin(request: &Parts) -> serde_json::Value {
 }
 
 fn certificate(request: &Parts) -> Option<String> {
-    let ClientCertificate(name) = request.extensions.get()?;
-    name.as_deref().map(beginning)
+    let certificate = request.extensions.get::<ClientCertificate>()?;
+    certificate.common_name.as_deref().map(beginning)
 }
 
 /// The name of an operation. If the server did not refuse it, its entry has the same.

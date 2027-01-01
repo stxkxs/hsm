@@ -29,7 +29,8 @@ pub fn create_router(state: AppState) -> Router {
     // Public routes (no auth required)
     let public_routes = Router::new()
         .route("/health", get(handlers::health_check))
-        .route("/ready", get(handlers::ready_check));
+        .route("/ready", get(handlers::ready_check))
+        .route("/auth/login", post(handlers::login));
 
     #[cfg(debug_assertions)]
     let public_routes = public_routes.route("/auth/dev-login", post(handlers::dev_login));

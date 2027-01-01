@@ -10,6 +10,7 @@ import type { RetryConfig, SessionScope } from './types';
 export class TokenManager {
   private sessionId: string | null = null;
   private sessionToken: string | null = null;
+  private renewAt = Number.POSITIVE_INFINITY;
   private operationCount = 0;
   private readonly maxOperationsBeforeRotation: number;
   private onTokenRotation?: (newToken: string) => Promise<void>;
@@ -36,10 +37,12 @@ export class TokenManager {
     return this.sessionToken;
   }
 
-  /** Set new credentials */
-  setCredentials(sessionId: string, sessionToken: string): void {
+  /** Set new credentials, which are valid for `expiresIn` seconds if that is known */
+  setCredentials(sessionId: string, sessionToken: string, expiresIn?: number): void {
     this.sessionId = sessionId;
     this.sessionToken = sessionToken;
+    this.renewAt =
+      expiresIn === undefined ? Number.POSITIVE_INFINITY : performance.now() + 900 * expiresIn;
     this.operationCount = 0;
   }
 
@@ -47,12 +50,18 @@ export class TokenManager {
   clearCredentials(): void {
     this.sessionId = null;
     this.sessionToken = null;
+    this.renewAt = Number.POSITIVE_INFINITY;
     this.operationCount = 0;
   }
 
   /** Check if authenticated */
   isAuthenticated(): boolean {
     return this.sessionId !== null && this.sessionToken !== null;
+  }
+
+  /** Check if less than a tenth of the session's time is left */
+  endsSoon(): boolean {
+    return performance.now() >= this.renewAt;
   }
 
   /** Get authorization header value */

@@ -13,6 +13,7 @@ It describes the design and its limits. It is not a list of known defects. None 
 | Master key | Read at start from Shamir shares, a file or an environment variable, then kept in memory | Held in a type that wipes it and keeps it out of debug output |
 | Audit log | `HSM_AUDIT_DIR` | Hash chain and checkpoint; see [Someone with access to the disk](#someone-with-access-to-the-disk) |
 | Session tokens | Memory of the server, as hashes | Compared in constant time |
+| List of clients | The file named by `HSM_CLIENTS_FILE` | The permissions of the file. Whoever can change it decides who may use the keys after the next start |
 | Private key of the TLS certificate | The file named by `HSM_TLS_KEY` | The permissions of the file |
 
 ## Attackers
@@ -27,7 +28,8 @@ This attacker can read, change, drop and repeat traffic.
 
 **Limits**
 
-- The server does not check whether a certificate was revoked. A stolen one is accepted until it expires or the authority is replaced.
+- The server does not check whether a certificate was revoked. A stolen one is accepted until it expires, or until its name is removed from the list of clients and the server is restarted. After that, it can open connections but not sign in.
+- The server trusts the authority. Whoever gets a certificate with a name in the list of clients from it can sign in as this client.
 - Metrics and health checks are plain HTTP without a login, on their own port.
 
 ### A client with a valid session
@@ -37,7 +39,7 @@ This attacker can send any request and choose the next one by the answers to the
 **Controls**, in the order in which a request meets them:
 
 1. A limit of 10,000 requests per second for the whole server.
-2. The session token, which has to match and must not have expired.
+2. The session token, which has to match and must not have expired. It only works over connections with the certificate that the client signed in with.
 3. Limits of 100 requests per second for each client and 1,000 for each namespace.
 4. The role of the client (`crates/auth/src/rbac`).
 5. The namespace: a client can only use the keys and read the audit entries of its own.
@@ -56,9 +58,9 @@ The REST API has no endpoint for importing keys, changing access lists or backup
 
 **Limits**
 
-- A session is not tied to the client's certificate or address. Anyone who has the token, and a certificate that the server accepts, can use the session.
+- A session is not tied to the client's address. Whoever has the token and the private key of the certificate can use it from anywhere.
 - A new key's access list is open, so every client of the namespace can use the key if its role allows it.
-- Release builds have no way to sign in. The only login, `/auth/dev-login`, exists in debug builds.
+- Debug builds have a second login, `/auth/dev-login`, with a password that everyone knows. Its sessions work with any certificate that the server accepts. Release builds don't have it.
 
 ### Someone with access to the disk
 
@@ -91,6 +93,7 @@ The code compares secrets in constant time, and tests look for differences. [con
 
 - The rate limits above.
 - At most 1,000 connections at a time, and 10 seconds for a TLS handshake. Both are settings.
+- At most 1,000 sessions for each client. One more ends the session that the client hasn't used for the longest time.
 - 1 MiB per request and 30 seconds until an answer.
 
 **Limits**
@@ -122,8 +125,10 @@ RSA, ECDSA and Ed25519 are not safe against this attacker. `crates/crypto-engine
 | A client signs with a key that was made for encryption | 403, with an entry in the audit log |
 | Someone changes one bit of a stored key file | The server repairs it from the journal or refuses to start |
 | Someone repeats recorded traffic | TLS rejects it |
+| Someone signs in with a certificate that isn't in the list of clients | 401, with the reason in the audit log |
+| A client uses the session token of another one | 401, with an entry in the audit log |
 
 ## Standards
 
 - **FIPS 140.** The HSM is not validated. `crates/crypto-engine/src/fips` has self-tests with known answers, but the server does not run them.
-- **Personal data.** Audit entries name the client by the common name of its identity, which can be the name of a person. Those about failed sign-ins and refused requests also have the address that the connection came from.
+- **Personal data.** Audit entries name the client by the common name of its identity, which can be the name of a person. Those about sign-ins and refused requests also have the address that the connection came from.

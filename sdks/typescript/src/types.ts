@@ -26,7 +26,7 @@ export interface GenerateKeyRequest {
   algorithm: KeyAlgorithm;
   /** Key purpose */
   purpose: KeyPurpose;
-  /** Namespace for the key (default: "default") */
+  /** Namespace for the key (default: the client's own namespace) */
   namespace?: string;
   /** Optional labels/tags for the key */
   labels?: Record<string, string>;
@@ -306,12 +306,27 @@ export interface HsmClientConfig {
   sessionId?: string;
   /** Session token for authentication */
   sessionToken?: string;
+  /** Client certificate (Node.js only). With one, the client signs in by itself. */
+  mtls?: MtlsConfig;
   /** Request timeout in milliseconds (default: 30000) */
   timeout?: number;
   /** Custom headers to include in requests */
   headers?: Record<string, string>;
   /** Retry configuration */
   retry?: RetryConfig;
+}
+
+/** Client certificate for mutual TLS, in PEM format */
+export interface MtlsConfig {
+  /** Certificate of the client, followed by the intermediate certificates if there are any */
+  cert: string | Uint8Array;
+  /** Private key of the certificate */
+  key: string | Uint8Array;
+  /**
+   * Authorities that may issue the certificate of the server (default: the authorities that
+   * Node.js trusts)
+   */
+  ca?: string | Uint8Array;
 }
 
 /** Retry configuration */

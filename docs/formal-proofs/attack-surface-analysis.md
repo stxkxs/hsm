@@ -10,7 +10,7 @@ This document lists every way into the HSM and what limits it. [threat-model.md]
 | Metrics and health | Port 9090, all interfaces | Anyone who can reach the port |
 | Key storage | `HSM_DATA_DIR` | Whoever can read or write the volume |
 | Audit log | `HSM_AUDIT_DIR` | Whoever can read or write the volume |
-| Settings | Command line and environment | Whoever starts the server |
+| Settings | Command line, environment and list of clients | Whoever starts the server or can write the list |
 | Outgoing requests | Addresses of webhooks | `admin` clients |
 | Dependencies | `Cargo.lock` | Authors of the crates |
 
@@ -21,6 +21,7 @@ This document lists every way into the HSM and what limits it. [threat-model.md]
 | Endpoints | Permission |
 |---|---|
 | `GET /health`, `GET /ready` | None |
+| `POST /auth/login` | A certificate whose name is in the list of clients |
 | `POST /auth/dev-login`, in debug builds only | None |
 | `GET /auth/me`, `POST /auth/logout` | A session |
 | `POST /keys` | `GenerateKey` |
@@ -63,6 +64,8 @@ This document lists every way into the HSM and what limits it. [threat-model.md]
 ## Settings
 
 The server takes its settings from command-line options and environment variables. It accepts `--config`, but does not read the file. The formats and checks in `crates/config` are not used by the server.
+
+`HSM_CLIENTS_FILE` names the list of clients, a TOML file that gives each one its namespace and roles. The server reads it once, when it starts, and does not start if the list has a mistake. [authentication.md](../authentication.md) describes it.
 
 `HSM_ALLOW_INSECURE_TRANSPORT=true` turns off the requirement for TLS and client certificates. The server logs a warning when it is set.
 

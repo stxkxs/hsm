@@ -12,10 +12,11 @@ use axum::{
 };
 use hsm_audit::AsyncAuditLogger;
 use hsm_auth::{
-    AclManager, ClientIdentity, NamespaceManager, RateLimiter, RbacPolicy, Session, SessionId,
-    SessionManager, SessionToken,
+    AclManager, ClientCertificate, ClientIdentity, ClientList, NamespaceManager, RateLimiter,
+    RbacPolicy, Session, SessionId, SessionManager, SessionToken,
 };
 use hsm_key_manager::{DefaultKeyManager, KeyManager};
+use hsm_time::Timestamp;
 use hsm_webhooks::WebhookRegistry;
 use std::sync::Arc;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
@@ -25,6 +26,8 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 pub struct AppState {
     /// Session manager for authentication
     pub sessions: Arc<SessionManager>,
+    /// The clients that may sign in with a certificate. Nobody may by default.
+    pub clients: Arc<ClientList>,
     /// Key manager for key operations
     pub key_manager: Arc<dyn KeyManager>,
     /// Rate limiter for request throttling
@@ -57,6 +60,7 @@ impl AppState {
     pub fn new(sessions: Arc<SessionManager>) -> Self {
         Self {
             sessions,
+            clients: Arc::default(),
             key_manager: Arc::new(DefaultKeyManager::new()),
             rate_limiter: Arc::new(RateLimiter::new()),
             failed_sign_ins: Arc::default(),
@@ -77,6 +81,7 @@ impl AppState {
     ) -> Self {
         Self {
             sessions,
+            clients: Arc::default(),
             key_manager,
             rate_limiter: Arc::new(RateLimiter::new()),
             failed_sign_ins: Arc::default(),
@@ -88,6 +93,15 @@ impl AppState {
             changes: Arc::default(),
             start_time: std::time::Instant::now(),
         }
+    }
+
+    /// Let these clients sign in with their certificates.
+    ///
+    /// The server has to check the certificates, and to add the [`ClientCertificate`] of a
+    /// connection to the extensions of its requests.
+    pub fn with_clients(mut self, clients: ClientList) -> Self {
+        self.clients = Arc::new(clients);
+        self
     }
 
     /// Attach a tamper-evident audit logger to this state.
@@ -126,18 +140,17 @@ pub fn extract_bearer_token(auth_header: &str) -> Option<&str> {
 
 /// The session that a request belongs to
 #[derive(Debug, Clone)]
-pub struct CurrentSession(pub SessionId);
-
-/// The common name in the certificate of the client, if it has one.
-///
-/// A server that checks certificates adds this to the extensions of each request, for the
-/// audit log.
-#[derive(Debug, Clone)]
-pub struct ClientCertificate(pub Option<String>);
+pub struct CurrentSession {
+    /// The session's ID
+    pub id: SessionId,
+    /// When the client signed in
+    pub created_at: Timestamp,
+}
 
 /// Authentication middleware
 ///
-/// Validates the session token from the Authorization header.
+/// Validates the session token from the Authorization header. If the client signed in with a
+/// certificate, the request also has to come over a connection with this certificate.
 pub async fn auth_middleware(
     State(state): State<AppState>,
     request: Request,
@@ -150,7 +163,8 @@ pub async fn auth_middleware(
     }
 
     let (mut parts, body) = request.into_parts();
-    let session = match find_session(&state.sessions, &parts.headers) {
+    let certificate = parts.extensions.get::<ClientCertificate>();
+    let session = match find_session(&state.sessions, &parts.headers, certificate) {
         Ok(session) => session,
         Err(NoSession {
             namespace,
@@ -165,7 +179,10 @@ pub async fn auth_middleware(
 
     // Store identity and session in request extensions for handlers
     parts.extensions.insert(session.identity);
-    parts.extensions.insert(CurrentSession(session.id));
+    parts.extensions.insert(CurrentSession {
+        id: session.id,
+        created_at: session.created_at,
+    });
 
     // Increment metrics
     metrics::counter!("rest_api.requests.authenticated").increment(1);
@@ -183,7 +200,11 @@ struct NoSession {
 }
 
 /// Find the session whose token is in the Authorization header.
-fn find_session(sessions: &SessionManager, headers: &HeaderMap) -> Result<Session, NoSession> {
+fn find_session(
+    sessions: &SessionManager,
+    headers: &HeaderMap,
+    certificate: Option<&ClientCertificate>,
+) -> Result<Session, NoSession> {
     let unknown = |reason: &str| NoSession {
         namespace: String::new(),
         client: String::new(),
@@ -208,7 +229,7 @@ fn find_session(sessions: &SessionManager, headers: &HeaderMap) -> Result<Sessio
 
     // Validate session with token
     sessions
-        .validate_session_with_token(session_id, &token)
+        .validate_session_with_certificate(session_id, &token, certificate)
         .map_err(|e| match sessions.get_session(session_id) {
             Ok(session) => NoSession {
                 namespace: session.identity.namespace,
@@ -297,16 +318,24 @@ pub async fn per_client_rate_limit_middleware(
     next: Next,
 ) -> Result<Response, ApiError> {
     if let Some(identity) = request.extensions().get::<ClientIdentity>() {
-        state
-            .rate_limiter
-            .check_identity(identity)
-            .map_err(|_| ApiError::RateLimitExceeded)?;
-        state
-            .rate_limiter
-            .check_namespace(&identity.namespace)
-            .map_err(|_| ApiError::RateLimitExceeded)?;
+        check_client_rate(&state, identity)?;
     }
     Ok(next.run(request).await)
+}
+
+/// Count a request for the limits of its client and of its namespace.
+pub(crate) fn check_client_rate(
+    state: &AppState,
+    identity: &ClientIdentity,
+) -> Result<(), ApiError> {
+    state
+        .rate_limiter
+        .check_identity(identity)
+        .map_err(|_| ApiError::RateLimitExceeded)?;
+    state
+        .rate_limiter
+        .check_namespace(&identity.namespace)
+        .map_err(|_| ApiError::RateLimitExceeded)
 }
 
 /// Extract client identity from request extensions

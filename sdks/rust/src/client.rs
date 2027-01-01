@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 pub struct TokenManager {
     session_id: RwLock<Option<String>>,
     session_token: RwLock<Option<String>>,
+    /// When it is time for a new session, if the end of this one is known
+    renew_at: RwLock<Option<Instant>>,
     operation_count: AtomicU32,
     max_operations: u32,
 }
@@ -24,6 +26,7 @@ impl TokenManager {
         Self {
             session_id: RwLock::new(session_id),
             session_token: RwLock::new(session_token),
+            renew_at: RwLock::new(None),
             operation_count: AtomicU32::new(0),
             max_operations: 900,
         }
@@ -33,13 +36,28 @@ impl TokenManager {
     pub fn set_credentials(&self, session_id: String, session_token: String) {
         *self.session_id.write() = Some(session_id);
         *self.session_token.write() = Some(session_token);
+        *self.renew_at.write() = None;
         self.operation_count.store(0, Ordering::SeqCst);
+    }
+
+    /// Set the credentials of a session with this lifetime.
+    fn set_session(&self, session_id: &str, session_token: &str, lifetime: Duration) {
+        self.set_credentials(session_id.to_string(), session_token.to_string());
+        *self.renew_at.write() = Instant::now().checked_add(lifetime.mul_f64(0.9));
+    }
+
+    /// Check if less than a tenth of the session's time is left.
+    fn ends_soon(&self) -> bool {
+        self.renew_at
+            .read()
+            .is_some_and(|renew_at| Instant::now() >= renew_at)
     }
 
     /// Clear credentials.
     pub fn clear_credentials(&self) {
         *self.session_id.write() = None;
         *self.session_token.write() = None;
+        *self.renew_at.write() = None;
         self.operation_count.store(0, Ordering::SeqCst);
     }
 
@@ -366,6 +384,19 @@ pub struct HsmClient {
     token_manager: TokenManager,
     circuit_breaker: CircuitBreaker,
     retry_strategy: RetryStrategy,
+    /// Whether the client has a certificate
+    signs_in: bool,
+    /// Held while a request signs in
+    signing_in: tokio::sync::Mutex<()>,
+}
+
+/// The answer to a sign-in
+#[derive(serde::Deserialize)]
+struct SignIn {
+    /// `<session ID>:<session token>`
+    token: String,
+    /// Seconds until the session ends
+    expires_in: u64,
 }
 
 impl HsmClient {
@@ -373,10 +404,11 @@ impl HsmClient {
     pub fn new(config: ClientConfig) -> Arc<Self> {
         let base_url = config.base_url.trim_end_matches('/').to_string();
 
-        let http_client = Client::builder()
-            .timeout(config.timeout)
-            .build()
-            .expect("Failed to create HTTP client");
+        let mut http_client = Client::builder().timeout(config.timeout);
+        if let Some(mtls) = &config.mtls {
+            http_client = mtls.apply(http_client);
+        }
+        let http_client = http_client.build().expect("Failed to create HTTP client");
 
         Arc::new(Self {
             base_url,
@@ -385,6 +417,8 @@ impl HsmClient {
             token_manager: TokenManager::new(config.session_id, config.session_token),
             circuit_breaker: CircuitBreaker::new(5, Duration::from_secs(30), 2),
             retry_strategy: RetryStrategy::new(config.retry),
+            signs_in: config.mtls.is_some(),
+            signing_in: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -426,6 +460,51 @@ impl HsmClient {
         self.token_manager.operation_count()
     }
 
+    /// Make a request. A client with a certificate signs in for it if necessary.
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<T> {
+        let body = body.as_ref();
+        if !self.signs_in || matches!(path, "/health" | "/ready") {
+            let session = self.token_manager.get_authorization_header();
+            return self.send(method, path, body, session.as_deref()).await;
+        }
+
+        let session = self.session(None).await?;
+        let result = self.send(method.clone(), path, body, Some(&session)).await;
+        if !matches!(result, Err(HsmError::Authentication { .. })) {
+            return result;
+        }
+        // The server may have forgotten the session, for example because of a restart.
+        let session = self.session(Some(&session)).await?;
+        self.send(method, path, body, Some(&session)).await
+    }
+
+    /// Get the authorization header of a session, and sign in if there is none.
+    ///
+    /// `refused` is the header of a session that the server has refused.
+    async fn session(&self, refused: Option<&str>) -> Result<String> {
+        // Requests that run at the same time share one sign-in.
+        let _signing_in = self.signing_in.lock().await;
+        if let Some(session) = self.token_manager.get_authorization_header() {
+            if refused != Some(session.as_str()) && !self.token_manager.ends_soon() {
+                return Ok(session);
+            }
+        }
+
+        let answer: SignIn = self
+            .send(reqwest::Method::POST, "/auth/login", None, None)
+            .await?;
+        let (session_id, session_token) = answer.token.split_once(':').unwrap_or_default();
+        let lifetime = Duration::from_secs(answer.expires_in);
+        self.token_manager
+            .set_session(session_id, session_token, lifetime);
+        Ok(format!("Bearer {}", answer.token))
+    }
+
     /// Send a request, retrying retryable statuses with exponential backoff.
     ///
     /// The retry loop is written iteratively rather than as a recursive `async fn`:
@@ -433,14 +512,14 @@ impl HsmClient {
     /// `Box::pin` indirection (plus a heap allocation and a stack frame per attempt).
     /// The recursion here is pure tail recursion over `attempt`, so a `loop` is both
     /// the cheaper and the more direct expression of it.
-    async fn request<T: serde::de::DeserializeOwned>(
+    async fn send<T: serde::de::DeserializeOwned>(
         &self,
         method: reqwest::Method,
         path: &str,
-        body: Option<serde_json::Value>,
-        attempt: u32,
+        body: Option<&serde_json::Value>,
+        authorization: Option<&str>,
     ) -> Result<T> {
-        let mut attempt = attempt;
+        let mut attempt = 0;
 
         loop {
             if !self.circuit_breaker.can_request() {
@@ -455,11 +534,11 @@ impl HsmClient {
                 request = request.header(key, value);
             }
 
-            if let Some(auth) = self.token_manager.get_authorization_header() {
-                request = request.header("Authorization", auth);
+            if let Some(authorization) = authorization {
+                request = request.header("Authorization", authorization);
             }
 
-            if let Some(body) = &body {
+            if let Some(body) = body {
                 request = request.json(body);
             }
 
@@ -502,7 +581,7 @@ impl HsmClient {
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.request(reqwest::Method::GET, path, None, 0).await
+        self.request(reqwest::Method::GET, path, None).await
     }
 
     async fn post<T: serde::de::DeserializeOwned>(
@@ -510,12 +589,11 @@ impl HsmClient {
         path: &str,
         body: serde_json::Value,
     ) -> Result<T> {
-        self.request(reqwest::Method::POST, path, Some(body), 0)
-            .await
+        self.request(reqwest::Method::POST, path, Some(body)).await
     }
 
     async fn delete<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.request(reqwest::Method::DELETE, path, None, 0).await
+        self.request(reqwest::Method::DELETE, path, None).await
     }
 
     /// Check server health.
