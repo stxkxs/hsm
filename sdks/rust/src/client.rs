@@ -342,7 +342,7 @@ impl KeyManager {
         self.client.get_key(key_id).await
     }
 
-    /// List keys.
+    /// List one page of keys, beginning with the oldest.
     pub async fn list(&self, options: Option<ListKeysOptions>) -> Result<ListKeysResponse> {
         self.client.list_keys(options).await
     }
@@ -539,7 +539,7 @@ impl HsmClient {
             .await
     }
 
-    /// List keys.
+    /// List one page of keys, beginning with the oldest.
     pub async fn list_keys(&self, options: Option<ListKeysOptions>) -> Result<ListKeysResponse> {
         self.get(&list_keys_path(options.as_ref())).await
     }

@@ -112,9 +112,24 @@ class ApiClient {
   }
 
   // Keys
-  async listKeys(namespace?: string): Promise<ApiResponse<ListKeysResponse>> {
-    const params = namespace ? `?namespace=${encodeURIComponent(namespace)}` : "";
-    return this.fetch(`${API_BASE}/keys${params}`);
+  /** All keys, beginning with the newest */
+  async listKeys(namespace?: string): Promise<ApiResponse<Key[]>> {
+    const keys: Key[] = [];
+    const params = new URLSearchParams({ limit: "1000", ...(namespace && { namespace }) });
+    for (;;) {
+      const { data, error } = await this.fetch<ListKeysResponse>(`${API_BASE}/keys?${params}`);
+      if (!data) return { error };
+      keys.push(...data.keys);
+      // The server begins with the oldest.
+      if (!data.next_cursor) return { data: keys.reverse() };
+      params.set("cursor", data.next_cursor);
+    }
+  }
+
+  async countKeys(state?: "ACTIVE"): Promise<ApiResponse<number>> {
+    const params = new URLSearchParams({ limit: "0", ...(state && { state }) });
+    const { data, error } = await this.fetch<ListKeysResponse>(`${API_BASE}/keys?${params}`);
+    return data ? { data: data.total } : { error };
   }
 
   async getKey(keyId: string): Promise<ApiResponse<Key>> {

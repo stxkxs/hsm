@@ -14,6 +14,7 @@ from hsm_client.models import (
     KeyAlgorithm,
     KeyMetadata,
     KeyPurpose,
+    KeyState,
     ListKeysOptions,
     ListKeysResponse,
 )
@@ -167,9 +168,10 @@ class KeyManager:
         namespace: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
+        state: KeyState | None = None,
     ) -> ListKeysResponse:
-        """List all keys."""
-        options = ListKeysOptions(namespace=namespace, limit=limit, cursor=cursor)
+        """List one page of keys, beginning with the oldest."""
+        options = ListKeysOptions(namespace=namespace, limit=limit, cursor=cursor, state=state)
         return await self._client.list_keys(options)
 
     async def list_all(
@@ -177,11 +179,12 @@ class KeyManager:
         *,
         namespace: str | None = None,
         limit: int | None = None,
+        state: KeyState | None = None,
     ) -> AsyncIterator[KeyMetadata]:
-        """List all keys with automatic pagination."""
+        """List the keys of all pages, beginning with the oldest."""
         cursor: str | None = None
         while True:
-            response = await self.list(namespace=namespace, limit=limit, cursor=cursor)
+            response = await self.list(namespace=namespace, limit=limit, cursor=cursor, state=state)
             for key in response.keys:
                 yield key
             cursor = response.next_cursor

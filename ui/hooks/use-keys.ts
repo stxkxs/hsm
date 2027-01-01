@@ -15,7 +15,7 @@ export function useKeys(namespace?: string) {
     try {
       const response = await hsmApi.listKeys(namespace);
       if (response.data) {
-        setKeys(response.data.keys);
+        setKeys(response.data);
       } else if (response.error) {
         setError(response.error.message);
       }

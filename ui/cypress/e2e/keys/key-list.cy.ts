@@ -147,6 +147,46 @@ describe('Key List Page', () => {
     })
   })
 
+  describe('Many Keys', () => {
+    beforeEach(() => {
+      cy.mockKeys(1050)
+      cy.visit('/keys')
+    })
+
+    it('shows the newest keys first, and more of them on request', () => {
+      cy.get('table tbody tr').should('have.length', 100)
+      cy.get('table tbody tr').first().should('contain', 'key-1050')
+      cy.contains('100 of 1050 keys').should('be.visible')
+
+      cy.contains('button', 'Load More').click()
+
+      cy.get('table tbody tr').should('have.length', 200)
+      cy.get('table tbody tr').last().should('contain', 'key-0851')
+      cy.contains('200 of 1050 keys').should('be.visible')
+
+      // A new search begins with the first rows again.
+      cy.get('input[placeholder*="Search keys"]').type('ed25519')
+
+      cy.contains('100 of 1050 keys').should('be.visible')
+    })
+
+    it('finds the oldest key', () => {
+      cy.get('input[placeholder*="Search keys"]').type(' KEY-0001 ')
+
+      cy.get('table tbody tr').should('have.length', 1).and('contain', 'key-0001')
+      cy.contains('1 of 1 keys').should('be.visible')
+      cy.contains('button', 'Load More').should('not.exist')
+    })
+
+    it('says so if the server does not send all of them', () => {
+      cy.intercept('GET', '**/api/hsm/keys*cursor=*', { statusCode: 502 })
+      cy.visit('/keys')
+
+      cy.contains("Can't show the keys:").should('be.visible')
+      cy.get('table').should('not.exist')
+    })
+  })
+
   describe('Refresh Functionality', () => {
     it('refreshes the key list when refresh button is clicked', () => {
       cy.intercept('GET', '**/api/hsm/keys*').as('getKeys')

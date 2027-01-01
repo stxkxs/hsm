@@ -41,6 +41,14 @@ describe('Dashboard', () => {
       cy.contains('Namespaces').should('exist')
     })
 
+    it('counts all keys', () => {
+      cy.mockKeys(1050)
+      cy.visit('/')
+
+      cy.contains('a', 'Total Keys').should('contain', '1050')
+      cy.contains('a', 'Active Keys').should('contain', '945')
+    })
+
     it('stat cards are clickable links', () => {
       cy.contains('Total Keys').closest('a').should('have.attr', 'href', '/keys')
     })

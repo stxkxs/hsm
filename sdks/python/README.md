@@ -90,14 +90,19 @@ await client.keys.exists("key-id")
 await client.keys.delete("key-id")
 ```
 
-`list` returns a single page; `list_all` transparently follows the cursor:
+To list keys:
 
 ```python
+from hsm_client import KeyState
+
 page = await client.keys.list(namespace="my-app", limit=100)
 
-async for key in client.keys.list_all(namespace="my-app"):
+async for key in client.keys.list_all(namespace="my-app", state=KeyState.ACTIVE):
     print(key.key_id, key.algorithm)
 ```
+
+Both begin with the oldest key. `list` returns one page, and its `next_cursor` is the `cursor` of
+the next one. `list_all` gets all pages.
 
 For full control, use the lower-level request model:
 

@@ -127,7 +127,8 @@ Cypress.Commands.add('deleteKeyViaApi', (keyId: string) => {
  */
 Cypress.Commands.add('getKeysViaApi', (namespace?: string) => {
   const apiUrl = Cypress.expose('apiUrl')
-  const url = namespace ? `${apiUrl}/keys?namespace=${namespace}` : `${apiUrl}/keys`
+  const filter = namespace ? `&namespace=${namespace}` : ''
+  const url = `${apiUrl}/keys?limit=1000${filter}`
 
   return cy.window().then((win) => {
     const token = win.localStorage.getItem('hsm_auth_token')
@@ -142,6 +143,31 @@ Cypress.Commands.add('getKeysViaApi', (namespace?: string) => {
       expect(response.status).to.eq(200)
       return response.body.keys
     })
+  })
+})
+
+/**
+ * Answer requests for keys as the server does: in pages, with the oldest key first.
+ * Every tenth key is inactive.
+ */
+Cypress.Commands.add('mockKeys', (count: number) => {
+  const all = Array.from({ length: count }, (_, i) => ({
+    key_id: `key-${String(i + 1).padStart(4, '0')}`,
+    algorithm: 'ED25519',
+    purpose: 'SIGN',
+    namespace: 'default',
+    created_at: '2026-01-01T00:00:00Z',
+    labels: {},
+    active: (i + 1) % 10 !== 0,
+  }))
+
+  cy.intercept('GET', '**/api/hsm/keys*', (req) => {
+    const { state, limit = 100, cursor = 0 } = req.query
+    const matching = all.filter((key) => state !== 'ACTIVE' || key.active)
+    const end = Number(cursor) + Number(limit)
+    const keys = matching.slice(Number(cursor), end)
+    const next_cursor = keys.length && end < matching.length ? String(end) : undefined
+    req.reply({ keys, total: matching.length, next_cursor })
   })
 })
 

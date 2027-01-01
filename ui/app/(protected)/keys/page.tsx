@@ -14,20 +14,20 @@ import { DeleteKeyDialog } from "@/components/keys/delete-key-dialog";
 import { useKeys } from "@/hooks/use-keys";
 import { useToast } from "@/context/toast-context";
 import { hsmApi } from "@/lib/api";
+import { searchKeys } from "@/lib/utils";
+
+const PAGE_SIZE = 100;
 
 export default function KeysPage() {
   const [search, setSearch] = useState("");
+  const [rows, setRows] = useState(PAGE_SIZE);
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteKeyId, setDeleteKeyId] = useState<string | null>(null);
   const { keys, isLoading, error: loadError, refetch } = useKeys();
   const { success, error } = useToast();
 
-  const filteredKeys = keys.filter(
-    (key) =>
-      key.key_id.toLowerCase().includes(search.toLowerCase()) ||
-      key.namespace.toLowerCase().includes(search.toLowerCase()) ||
-      key.algorithm.toLowerCase().includes(search.toLowerCase())
-  );
+  const found = searchKeys(keys, search);
+  const shown = found.slice(0, rows);
 
   const handleRotate = async (keyId: string) => {
     try {
@@ -64,7 +64,10 @@ export default function KeysPage() {
             <Input
               placeholder="Search keys..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setRows(PAGE_SIZE);
+              }}
               className="max-w-sm"
             />
             <Button
@@ -88,11 +91,25 @@ export default function KeysPage() {
               <AlertDescription>Can&apos;t show the keys: {loadError}</AlertDescription>
             </Alert>
           ) : (
-            <KeyList
-              keys={filteredKeys}
-              onDelete={setDeleteKeyId}
-              onRotate={handleRotate}
-            />
+            <>
+              <KeyList
+                keys={shown}
+                onDelete={setDeleteKeyId}
+                onRotate={handleRotate}
+              />
+              {found.length > 0 && (
+                <div className="flex flex-col items-center gap-2 border-t p-4">
+                  <p className="text-xs text-muted-foreground">
+                    {shown.length} of {found.length} keys
+                  </p>
+                  {shown.length < found.length && (
+                    <Button variant="ghost" onClick={() => setRows(rows + PAGE_SIZE)}>
+                      Load More
+                    </Button>
+                  )}
+                </div>
+              )}
+            </>
           )}
         </Card>
       </PageContainer>

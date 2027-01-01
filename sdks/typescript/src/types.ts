@@ -15,7 +15,7 @@ export type KeyAlgorithm =
 /** Key purpose/usage */
 export type KeyPurpose = 'SIGN' | 'ENCRYPT' | 'GENERAL';
 
-/** Key state */
+/** Key state. `INACTIVE` is the old key after a rotation */
 export type KeyState = 'ACTIVE' | 'INACTIVE' | 'COMPROMISED' | 'DESTROYED';
 
 /** Request to generate a new key */
@@ -72,21 +72,21 @@ export interface KeyMetadata {
 export interface ListKeysResponse {
   /** List of keys */
   keys: KeyMetadata[];
-  /** Total count (for pagination) */
+  /** How many keys match, on all pages together */
   total: number;
   /** Next page cursor (if more results available) */
   next_cursor?: string;
 }
 
-/** List keys options */
+/** List keys options. Without a filter, all keys match */
 export interface ListKeysOptions {
   /** Namespace filter */
   namespace?: string;
   /** Maximum results per page */
   limit?: number;
-  /** Pagination cursor */
+  /** The `next_cursor` of the page before */
   cursor?: string;
-  /** State filter */
+  /** Only keys in this state */
   state?: KeyState;
 }
 

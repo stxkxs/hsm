@@ -447,7 +447,7 @@ func (c *Client) GetKey(ctx context.Context, keyID string) (*KeyMetadata, error)
 	return &resp, nil
 }
 
-// ListKeys lists keys.
+// ListKeys lists one page of keys, beginning with the oldest.
 func (c *Client) ListKeys(ctx context.Context, opts *ListKeysOptions) (*ListKeysResponse, error) {
 	path := "/keys"
 	if opts != nil {
@@ -692,7 +692,7 @@ func (km *KeyManager) Get(ctx context.Context, keyID string) (*KeyMetadata, erro
 	return km.client.GetKey(ctx, keyID)
 }
 
-// List lists keys.
+// List lists one page of keys, beginning with the oldest.
 func (km *KeyManager) List(ctx context.Context, opts *ListKeysOptions) (*ListKeysResponse, error) {
 	return km.client.ListKeys(ctx, opts)
 }

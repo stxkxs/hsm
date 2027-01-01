@@ -32,6 +32,7 @@ pub enum KeyPurpose {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum KeyState {
     Active,
+    /// The old key after a rotation.
     Inactive,
     Compromised,
     Destroyed,
@@ -104,17 +105,21 @@ pub struct KeyMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListKeysResponse {
     pub keys: Vec<KeyMetadata>,
+    /// How many keys match, on all pages together.
     pub total: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }
 
-/// List keys options.
+/// List keys options. Without a filter, all keys match.
 #[derive(Debug, Clone, Default)]
 pub struct ListKeysOptions {
     pub namespace: Option<String>,
+    /// Maximum number of keys per page.
     pub limit: Option<u32>,
+    /// The `next_cursor` of the page before.
     pub cursor: Option<String>,
+    /// Only keys in this state.
     pub state: Option<KeyState>,
 }
 

@@ -57,6 +57,26 @@
 //! | GET    | `/health`         | Health check                   | No            |
 //! | GET    | `/ready`          | Readiness check                | No            |
 //!
+//! ### Lists of keys
+//!
+//! `GET /keys` begins with the oldest key. All parameters are optional:
+//!
+//! | Parameter   | Meaning                                                              |
+//! |-------------|----------------------------------------------------------------------|
+//! | `namespace` | Keys of this namespace; without it, of the client's own one          |
+//! | `state`     | Keys in this state: `ACTIVE`, `INACTIVE`, `COMPROMISED`, `DESTROYED` |
+//! | `limit`     | At most this many keys in one answer; without it, 100                |
+//! | `cursor`    | The `next_cursor` of the page before                                 |
+//!
+//! A rotation makes the old key `INACTIVE`.
+//!
+//! `total` says how many keys match. If the answer doesn't have all of them, its
+//! `next_cursor` leads to the next page: send the same request again, with this value as
+//! `cursor`. The pages have every key once, also if keys come and go in the meantime.
+//!
+//! The server refuses a parameter that it doesn't know, and a value that it can't read.
+//! Otherwise, the client would get keys that it didn't ask for.
+//!
 //! ### Changes
 //!
 //! A change of a key, a namespace or a webhook gets an entry in the audit log before it
@@ -174,18 +194,19 @@
 //! ### List Keys with Pagination
 //!
 //! ```text
-//! GET /keys?namespace=production&limit=10&offset=0
+//! GET /keys?namespace=production&state=ACTIVE&limit=2
 //!
 //! Response 200 OK:
 //! {
 //!   "keys": [
-//!     {"id": "key_abc123", "algorithm": "Ed25519", ...},
-//!     {"id": "key_def456", "algorithm": "ECDSA-P256", ...}
+//!     {"key_id": "5f0c...", "algorithm": "ED25519", "active": true, ...},
+//!     {"key_id": "b81d...", "algorithm": "ECDSA_P256", "active": true, ...}
 //!   ],
 //!   "total": 42,
-//!   "limit": 10,
-//!   "offset": 0
+//!   "next_cursor": "2027-01-15T10:30:00.123456789Z_b81d..."
 //! }
+//!
+//! GET /keys?namespace=production&state=ACTIVE&limit=2&cursor=2027-01-15T10:30:00.123456789Z_b81d...
 //! ```
 //!
 //! ## Error Handling

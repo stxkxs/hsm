@@ -25,6 +25,7 @@ from hsm_client import (
     HsmError,
     KeyAlgorithm,
     KeyPurpose,
+    KeyState,
     NetworkError,
     NotFoundError,
     RateLimitError,
@@ -186,7 +187,6 @@ class TestRequestWireFormat:
 
     async def test_list_keys_query_params(self, httpx_mock: HTTPXMock) -> None:
         from hsm_client import ListKeysOptions
-        from hsm_client.models import KeyState
 
         httpx_mock.add_response(json={"keys": [], "total": 0, "next_cursor": None})
         async with client() as c:
@@ -505,6 +505,20 @@ class TestKeyManager:
             with pytest.raises(AuthenticationError):
                 await c.keys.exists("key-1")
 
+    async def test_list_sends_every_option(self, httpx_mock: HTTPXMock) -> None:
+        httpx_mock.add_response(json={"keys": [], "total": 0, "next_cursor": None})
+        async with client() as c:
+            await c.keys.list(namespace="ns", limit=5, cursor="cur", state=KeyState.INACTIVE)
+
+        req = httpx_mock.get_request()
+        assert req is not None
+        assert dict(req.url.params) == {
+            "namespace": "ns",
+            "limit": "5",
+            "cursor": "cur",
+            "state": "INACTIVE",
+        }
+
     async def test_list_all_paginates(self, httpx_mock: HTTPXMock) -> None:
         httpx_mock.add_response(
             json={
@@ -521,12 +535,14 @@ class TestKeyManager:
             }
         )
         async with client() as c:
-            found = [k.key_id async for k in c.keys.list_all(namespace="ns")]
+            keys = c.keys.list_all(namespace="ns", state=KeyState.ACTIVE)
+            found = [k.key_id async for k in keys]
 
         assert found == ["key-1", "key-2"]
+        filters = {"namespace": "ns", "state": "ACTIVE"}
         requests = httpx_mock.get_requests()
-        assert "cursor" not in dict(requests[0].url.params)
-        assert dict(requests[1].url.params)["cursor"] == "cur2"
+        assert dict(requests[0].url.params) == filters
+        assert dict(requests[1].url.params) == filters | {"cursor": "cur2"}
 
 
 class TestAuditLog:

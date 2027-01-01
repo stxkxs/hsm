@@ -67,6 +67,44 @@ describe('Sign Operation', () => {
     })
   })
 
+  describe('Many Keys', () => {
+    beforeEach(() => {
+      cy.mockKeys(1050)
+      cy.visit('/operations/sign')
+    })
+
+    it('finds a key that is not among the options', () => {
+      cy.get('button[role="combobox"]').click()
+      cy.get('[role="option"]').should('have.length', 100)
+      cy.contains('100 of 945 keys').should('exist')
+      cy.get('body').type('{esc}')
+
+      cy.get('input[placeholder*="Search keys"]').type('key-0001')
+      cy.get('button[role="combobox"]').click()
+      cy.get('[role="option"]').should('have.length', 1).click()
+
+      cy.get('button[role="combobox"]').should('contain', 'key-0001')
+    })
+
+    it('keeps the chosen key if the search does not find it', () => {
+      cy.get('button[role="combobox"]').click()
+      cy.get('[role="option"]').first().click()
+      cy.get('input[placeholder*="Search keys"]').type('nothing')
+
+      cy.get('button[role="combobox"]').should('contain', 'key-1049').click()
+      cy.contains('No keys found').should('be.visible')
+    })
+
+    it('has no search field if all keys are options', () => {
+      cy.mockKeys(111)
+      cy.visit('/operations/sign')
+
+      cy.get('button[role="combobox"]').click()
+      cy.get('[role="option"]').should('have.length', 100)
+      cy.get('input[placeholder*="Search keys"]').should('not.exist')
+    })
+  })
+
   describe('Data Input', () => {
     it('accepts text data input', () => {
       const testData = 'Hello, this is test data to sign'

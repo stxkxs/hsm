@@ -160,6 +160,42 @@ func TestHalfOpenCircuitClosesOnErrorAnswers(t *testing.T) {
 	assert.Equal(t, "closed", breaker.State())
 }
 
+func TestListKeysReachesTheNextPage(t *testing.T) {
+	var sent []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent = append(sent, r.URL.String())
+		answer := `{"keys":[{"key_id":"key-1"}],"total":2,"next_cursor":"cur2"}`
+		if r.URL.Query().Has("cursor") {
+			answer = `{"keys":[{"key_id":"key-2"}],"total":2}`
+		}
+		_, _ = w.Write([]byte(answer))
+	}))
+	defer server.Close()
+	client := NewClient(ClientConfig{BaseURL: server.URL})
+
+	var ids []string
+	options := ListKeysOptions{Namespace: "ns", Limit: 1, State: KeyStateInactive}
+	for {
+		page, err := client.Keys.List(context.Background(), &options)
+		if !assert.NoError(t, err) {
+			return
+		}
+		for _, key := range page.Keys {
+			ids = append(ids, key.KeyID)
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		options.Cursor = page.NextCursor
+	}
+
+	assert.Equal(t, []string{"key-1", "key-2"}, ids)
+	assert.Equal(t, []string{
+		"/keys?limit=1&namespace=ns&state=INACTIVE",
+		"/keys?cursor=cur2&limit=1&namespace=ns&state=INACTIVE",
+	}, sent)
+}
+
 func TestAuditLogFiltersHaveTheNamesThatTheServerKnows(t *testing.T) {
 	var sent *url.URL
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

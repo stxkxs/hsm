@@ -131,6 +131,27 @@ describe('HsmClient', () => {
     });
   });
 
+  describe('list of keys', () => {
+    it('should list the keys of all pages, with the filters on each', async () => {
+      const queries: string[] = [];
+      vi.stubGlobal('fetch', async (url: string) => {
+        const { search } = new URL(url);
+        queries.push(search);
+        return Response.json(
+          search.includes('cursor')
+            ? { keys: [{ key_id: 'key-2' }], total: 2 }
+            : { keys: [{ key_id: 'key-1' }], total: 2, next_cursor: 'cur2' }
+        );
+      });
+
+      const ids: string[] = [];
+      for await (const key of client.keys.listAll({ state: 'ACTIVE' })) ids.push(key.key_id);
+
+      expect(ids).toEqual(['key-1', 'key-2']);
+      expect(queries).toEqual(['?state=ACTIVE', '?cursor=cur2&state=ACTIVE']);
+    });
+  });
+
   describe('audit log', () => {
     it('should send the filters with the names that the server knows', async () => {
       let sent = new URL('https://none.example.com');

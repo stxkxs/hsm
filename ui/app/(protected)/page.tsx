@@ -46,8 +46,9 @@ export default function DashboardPage() {
     const fetchData = async () => {
       const midnight = new Date();
       midnight.setHours(0, 0, 0, 0);
-      const [keys, recent, today, namespaces] = await Promise.all([
-        hsmApi.listKeys(),
+      const [totalKeys, activeKeys, recent, today, namespaces] = await Promise.all([
+        hsmApi.countKeys(),
+        hsmApi.countKeys("ACTIVE"),
         canReadAuditLog ? hsmApi.getAuditLog({ order: "desc", limit: 5 }) : undefined,
         canReadAuditLog
           ? hsmApi.getAuditLog({ start: midnight.toISOString(), limit: 0 })
@@ -56,8 +57,8 @@ export default function DashboardPage() {
       ]);
 
       setStats({
-        totalKeys: keys.data?.total,
-        activeKeys: keys.data?.keys.filter((k) => k.active).length,
+        totalKeys: totalKeys.data,
+        activeKeys: activeKeys.data,
         eventsToday: today?.data?.total,
         namespaces: namespaces?.data?.length,
       });

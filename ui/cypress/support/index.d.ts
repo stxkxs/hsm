@@ -91,6 +91,13 @@ declare namespace Cypress {
     getKeysViaApi(namespace?: string): Chainable<Key[]>
 
     /**
+     * Answer requests for keys with this many made-up ones: key-0001, key-0002, ...
+     * @param count - How many keys there are; every tenth is inactive
+     * @example cy.mockKeys(1050)
+     */
+    mockKeys(count: number): Chainable<void>
+
+    /**
      * Sign data via API
      * @param keyId - The key ID to sign with
      * @param data - The data to sign (base64 encoded)

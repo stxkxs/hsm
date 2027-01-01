@@ -8,8 +8,9 @@ use crate::types::{
     AuditEntry, AuditLogResponse, ComponentStatus, CreateNamespaceRequest, DecryptRequest,
     DecryptResponse, DevLoginRequest, EncryptRequest, EncryptResponse, GenerateKeyRequest,
     GenerateKeyResponse, HealthResponse, KeyAlgorithm, KeyMetadataResponse, KeyPurpose,
-    ListKeysResponse, LoginResponse, MeResponse, NamespaceResponse, ReadyResponse, SignRequest,
-    SignResponse, UserInfo, VerifyRequest, VerifyResponse, WebhookCreateRequest, WebhookResponse,
+    KeyStateFilter, ListKeysResponse, LoginResponse, MeResponse, NamespaceResponse, ReadyResponse,
+    SignRequest, SignResponse, UserInfo, VerifyRequest, VerifyResponse, WebhookCreateRequest,
+    WebhookResponse,
 };
 use axum::{
     extract::{rejection::QueryRejection, Path, Query, State},
@@ -21,7 +22,8 @@ use hsm_audit::{AuditEvent, AuditEventBuilder, EventType};
 use hsm_auth::{ClientIdentity, Permission};
 use hsm_crypto_engine::asymmetric::{ecdsa, ed25519, rsa};
 use hsm_key_manager::{
-    Error as KeyManagerError, KeyFilter, KeyId, KeySpec, KeyState, KeyType, KeyUsagePolicy,
+    Error as KeyManagerError, KeyFilter, KeyId, KeyMetadata, KeySpec, KeyState, KeyType,
+    KeyUsagePolicy,
 };
 use hsm_time::Timestamp;
 use hsm_webhooks::delivery::WebhookDeliverer;
@@ -340,6 +342,16 @@ fn to_key_purpose(policy: &KeyUsagePolicy) -> KeyPurpose {
         (true, true) => KeyPurpose::General,
         (true, false) => KeyPurpose::Sign,
         (false, _) => KeyPurpose::Encrypt,
+    }
+}
+
+/// Convert the state filter of a request to a KeyState
+fn to_key_state(state: KeyStateFilter) -> KeyState {
+    match state {
+        KeyStateFilter::Active => KeyState::Active,
+        KeyStateFilter::Inactive => KeyState::Deactivated,
+        KeyStateFilter::Compromised => KeyState::Compromised,
+        KeyStateFilter::Destroyed => KeyState::Destroyed,
     }
 }
 
@@ -801,27 +813,67 @@ pub async fn rotate_key(
 }
 
 /// Query parameters for listing keys
+///
+/// An unknown parameter is an error. If the server ignored it, the client would get keys that it
+/// didn't ask for.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListKeysQuery {
-    /// Namespace filter
+    /// Namespace to read; the caller's own if absent
     pub namespace: Option<String>,
+    /// State filter
+    pub state: Option<KeyStateFilter>,
     /// Maximum results per page
     pub limit: Option<u32>,
-    /// Pagination cursor
-    pub cursor: Option<String>,
+    /// The `next_cursor` of the page before
+    pub cursor: Option<KeyPosition>,
 }
 
-/// List keys
+/// Where a key stands in the list: by its creation time, and then by its ID
+///
+/// Neither ever changes. So a page can begin after this position even if its key is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
+pub struct KeyPosition(Timestamp, KeyId);
+
+impl KeyPosition {
+    fn of(key: &KeyMetadata) -> Self {
+        Self(key.created_at, key.id)
+    }
+}
+
+impl std::fmt::Display for KeyPosition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}_{}", self.0, self.1)
+    }
+}
+
+impl TryFrom<String> for KeyPosition {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
+        let parts = text.split_once('_').and_then(|(created_at, key_id)| {
+            Some(Self(
+                created_at.parse().ok()?,
+                KeyId::from_string(key_id).ok()?,
+            ))
+        });
+        parts.ok_or("expected the next_cursor of the page before")
+    }
+}
+
+/// List keys, beginning with the oldest
 pub async fn list_keys(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
-    Query(query): Query<ListKeysQuery>,
+    query: std::result::Result<Query<ListKeysQuery>, QueryRejection>,
 ) -> Result<Json<ListKeysResponse>> {
     // Authorization: RBAC ViewMetadata + namespace isolation. The query may
     // name a namespace but the caller must have access to it; otherwise their
     // own namespace is used. A caller can NEVER list another tenant's keys by
     // passing `?namespace=other`.
     require_rbac(&state, &identity, Permission::ViewMetadata)?;
+    let Query(query) = query.map_err(|error| ApiError::BadRequest(error.body_text()))?;
     let namespace = resolve_namespace(&state, &identity, query.namespace.as_deref())?;
 
     tracing::info!(
@@ -830,17 +882,20 @@ pub async fn list_keys(
         "Listing keys"
     );
 
-    // List keys from key manager
-    let metadata_list = state
+    let filter = KeyFilter {
+        state: query.state.map(to_key_state),
+        ..KeyFilter::default()
+    };
+    let mut keys = state
         .key_manager
-        .list_keys(&namespace, KeyFilter::default())
+        .list_keys(&namespace, filter)
         .map_err(|e| ApiError::Internal(format!("Failed to list keys: {}", e)))?;
+    let total = keys.len() as u64;
 
-    // Apply limit
     let limit = query.limit.unwrap_or(100) as usize;
-    let keys: Vec<KeyMetadataResponse> = metadata_list
+    let next_cursor = take_page(&mut keys, query.cursor, limit);
+    let keys = keys
         .into_iter()
-        .take(limit)
         .map(|m| KeyMetadataResponse {
             key_id: m.id.to_string(),
             algorithm: to_key_algorithm(m.key_type),
@@ -854,15 +909,26 @@ pub async fn list_keys(
         })
         .collect();
 
-    let total = keys.len() as u64;
-
-    let response = ListKeysResponse {
+    Ok(Json(ListKeysResponse {
         keys,
         total,
-        next_cursor: None,
-    };
+        next_cursor: next_cursor.map(|next| next.to_string()),
+    }))
+}
 
-    Ok(Json(response))
+/// Leave only one page of `keys`, the one after `cursor`. Returns the cursor of the page after it.
+fn take_page(
+    keys: &mut Vec<KeyMetadata>,
+    cursor: Option<KeyPosition>,
+    limit: usize,
+) -> Option<KeyPosition> {
+    keys.retain(|key| cursor.is_none_or(|cursor| KeyPosition::of(key) > cursor));
+    keys.sort_unstable_by_key(KeyPosition::of);
+    let left = keys.len();
+    keys.truncate(limit);
+    keys.last()
+        .filter(|_| keys.len() < left)
+        .map(KeyPosition::of)
 }
 
 // ============================================================================
@@ -1685,6 +1751,45 @@ mod tests {
 
         let json = serde_json::to_string(&response).expect("serialization should succeed");
         assert!(json.contains("healthy"));
+    }
+
+    /// Many keys can have the same creation time. The pages have each of them once.
+    #[test]
+    fn test_pages_have_every_key_once() {
+        use hsm_key_manager::{DefaultKeyManager, KeyManager};
+
+        let key_manager = DefaultKeyManager::new();
+        let spec = KeySpec {
+            key_type: KeyType::Ed25519,
+            namespace: "default".to_string(),
+            policy: KeyUsagePolicy::default(),
+            labels: HashMap::new(),
+        };
+        let key_id = key_manager.generate_key(spec).unwrap();
+        let key = key_manager.get_metadata(&key_id, "default").unwrap();
+        let times = [Timestamp::MAX, Timestamp::MIN, key.created_at];
+        let keys: Vec<_> = (0..30)
+            .map(|i| KeyMetadata {
+                id: KeyId::new(),
+                created_at: times[i % 3],
+                ..key.clone()
+            })
+            .collect();
+
+        let (mut listed, mut cursor) = (Vec::new(), None);
+        for _ in 0..5 {
+            let mut page = keys.clone();
+            let next = take_page(&mut page, cursor, 7);
+            listed.extend(page.iter().map(KeyPosition::of));
+            // The client sends it back as text.
+            cursor = next.map(|next| KeyPosition::try_from(next.to_string()).unwrap());
+            assert_eq!(cursor, next);
+        }
+        assert_eq!(cursor, None);
+
+        let mut expected: Vec<_> = keys.iter().map(KeyPosition::of).collect();
+        expected.sort();
+        assert_eq!(listed, expected);
     }
 
     #[test]

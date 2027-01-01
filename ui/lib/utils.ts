@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import type { Key } from "./types";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -62,6 +63,16 @@ export function algorithmDisplayName(algorithm: string): string {
     AES256: "AES-256",
   };
   return names[algorithm] || algorithm;
+}
+
+/** The keys with this text in their ID, namespace or algorithm */
+export function searchKeys(keys: Key[], text: string): Key[] {
+  const wanted = text.trim().toLowerCase();
+  return keys.filter((key) =>
+    [key.key_id, key.namespace, key.algorithm].some((field) =>
+      field.toLowerCase().includes(wanted)
+    )
+  );
 }
 
 export function keyStatusColor(status: string): string {

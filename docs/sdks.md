@@ -168,6 +168,7 @@ All SDKs support:
 | Feature | Description |
 |---------|-------------|
 | Key Management | create, import, export, rotate, delete keys |
+| Key Lists | read keys page by page, filtered by state |
 | Signing | ed25519, ecdsa (p-256/p-384/secp256k1), rsa, bls12-381, schnorr |
 | Encryption | not available: the rest api answers `encrypt` and `decrypt` with 501 |
 | Hashing | sha-256, sha-384, sha-512, sha3 |
