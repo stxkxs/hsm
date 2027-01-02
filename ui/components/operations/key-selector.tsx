@@ -18,14 +18,13 @@ import { algorithmDisplayName, searchKeys, truncateMiddle } from "@/lib/utils";
 interface KeySelectorProps {
   value: string;
   onChange: (value: string) => void;
-  filterType?: "signing" | "encryption" | "all";
+  filterType?: "signing" | "all";
   /** Also offer the keys that can't sign any more, such as the old one after a rotation */
   includeInactive?: boolean;
   label?: string;
 }
 
 const signingAlgorithms = ["ED25519", "ECDSA_P256", "ECDSA_P384", "RSA2048", "RSA3072", "RSA4096"];
-const encryptionAlgorithms = ["AES128", "AES256"];
 
 /** With thousands of options, the page hangs for seconds. */
 const MAX_OPTIONS = 100;
@@ -50,8 +49,7 @@ export function KeySelector({
   const keys = allKeys.filter(
     (key) =>
       (key.active || includeInactive) &&
-      (filterType !== "signing" || signingAlgorithms.includes(key.algorithm)) &&
-      (filterType !== "encryption" || encryptionAlgorithms.includes(key.algorithm))
+      (filterType !== "signing" || signingAlgorithms.includes(key.algorithm))
   );
   const found = searchKeys(keys, search);
   const chosen = keys.find((key) => key.key_id === value);

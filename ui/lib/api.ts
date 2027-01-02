@@ -11,10 +11,6 @@ import type {
   SignResponse,
   VerifyRequest,
   VerifyResponse,
-  EncryptRequest,
-  EncryptResponse,
-  DecryptRequest,
-  DecryptResponse,
   Wallet,
   DeriveKeyRequest,
   DeriveKeyResponse,
@@ -175,20 +171,6 @@ class ApiClient {
 
   async verify(keyId: string, data: VerifyRequest): Promise<ApiResponse<VerifyResponse>> {
     return this.fetch(`${API_BASE}/keys/${encodeURIComponent(keyId)}/verify`, {
-      method: "POST",
-      body: JSON.stringify(data),
-    });
-  }
-
-  async encrypt(keyId: string, data: EncryptRequest): Promise<ApiResponse<EncryptResponse>> {
-    return this.fetch(`${API_BASE}/keys/${encodeURIComponent(keyId)}/encrypt`, {
-      method: "POST",
-      body: JSON.stringify(data),
-    });
-  }
-
-  async decrypt(keyId: string, data: DecryptRequest): Promise<ApiResponse<DecryptResponse>> {
-    return this.fetch(`${API_BASE}/keys/${encodeURIComponent(keyId)}/decrypt`, {
       method: "POST",
       body: JSON.stringify(data),
     });

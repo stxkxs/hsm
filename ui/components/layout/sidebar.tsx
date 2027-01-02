@@ -101,22 +101,6 @@ export function Sidebar() {
               </div>
             ))}
           </nav>
-
-          {/* Status indicator */}
-          <div className="px-2 pb-3">
-            <div className="mx-3 mb-2 h-px bg-border/50" />
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <div className="flex h-9 w-9 items-center justify-center mx-auto">
-                  <div className="h-2 w-2 rounded-full bg-success status-active" />
-                </div>
-              </TooltipTrigger>
-              <TooltipContent side="right" sideOffset={8}>
-                <span className="font-medium">HSM Online</span>
-                <span className="block text-xs text-muted-foreground">All systems operational</span>
-              </TooltipContent>
-            </Tooltip>
-          </div>
         </div>
       </aside>
     </TooltipProvider>

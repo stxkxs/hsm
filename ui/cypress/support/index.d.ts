@@ -123,13 +123,6 @@ declare namespace Cypress {
     selectAlgorithm(algorithm: string): Chainable<void>
 
     /**
-     * Select a purpose in the Create Key dialog
-     * @param purpose - Purpose (e.g., 'SIGN', 'ENCRYPT')
-     * @example cy.selectPurpose('SIGN')
-     */
-    selectPurpose(purpose: string): Chainable<void>
-
-    /**
      * Wait for loading spinners to disappear
      * @example cy.waitForLoading()
      */

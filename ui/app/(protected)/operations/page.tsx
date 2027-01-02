@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { PenTool, CheckCircle, Lock, Unlock, ArrowRight } from "lucide-react";
+import { PenTool, CheckCircle, ArrowRight } from "lucide-react";
 import { Header } from "@/components/layout/header";
 import { PageContainer } from "@/components/layout/page-container";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -19,18 +19,6 @@ const operations = [
     href: "/operations/verify",
     icon: CheckCircle,
   },
-  {
-    title: "Encrypt",
-    description: "Encrypt data using a symmetric or public key",
-    href: "/operations/encrypt",
-    icon: Lock,
-  },
-  {
-    title: "Decrypt",
-    description: "Decrypt ciphertext using the corresponding key",
-    href: "/operations/decrypt",
-    icon: Unlock,
-  },
 ];
 
 export default function OperationsPage() {
@@ -38,7 +26,7 @@ export default function OperationsPage() {
     <>
       <Header
         title="Cryptographic Operations"
-        description="Perform signing, verification, encryption, and decryption"
+        description="Sign data and verify signatures"
       />
       <PageContainer>
         <div className="grid gap-3 md:grid-cols-2 animate-fade-in-up">
