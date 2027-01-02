@@ -69,7 +69,7 @@ describe('Key Lifecycle Flow', () => {
         cy.contains(/signature result/i, { timeout: 10000 }).should('be.visible')
 
         // === STEP 3: Delete the key ===
-        cy.visit(`/keys/${createdKeyId}`)
+        cy.visit(`/keys/detail?id=${createdKeyId}`)
 
         // Click direct delete button in header
         cy.contains('button', /delete/i).click()
@@ -113,7 +113,7 @@ describe('Key Lifecycle Flow', () => {
     })
 
     it('views key details and navigates back', () => {
-      cy.visit(`/keys/${testKeyId}`)
+      cy.visit(`/keys/detail?id=${testKeyId}`)
       cy.wait('@getKey')
 
       // View key information
@@ -177,7 +177,7 @@ describe('Key Lifecycle Flow', () => {
         cy.url().should('not.include', '/login')
 
         // Navigate to key detail - should not redirect to login
-        cy.visit(`/keys/${testKeyId}`)
+        cy.visit(`/keys/detail?id=${testKeyId}`)
         cy.url().should('include', testKeyId)
         cy.url().should('not.include', '/login')
 

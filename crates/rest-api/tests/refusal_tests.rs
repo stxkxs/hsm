@@ -152,6 +152,9 @@ mod login {
     use hsm_auth::{RateLimitConfig, RateLimiter};
     use hsm_time::Duration;
 
+    /// Where the web console comes from
+    const CONSOLE: &str = "https://hsm.example.com:8443";
+
     impl Api {
         /// A server with a list of clients
         fn with_clients() -> Self {
@@ -340,6 +343,58 @@ mod login {
         let (status, _) = Api::new().sign_in(Some(&certificate_of("service-a"))).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(api.state.sessions.active_session_count(), 0);
+    }
+
+    /// Browsers send the client certificate with the requests of all websites.
+    #[tokio::test]
+    async fn another_website_cannot_sign_a_client_in() {
+        let api = Api::with_clients();
+        let sign_in = async |headers: &[(&str, &str)]| {
+            let mut request = Request::post("/auth/login")
+                .header("host", "hsm.example.com:8443")
+                .extension(certificate_of("service-a"));
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let router = create_router(api.state.clone());
+            router.oneshot(request).await.unwrap().status()
+        };
+
+        let others: [&[_]; 9] = [
+            &[("sec-fetch-site", "cross-site")],
+            &[("sec-fetch-site", "same-site")],
+            &[("sec-fetch-site", "")],
+            &[("sec-fetch-site", "cross-site"), ("origin", CONSOLE)],
+            // Browsers that don't send the first header
+            &[("origin", "https://example.net")],
+            &[("origin", "https://hsm.example.com")],
+            &[("origin", "https://hsm.example.com:8444")],
+            &[("origin", "null")],
+            &[("origin", "")],
+        ];
+        for headers in others {
+            let status = sign_in(headers).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}");
+        }
+        assert_eq!(api.state.sessions.active_session_count(), 0);
+        let entries = api.entries();
+        assert_eq!(entries.len(), others.len(), "{entries:?}");
+        for entry in &entries {
+            let reason = "The request comes from another website";
+            assert_eq!(failure(entry), ("", "service-a", "login", reason));
+        }
+
+        let own: [&[_]; 4] = [
+            &[("sec-fetch-site", "same-origin"), ("origin", CONSOLE)],
+            &[("sec-fetch-site", "none")],
+            &[("origin", CONSOLE)],
+            // Clients that are not browsers
+            &[],
+        ];
+        for headers in own {
+            assert_eq!(sign_in(headers).await, StatusCode::OK, "{headers:?}");
+        }
     }
 
     /// The token alone is worthless, also for another client and for the same client with

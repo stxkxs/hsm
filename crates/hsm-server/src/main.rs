@@ -5,6 +5,7 @@
 //!
 //! This binary provides:
 //! - REST API for key management and cryptographic operations
+//! - Web console for browsers, if `--console-dir` names its folder
 //! - Prometheus metrics endpoint (real metrics from the metrics crate)
 //! - Health and readiness probes with subsystem checks
 //! - Optional TLS for REST API
@@ -51,7 +52,7 @@ use hsm_auth::{ClientCertificate, ClientList, SessionManager};
 use hsm_backup::{recover_master_key, SerializableShare};
 use hsm_crypto_engine::kdf::hkdf;
 use hsm_key_manager::{DefaultKeyManager, KeyFilter, KeyManager};
-use hsm_rest_api::middleware::AppState;
+use hsm_rest_api::{middleware::AppState, Console};
 use hsm_storage::{EncryptedFileStorage, MasterKey, StorageBackend};
 
 /// Sets the key of the audit checkpoint apart from other keys that are derived
@@ -114,6 +115,13 @@ struct Args {
     /// in. The server reads the list when it starts. Needs `--tls-ca`.
     #[arg(long, env = "HSM_CLIENTS_FILE")]
     clients_file: Option<String>,
+
+    /// Directory with the web console: the files that `npm run build` makes in `ui/out`.
+    ///
+    /// The server delivers it at `/console`. People sign in there with the client certificate
+    /// of their browser. Without this directory, there is no console.
+    #[arg(long, env = "HSM_CONSOLE_DIR")]
+    console_dir: Option<PathBuf>,
 
     /// Allow running WITHOUT TLS and/or WITHOUT mTLS client authentication.
     ///
@@ -398,6 +406,8 @@ async fn main() -> Result<()> {
         args.allow_insecure_transport,
     )?;
     let clients = load_clients(&args)?;
+    let console = args.console_dir.as_deref().map(Console::load).transpose();
+    let console = console.context("HSM_CONSOLE_DIR does not have the web console")?;
 
     // Initialize metrics collector
     let metrics_collector =
@@ -424,9 +434,13 @@ async fn main() -> Result<()> {
 
     // Create REST API state, wiring the authorization managers (RBAC,
     // namespaces, ACLs are constructed inside AppState) and the audit logger.
-    let app_state = AppState::with_key_manager(session_manager.clone(), key_manager.clone())
+    let mut app_state = AppState::with_key_manager(session_manager.clone(), key_manager.clone())
         .with_clients(clients)
         .with_audit_logger(audit_logger);
+    if let Some(console) = console {
+        info!("The web console is at /console");
+        app_state = app_state.with_console(console);
+    }
 
     // Build REST API router
     let rest_app = hsm_rest_api::create_router(app_state.clone());

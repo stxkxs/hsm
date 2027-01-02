@@ -14,7 +14,7 @@ describe('Key Detail Page', () => {
     cy.createKeyViaApi({ algorithm: 'ED25519', purpose: 'SIGN' }).then((key) => {
       testKeyId = key.key_id
       publicKey = key.public_key!
-      cy.visit(`/keys/${testKeyId}`)
+      cy.visit(`/keys/detail?id=${testKeyId}`)
       // Wait for API and page to load
       cy.wait('@getKey')
       cy.contains('Key Details', { timeout: 10000 }).should('be.visible')
@@ -29,7 +29,7 @@ describe('Key Detail Page', () => {
 
   describe('Page Display', () => {
     it('displays the key detail page', () => {
-      cy.url().should('include', `/keys/${testKeyId}`)
+      cy.url().should('include', `/keys/detail?id=${testKeyId}`)
     })
 
     it('displays the key ID', () => {
@@ -130,10 +130,15 @@ describe('Key Detail Page', () => {
 
   describe('Error Handling', () => {
     it('shows error for non-existent key', () => {
-      cy.visit('/keys/non-existent-key-12345', { failOnStatusCode: false })
+      cy.visit('/keys/detail?id=non-existent-key-12345', { failOnStatusCode: false })
 
       // Should show "Key Not Found" message
       cy.contains(/not found|error/i).should('be.visible')
+    })
+
+    it('says so if the address names no key', () => {
+      cy.visit('/keys/detail')
+      cy.contains("Can't show the key: No key selected").should('be.visible')
     })
   })
 
@@ -143,7 +148,7 @@ describe('Key Detail Page', () => {
         cy.createKeyViaApi({ algorithm: 'ECDSA_P256', purpose: 'SIGN' }).then((key) => {
           cy.deleteKeyViaApi(testKeyId)
           testKeyId = key.key_id
-          cy.visit(`/keys/${testKeyId}`)
+          cy.visit(`/keys/detail?id=${testKeyId}`)
           cy.wait('@getKey')
           cy.contains('Key Details', { timeout: 10000 }).should('be.visible')
         })

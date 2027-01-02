@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { Suspense, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { ArrowLeft, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { Header } from "@/components/layout/header";
@@ -12,9 +12,16 @@ import { DeleteKeyDialog } from "@/components/keys/delete-key-dialog";
 import { useKey } from "@/hooks/use-keys";
 
 export default function KeyDetailPage() {
-  const params = useParams();
+  return (
+    <Suspense>
+      <KeyPage />
+    </Suspense>
+  );
+}
+
+function KeyPage() {
   const router = useRouter();
-  const keyId = params.keyId as string;
+  const keyId = useSearchParams().get("id") ?? "";
   const { key, isLoading, error } = useKey(keyId);
   const [deleteOpen, setDeleteOpen] = useState(false);
 

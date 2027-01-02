@@ -2,9 +2,10 @@
 //!
 //! Route definitions and router configuration.
 
+use crate::console;
 use crate::handlers;
 use crate::middleware::{
-    auth_middleware, per_client_rate_limit_middleware, rate_limit_middleware,
+    auth_middleware, forbid_storing, per_client_rate_limit_middleware, rate_limit_middleware,
     request_tracking_middleware, AppState,
 };
 use crate::refusals::log_refusals;
@@ -34,6 +35,11 @@ pub fn create_router(state: AppState) -> Router {
 
     #[cfg(debug_assertions)]
     let public_routes = public_routes.route("/auth/dev-login", post(handlers::dev_login));
+
+    let public_routes = match &state.console {
+        Some(console) => public_routes.merge(console::routes(console.clone())),
+        None => public_routes,
+    };
 
     // Key management routes
     let key_routes = Router::new()
@@ -98,15 +104,17 @@ pub fn create_router(state: AppState) -> Router {
         ));
 
     // Build the full router with middleware stack:
-    // 1. Request body-size limit (bounds buffered memory per request)
-    // 2. Request timeout (30s)
-    // 3. Global rate limiting (pre-auth DoS protection)
-    // 4. Request tracking (logging, metrics)
+    // 1. Browsers don't store the answers
+    // 2. Request body-size limit (bounds buffered memory per request)
+    // 3. Request timeout (30s)
+    // 4. Global rate limiting (pre-auth DoS protection)
+    // 5. Request tracking (logging, metrics)
     Router::new()
         .merge(public_routes)
         .merge(authenticated_routes)
         .layer(
             ServiceBuilder::new()
+                .layer(middleware::map_response(forbid_storing))
                 .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
                 .layer(TimeoutLayer::with_status_code(
                     axum::http::StatusCode::REQUEST_TIMEOUT,

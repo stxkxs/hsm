@@ -15,6 +15,7 @@ This HSM provides cryptographic key management and operations as a service, with
 - Multi-tenant namespace isolation with RBAC
 - Tamper-evident audit trail using hash chains and Merkle trees
 - mTLS client authentication
+- Web console, with the same certificates
 - Prometheus metrics and health checks
 - Encrypted key storage with atomic operations
 - Disaster recovery via Shamir's Secret Sharing
@@ -96,6 +97,20 @@ grpcurl -plaintext -d '{
   "signature": "<base64-signature>"
 }' localhost:50051 hsm.v1.HSM/Verify
 ```
+
+### Web Console
+
+The server can deliver a web console at `/console`. People manage keys, sign data and read the audit log there. They sign in with a client certificate in their browser. [docs/authentication.md](docs/authentication.md#the-web-console) says how to set it up.
+
+To work on the console itself, start the server for local development as shown above, and then the console:
+
+```bash
+cd ui
+npm ci
+npm run dev
+```
+
+Open `http://localhost:3000` and sign in as `admin` with the password `dev`. Only debug builds of the server have this login. `HSM_API_URL` is the address of the server, by default `http://localhost:8443`.
 
 ## Features
 

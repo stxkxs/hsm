@@ -7,38 +7,35 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { useAuth } from "@/context/auth-context";
+import { isDevelopment } from "@/lib/api";
+import type { LoginRequest } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 
 const loginSchema = z.object({
   username: z.string().min(1, "Username is required"),
   password: z.string().min(1, "Password is required"),
 });
 
-type LoginFormData = z.infer<typeof loginSchema>;
-
 export function LoginForm() {
-  const [showPassword, setShowPassword] = useState(false);
   const [showDevHint, setShowDevHint] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { login, isLoading, sessionEnded } = useAuth();
+  const { login, sessionEnded } = useAuth();
   const router = useRouter();
 
-  const {
-    register,
-    handleSubmit,
-    formState: { errors },
-  } = useForm<LoginFormData>({
-    resolver: zodResolver(loginSchema),
-  });
-
-  const onSubmit = async (data: LoginFormData) => {
+  const signIn = async (credentials?: LoginRequest) => {
     setError(null);
-    const result = await login(data);
+    const result = await login(credentials);
     if (result.success) {
       router.push("/");
+    } else if (!credentials && result.code === "UNAUTHORIZED") {
+      setError(
+        "The HSM doesn't accept your certificate. Ask its administrator whether your name is " +
+          "in the list of clients. To use another certificate, close the browser first. If it " +
+          "doesn't ask you then, remove the choice that it has stored."
+      );
     } else {
       setError(result.error || "Login failed");
     }
@@ -71,79 +68,30 @@ export function LoginForm() {
         </div>
 
         <Card className="border-border/50">
-          <CardContent className="pt-6">
-            <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-              {error && (
-                <div className="rounded-lg bg-destructive/10 border border-destructive/20 p-3 text-sm text-destructive">
-                  {error}
-                </div>
-              )}
-              {sessionEnded && !error && (
-                <div className="rounded-lg bg-muted border border-border p-3 text-sm" role="status">
-                  Your session has ended. Please sign in again.
-                </div>
-              )}
-
-              <div className="space-y-2">
-                <Label htmlFor="username">Username</Label>
-                <Input
-                  id="username"
-                  type="text"
-                  placeholder="Enter your username"
-                  autoComplete="username"
-                  {...register("username")}
-                />
-                {errors.username && (
-                  <p className="text-xs text-destructive">
-                    {errors.username.message}
-                  </p>
-                )}
-              </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="password">Password</Label>
-                <div className="relative">
-                  <Input
-                    id="password"
-                    type={showPassword ? "text" : "password"}
-                    placeholder="Enter your password"
-                    autoComplete="current-password"
-                    className="pr-10"
-                    {...register("password")}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
-                  >
-                    {showPassword ? (
-                      <EyeOff className="h-4 w-4" />
-                    ) : (
-                      <Eye className="h-4 w-4" />
-                    )}
-                  </button>
-                </div>
-                {errors.password && (
-                  <p className="text-xs text-destructive">
-                    {errors.password.message}
-                  </p>
-                )}
-              </div>
-
-              <Button
-                type="submit"
-                variant="primary"
-                className="w-full"
-                loading={isLoading}
+          <CardContent className="space-y-4 pt-6">
+            {error && (
+              <div
+                className="rounded-lg bg-destructive/10 border border-destructive/20 p-3 text-sm text-destructive"
+                role="alert"
               >
-                Sign In
-              </Button>
-            </form>
+                {error}
+              </div>
+            )}
+            {sessionEnded && !error && (
+              <div className="rounded-lg bg-muted border border-border p-3 text-sm" role="status">
+                Your session has ended. Please sign in again.
+              </div>
+            )}
+            {isDevelopment ? (
+              <PasswordSignIn onSignIn={signIn} />
+            ) : (
+              <CertificateSignIn onSignIn={() => signIn()} />
+            )}
           </CardContent>
         </Card>
 
         {/* Dev mode hint - collapsible */}
-        {process.env.NODE_ENV === "development" && (
+        {isDevelopment && (
           <div className="mt-4">
             <button
               type="button"
@@ -167,5 +115,92 @@ export function LoginForm() {
         )}
       </div>
     </div>
+  );
+}
+
+function CertificateSignIn({ onSignIn }: { onSignIn: () => void }) {
+  const { isLoading } = useAuth();
+
+  return (
+    <>
+      <p className="text-sm text-muted-foreground">
+        The HSM knows you by the client certificate of your browser.
+      </p>
+      <Button variant="primary" className="w-full" loading={isLoading} onClick={onSignIn}>
+        Sign in with certificate
+      </Button>
+    </>
+  );
+}
+
+function PasswordSignIn({ onSignIn }: { onSignIn: (credentials: LoginRequest) => void }) {
+  const [showPassword, setShowPassword] = useState(false);
+  const { isLoading } = useAuth();
+
+  const {
+    register,
+    handleSubmit,
+    formState: { errors },
+  } = useForm<LoginRequest>({
+    resolver: zodResolver(loginSchema),
+  });
+
+  return (
+    <form onSubmit={handleSubmit(onSignIn)} className="space-y-4">
+      <div className="space-y-2">
+        <Label htmlFor="username">Username</Label>
+        <Input
+          id="username"
+          type="text"
+          placeholder="Enter your username"
+          autoComplete="username"
+          {...register("username")}
+        />
+        {errors.username && (
+          <p className="text-xs text-destructive">
+            {errors.username.message}
+          </p>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <Label htmlFor="password">Password</Label>
+        <div className="relative">
+          <Input
+            id="password"
+            type={showPassword ? "text" : "password"}
+            placeholder="Enter your password"
+            autoComplete="current-password"
+            className="pr-10"
+            {...register("password")}
+          />
+          <button
+            type="button"
+            onClick={() => setShowPassword(!showPassword)}
+            className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+          >
+            {showPassword ? (
+              <EyeOff className="h-4 w-4" />
+            ) : (
+              <Eye className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+        {errors.password && (
+          <p className="text-xs text-destructive">
+            {errors.password.message}
+          </p>
+        )}
+      </div>
+
+      <Button
+        type="submit"
+        variant="primary"
+        className="w-full"
+        loading={isLoading}
+      >
+        Sign In
+      </Button>
+    </form>
   );
 }
