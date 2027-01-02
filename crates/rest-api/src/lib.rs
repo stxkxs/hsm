@@ -315,6 +315,7 @@ pub mod config;
 mod console;
 pub mod error;
 pub mod handlers;
+pub(crate) mod measure;
 pub mod middleware;
 pub(crate) mod refusals;
 pub mod routes;

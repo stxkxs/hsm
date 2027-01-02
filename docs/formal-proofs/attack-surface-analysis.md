@@ -60,7 +60,7 @@ A page of the console only runs the scripts that were in its files when the serv
 
 ## Metrics and health
 
-`/metrics`, `/health` and `/live` answer over plain HTTP without a login. `/health` shows the version of the server and the number of active sessions. `/metrics` lists the metrics, but nothing updates them yet, so they are all zero. The labels in `crates/metrics` include the names of namespaces, but no key IDs and no client names.
+`/metrics`, `/health` and `/live` answer over plain HTTP without a login. `/health` shows the version of the server and the number of active sessions. `/metrics` shows the names of the namespaces, how many keys of each type they have, and how many operations their clients ask for. It shows no key IDs and no client names.
 
 `deploy/kubernetes/networkpolicy.yaml` allows only the `monitoring` namespace of the cluster to reach the port. Other deployments need a rule of their own.
 

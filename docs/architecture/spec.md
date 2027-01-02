@@ -408,18 +408,15 @@ pub trait AuditLogger {
 **Metrics**:
 ```
 # Counters
-hsm_operations_total{operation="sign",algorithm="Ed25519",namespace="prod",status="success"}
-hsm_keys_total{namespace="prod",type="Ed25519",state="active"}
-hsm_auth_attempts_total{status="success"}
+hsm_operations_total{operation="sign",algorithm="ED25519",namespace="prod",status="success"}
+hsm_operation_errors_total{operation="sign",error_type="not_found"}
 
 # Histograms
-hsm_operation_duration_seconds{operation="sign",algorithm="Ed25519"}
-hsm_key_generation_duration_seconds{type="RSA-2048"}
+hsm_operation_duration_seconds{operation="sign",algorithm="ED25519"}
 
 # Gauges
-hsm_active_connections
-hsm_memory_usage_bytes
-hsm_storage_usage_bytes
+hsm_keys_total{namespace="prod",type="ED25519",state="active"}
+hsm_active_sessions
 ```
 
 **Testing**:

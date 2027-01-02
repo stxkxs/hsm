@@ -225,19 +225,18 @@ Open `http://localhost:3000` and sign in as `admin` with the password `dev`. Onl
 #### Metrics (Prometheus Format)
 ```
 # Operations
-hsm_operations_total{operation="sign",namespace="default",result="success"}
-hsm_operation_duration_seconds{operation="sign",quantile="0.99"}
+hsm_operations_total{operation="sign",algorithm="ED25519",namespace="default",status="success"}
+hsm_operation_errors_total{operation="sign",error_type="not_found"}
+hsm_operation_duration_seconds_bucket{operation="sign",algorithm="ED25519",le="0.001"}
 
 # Keys
-hsm_keys_total{namespace="default",algorithm="Ed25519",state="active"}
+hsm_keys_total{namespace="default",type="ED25519",state="active"}
 
 # Sessions
-hsm_active_sessions{namespace="default"}
-
-# Audit
-hsm_audit_events_total{event_type="sign",result="success"}
-hsm_audit_integrity_violations_total
+hsm_active_sessions
 ```
+
+The server counts every request to the REST API. [crates/metrics](crates/metrics/README.md) explains the metrics, and has alerts and a Grafana dashboard for them.
 
 #### Health Checks
 - **Liveness**: `/health/live` - Server is running

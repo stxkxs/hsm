@@ -34,7 +34,7 @@ impl fmt::Display for KeyId {
 }
 
 /// Key type specification
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KeyType {
     Rsa2048,
     Rsa3072,
@@ -57,6 +57,26 @@ pub enum KeyType {
 }
 
 impl KeyType {
+    /// The name in the metrics. Types that the REST API knows have the same name there.
+    pub fn name(&self) -> &'static str {
+        match self {
+            KeyType::Rsa2048 => "RSA2048",
+            KeyType::Rsa3072 => "RSA3072",
+            KeyType::Rsa4096 => "RSA4096",
+            KeyType::EcdsaP256 => "ECDSA_P256",
+            KeyType::EcdsaP384 => "ECDSA_P384",
+            KeyType::EcdsaP521 => "ECDSA_P521",
+            KeyType::Secp256k1 => "SECP256K1",
+            KeyType::Bls12381 => "BLS12381",
+            KeyType::Ed25519 => "ED25519",
+            KeyType::Ed448 => "ED448",
+            KeyType::Aes128 => "AES128",
+            KeyType::Aes256 => "AES256",
+            KeyType::HdMaster => "HD_MASTER",
+            KeyType::HdDerived => "HD_DERIVED",
+        }
+    }
+
     pub fn is_asymmetric(&self) -> bool {
         matches!(
             self,
@@ -106,7 +126,7 @@ impl KeyType {
 }
 
 /// Key lifecycle state
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KeyState {
     /// Key is being created
     Pending,
@@ -118,6 +138,19 @@ pub enum KeyState {
     Compromised,
     /// Key is scheduled for destruction
     Destroyed,
+}
+
+impl KeyState {
+    /// The name in the metrics
+    pub fn name(&self) -> &'static str {
+        match self {
+            KeyState::Pending => "pending",
+            KeyState::Active => "active",
+            KeyState::Deactivated => "deactivated",
+            KeyState::Compromised => "compromised",
+            KeyState::Destroyed => "destroyed",
+        }
+    }
 }
 
 /// Key usage policy

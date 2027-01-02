@@ -1,23 +1,22 @@
-//! Metrics collection for HSM operations
+//! The metrics of the HSM
 //!
-//! This module provides comprehensive metrics collection for all HSM operations,
-//! including operation counters, latency histograms, and system metrics.
+//! Each of them has a value that the server counts or measures. Without that, a metric would be
+//! zero, which looks like a good value, and an alarm on it would never come.
 
+use prometheus::core::{Collector, Desc};
 use prometheus::{
-    proto::MetricFamily, Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramVec, Opts,
+    proto::MetricFamily, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts,
     Registry,
 };
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum MetricsError {
     #[error("Failed to register metric: {0}")]
     Registration(#[from] prometheus::Error),
-    #[error("Metric not found: {0}")]
-    NotFound(String),
     #[error("Cardinality limit exceeded: {max} max, attempted to add label '{label}'")]
     CardinalityExceeded { max: usize, label: String },
 }
@@ -63,7 +62,7 @@ pub type Result<T> = std::result::Result<T, MetricsError>;
 /// - **High-cardinality labels**: Avoid or heavily limit (10-100)
 ///   - Examples: key_id (if many keys), user_id
 ///   - Typical values: 1000+ unique values
-///   - Better approach: Use aggregation or sampling
+///   - Better approach: Use aggregation
 ///
 /// # Examples
 ///
@@ -97,10 +96,8 @@ pub type Result<T> = std::result::Result<T, MetricsError>;
 /// # Best Practices
 ///
 /// - **Set Conservative Limits**: Start low (100-500), increase if needed
-/// - **Monitor Cardinality**: Track `current_cardinality()` as a metric
 /// - **Use Fixed Labels**: Prefer bounded label sets (e.g., environment, region)
 /// - **Aggregate High-Cardinality Data**: Log detailed info, metric aggregates
-/// - **Sample When Necessary**: Use [`SamplingConfig`] for extreme cardinality
 #[derive(Clone)]
 pub struct CardinalityLimiter {
     max_cardinality: usize,
@@ -227,709 +224,133 @@ impl CardinalityLimiter {
     }
 }
 
-/// Sampling configuration for high-volume metrics.
+/// How many namespaces have labels of their own
+const MAX_NAMESPACES: usize = 10_000;
+
+/// The label of all other namespaces
+const OTHER_NAMESPACES: &str = "_other_";
+
+/// Upper limits of the duration, in seconds, for which the histogram has a number each
+const DURATIONS: [f64; 17] = [
+    0.000_001, 0.000_010, 0.000_050, 0.000_100, 0.000_500, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1,
+    0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+/// Something that a client wanted the HSM to do, and what became of it
 ///
-/// When metrics have extremely high cardinality or volume, sampling reduces overhead
-/// by only recording a fraction of events.
-///
-/// # Use Cases
-///
-/// - **High-frequency operations**: Operations that occur 1000+ times per second
-/// - **Detailed tracing**: Per-request metrics where aggregates suffice
-/// - **Cost reduction**: Reduce Prometheus storage and query costs
-/// - **Performance**: Minimize metric collection overhead
-///
-/// # Trade-offs
-///
-/// - **Accuracy**: Sampled metrics are estimates, not exact counts
-/// - **Rare events**: May miss infrequent errors or anomalies
-/// - **Aggregation**: Works best for metrics that aggregate well (averages, percentiles)
-///
-/// # Examples
-///
-/// No sampling (100% of events recorded):
-///
-/// ```
-/// use hsm_metrics::SamplingConfig;
-///
-/// let config = SamplingConfig::new(1.0);  // 100%
-/// ```
-///
-/// Sample 10% of events:
-///
-/// ```
-/// use hsm_metrics::SamplingConfig;
-///
-/// let config = SamplingConfig::new(0.1);  // 10%
-///
-/// // Use in hot path:
-/// if config.should_sample() {
-///     // Record metric (happens ~10% of the time)
-/// }
-/// ```
-///
-/// Dynamic sampling (increase for errors):
-///
-/// ```
-/// use hsm_metrics::SamplingConfig;
-///
-/// let success_sampling = SamplingConfig::new(0.01);  // 1% for successes
-/// let error_sampling = SamplingConfig::new(1.0);     // 100% for errors
-///
-/// // if operation.is_success() && success_sampling.should_sample() { ... }
-/// // else if operation.is_error() && error_sampling.should_sample() { ... }
-/// ```
-#[derive(Clone)]
-pub struct SamplingConfig {
-    /// Sample rate between 0.0 (never sample) and 1.0 (always sample).
-    pub sample_rate: f64,
+/// Each new label takes memory, here and in Prometheus. Most labels are `&'static str`, so that no
+/// client can make them up. The namespaces are limited.
+#[derive(Debug, Clone, Copy)]
+pub struct Operation<'a> {
+    /// What it is, for example `sign`
+    pub name: &'static str,
+    /// The type of the key that it used. Empty if it failed or needs no key
+    pub algorithm: &'static str,
+    /// The client's namespace. Empty if the client is not signed in
+    pub namespace: &'a str,
+    /// Why it failed. `None` if it succeeded
+    pub error: Option<&'static str>,
+    /// How long the client waited
+    pub duration: Duration,
 }
 
-impl SamplingConfig {
-    pub fn new(sample_rate: f64) -> Self {
-        Self {
-            sample_rate: sample_rate.clamp(0.0, 1.0),
-        }
-    }
-
-    pub fn should_sample(&self) -> bool {
-        use rand::Rng;
-        rand::thread_rng().gen::<f64>() < self.sample_rate
-    }
+/// Keys with the same namespace, type and state
+#[derive(Debug, Clone)]
+pub struct KeyCount {
+    pub namespace: String,
+    pub key_type: &'static str,
+    pub state: &'static str,
+    pub count: usize,
 }
 
-impl Default for SamplingConfig {
-    fn default() -> Self {
-        Self::new(1.0) // No sampling by default
-    }
+/// What the HSM has at the moment
+#[derive(Debug, Clone, Default)]
+pub struct Inventory {
+    pub keys: Vec<KeyCount>,
+    pub sessions: usize,
 }
 
-/// Main metrics collector for HSM operations with comprehensive coverage
+/// The metrics of one HSM. All clones have the same.
 #[derive(Clone)]
 pub struct MetricsCollector {
-    registry: Arc<Registry>,
-
-    // Lock-free atomic counters for high-performance operations
-    sign_operations_atomic: Arc<AtomicU64>,
-    verify_operations_atomic: Arc<AtomicU64>,
-    encrypt_operations_atomic: Arc<AtomicU64>,
-    decrypt_operations_atomic: Arc<AtomicU64>,
-
-    // Comprehensive operation counters
-    operations_total: CounterVec,
-    operation_errors: CounterVec,
-
-    // Latency histograms
-    operation_duration: HistogramVec,
-
-    // Crypto operation specific metrics
-    sign_duration: HistogramVec,
-    verify_duration: HistogramVec,
-    encrypt_duration: HistogramVec,
-    decrypt_duration: HistogramVec,
-
-    // Key management metrics
-    keys_total: GaugeVec,
-    key_generation_total: CounterVec,
-    key_deletion_total: CounterVec,
-    active_keys_gauge: GaugeVec,
-
-    // Authentication metrics
-    auth_attempts: CounterVec,
-    auth_failures: CounterVec,
-    active_sessions: Gauge,
-
-    // Storage metrics
-    storage_read_duration: Histogram,
-    storage_write_duration: Histogram,
-    storage_errors: Counter,
-
-    // Audit metrics
-    audit_events_written: Counter,
-    audit_queue_depth: Gauge,
-    audit_write_duration: Histogram,
-
-    // System metrics
-    active_connections: GaugeVec,
-    memory_usage: GaugeVec,
-    storage_usage: GaugeVec,
-    cpu_usage: Gauge,
-
-    // Health metrics
-    component_health: GaugeVec,
-    cpu_saturation: Gauge,
-    memory_saturation: Gauge,
-    disk_saturation: Gauge,
-    component_errors: CounterVec,
-
-    // Cardinality control
-    cardinality_limiter: CardinalityLimiter,
-    cardinality_gauge: Gauge,
-
-    // Sampling configuration
-    sampling_config: SamplingConfig,
+    registry: Registry,
+    operations: IntCounterVec,
+    errors: IntCounterVec,
+    durations: HistogramVec,
+    namespaces: CardinalityLimiter,
 }
 
 impl MetricsCollector {
-    /// Create a new metrics collector with default registry and configuration
     pub fn new() -> Result<Self> {
-        Self::with_config(Registry::new(), 10_000, SamplingConfig::default())
-    }
-
-    /// Create a new metrics collector with a custom registry
-    pub fn with_registry(registry: Registry) -> Result<Self> {
-        Self::with_config(registry, 10_000, SamplingConfig::default())
-    }
-
-    /// Create a new metrics collector with custom configuration
-    pub fn with_config(
-        registry: Registry,
-        max_cardinality: usize,
-        sampling_config: SamplingConfig,
-    ) -> Result<Self> {
-        // Operation counters
-        let operations_total = CounterVec::new(
-            Opts::new("hsm_operations_total", "Total number of HSM operations"),
+        let operations = IntCounterVec::new(
+            Opts::new("hsm_operations_total", "Operations that clients asked for"),
             &["operation", "algorithm", "namespace", "status"],
         )?;
-
-        let operation_errors = CounterVec::new(
-            Opts::new(
-                "hsm_operation_errors_total",
-                "Total number of operation errors",
-            ),
+        let errors = IntCounterVec::new(
+            Opts::new("hsm_operation_errors_total", "Operations that failed"),
             &["operation", "error_type"],
         )?;
-
-        // Latency histograms
-        let operation_duration = HistogramVec::new(
-            prometheus::HistogramOpts::new(
+        let durations = HistogramVec::new(
+            HistogramOpts::new(
                 "hsm_operation_duration_seconds",
-                "Duration of HSM operations in seconds",
+                "How long clients waited for an operation",
             )
-            .buckets(vec![
-                0.000_001, 0.000_010, 0.000_050, 0.000_100, 0.000_500, 0.001, 0.005, 0.01, 0.025,
-                0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
-            ]),
+            .buckets(DURATIONS.to_vec()),
             &["operation", "algorithm"],
         )?;
 
-        // Crypto-specific histograms
-        let sign_duration = HistogramVec::new(
-            prometheus::HistogramOpts::new(
-                "hsm_sign_duration_seconds",
-                "Duration of signature operations",
-            )
-            .buckets(vec![
-                0.000_001, 0.000_010, 0.000_050, 0.000_100, 0.000_500, 0.001, 0.005, 0.01, 0.025,
-                0.05,
-            ]),
-            &["algorithm", "namespace"],
-        )?;
-
-        let verify_duration = HistogramVec::new(
-            prometheus::HistogramOpts::new(
-                "hsm_verify_duration_seconds",
-                "Duration of signature verification operations",
-            )
-            .buckets(vec![
-                0.000_001, 0.000_010, 0.000_050, 0.000_100, 0.000_500, 0.001, 0.005, 0.01, 0.025,
-                0.05,
-            ]),
-            &["algorithm", "namespace"],
-        )?;
-
-        let encrypt_duration = HistogramVec::new(
-            prometheus::HistogramOpts::new(
-                "hsm_encrypt_duration_seconds",
-                "Duration of encryption operations",
-            )
-            .buckets(vec![
-                0.000_001, 0.000_010, 0.000_050, 0.000_100, 0.000_500, 0.001, 0.005, 0.01, 0.025,
-                0.05,
-            ]),
-            &["algorithm", "namespace"],
-        )?;
-
-        let decrypt_duration = HistogramVec::new(
-            prometheus::HistogramOpts::new(
-                "hsm_decrypt_duration_seconds",
-                "Duration of decryption operations",
-            )
-            .buckets(vec![
-                0.000_001, 0.000_010, 0.000_050, 0.000_100, 0.000_500, 0.001, 0.005, 0.01, 0.025,
-                0.05,
-            ]),
-            &["algorithm", "namespace"],
-        )?;
-
-        // Key management metrics
-        let keys_total = GaugeVec::new(
-            Opts::new("hsm_keys_total", "Total number of keys in HSM"),
-            &["namespace", "type", "state"],
-        )?;
-
-        let key_generation_total = CounterVec::new(
-            Opts::new("hsm_key_generation_total", "Total number of keys generated"),
-            &["algorithm", "namespace"],
-        )?;
-
-        let key_deletion_total = CounterVec::new(
-            Opts::new("hsm_key_deletion_total", "Total number of keys deleted"),
-            &["namespace", "reason"],
-        )?;
-
-        let active_keys_gauge = GaugeVec::new(
-            Opts::new("hsm_active_keys", "Number of active keys"),
-            &["namespace", "algorithm"],
-        )?;
-
-        // Authentication metrics
-        let auth_attempts = CounterVec::new(
-            Opts::new("hsm_auth_attempts_total", "Total authentication attempts"),
-            &["method", "status"],
-        )?;
-
-        let auth_failures = CounterVec::new(
-            Opts::new("hsm_auth_failures_total", "Total authentication failures"),
-            &["method", "reason"],
-        )?;
-
-        let active_sessions = Gauge::new(
-            "hsm_active_sessions",
-            "Number of active authentication sessions",
-        )?;
-
-        // Storage metrics
-        let storage_read_duration = Histogram::with_opts(
-            prometheus::HistogramOpts::new(
-                "hsm_storage_read_duration_seconds",
-                "Storage read operation duration",
-            )
-            .buckets(vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5]),
-        )?;
-
-        let storage_write_duration = Histogram::with_opts(
-            prometheus::HistogramOpts::new(
-                "hsm_storage_write_duration_seconds",
-                "Storage write operation duration",
-            )
-            .buckets(vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5]),
-        )?;
-
-        let storage_errors = Counter::new("hsm_storage_errors_total", "Total storage errors")?;
-
-        // Audit metrics
-        let audit_events_written = Counter::new(
-            "hsm_audit_events_written_total",
-            "Total audit events written",
-        )?;
-
-        let audit_queue_depth = Gauge::new("hsm_audit_queue_depth", "Current audit queue depth")?;
-
-        let audit_write_duration = Histogram::with_opts(
-            prometheus::HistogramOpts::new(
-                "hsm_audit_write_duration_seconds",
-                "Audit write operation duration",
-            )
-            .buckets(vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1]),
-        )?;
-
-        // System metrics
-        let active_connections = GaugeVec::new(
-            Opts::new(
-                "hsm_active_connections",
-                "Number of active connections to HSM",
-            ),
-            &["type"],
-        )?;
-
-        let memory_usage = GaugeVec::new(
-            Opts::new("hsm_memory_usage_bytes", "Memory usage in bytes"),
-            &["component"],
-        )?;
-
-        let storage_usage = GaugeVec::new(
-            Opts::new("hsm_storage_usage_bytes", "Storage usage in bytes"),
-            &["namespace"],
-        )?;
-
-        let cpu_usage = Gauge::new("hsm_cpu_usage_percent", "CPU usage percentage")?;
-
-        // Health metrics
-        let component_health = GaugeVec::new(
-            Opts::new(
-                "hsm_component_health",
-                "Component health status (0=unhealthy, 1=healthy)",
-            ),
-            &["component"],
-        )?;
-
-        let cpu_saturation = Gauge::new("hsm_cpu_saturation", "CPU saturation (0-1)")?;
-
-        let memory_saturation = Gauge::new("hsm_memory_saturation", "Memory saturation (0-1)")?;
-
-        let disk_saturation = Gauge::new("hsm_disk_saturation", "Disk saturation (0-1)")?;
-
-        let component_errors = CounterVec::new(
-            Opts::new("hsm_component_errors_total", "Total component errors"),
-            &["component", "error_type"],
-        )?;
-
-        // Cardinality monitoring
-        let cardinality_gauge =
-            Gauge::new("hsm_metric_cardinality", "Current metric label cardinality")?;
-
-        // Register all metrics
-        registry.register(Box::new(operations_total.clone()))?;
-        registry.register(Box::new(operation_errors.clone()))?;
-        registry.register(Box::new(operation_duration.clone()))?;
-        registry.register(Box::new(sign_duration.clone()))?;
-        registry.register(Box::new(verify_duration.clone()))?;
-        registry.register(Box::new(encrypt_duration.clone()))?;
-        registry.register(Box::new(decrypt_duration.clone()))?;
-        registry.register(Box::new(keys_total.clone()))?;
-        registry.register(Box::new(key_generation_total.clone()))?;
-        registry.register(Box::new(key_deletion_total.clone()))?;
-        registry.register(Box::new(active_keys_gauge.clone()))?;
-        registry.register(Box::new(auth_attempts.clone()))?;
-        registry.register(Box::new(auth_failures.clone()))?;
-        registry.register(Box::new(active_sessions.clone()))?;
-        registry.register(Box::new(storage_read_duration.clone()))?;
-        registry.register(Box::new(storage_write_duration.clone()))?;
-        registry.register(Box::new(storage_errors.clone()))?;
-        registry.register(Box::new(audit_events_written.clone()))?;
-        registry.register(Box::new(audit_queue_depth.clone()))?;
-        registry.register(Box::new(audit_write_duration.clone()))?;
-        registry.register(Box::new(active_connections.clone()))?;
-        registry.register(Box::new(memory_usage.clone()))?;
-        registry.register(Box::new(storage_usage.clone()))?;
-        registry.register(Box::new(cpu_usage.clone()))?;
-        registry.register(Box::new(component_health.clone()))?;
-        registry.register(Box::new(cpu_saturation.clone()))?;
-        registry.register(Box::new(memory_saturation.clone()))?;
-        registry.register(Box::new(disk_saturation.clone()))?;
-        registry.register(Box::new(component_errors.clone()))?;
-        registry.register(Box::new(cardinality_gauge.clone()))?;
-
+        let registry = Registry::new();
+        registry.register(Box::new(operations.clone()))?;
+        registry.register(Box::new(errors.clone()))?;
+        registry.register(Box::new(durations.clone()))?;
         Ok(Self {
-            registry: Arc::new(registry),
-            sign_operations_atomic: Arc::new(AtomicU64::new(0)),
-            verify_operations_atomic: Arc::new(AtomicU64::new(0)),
-            encrypt_operations_atomic: Arc::new(AtomicU64::new(0)),
-            decrypt_operations_atomic: Arc::new(AtomicU64::new(0)),
-            operations_total,
-            operation_errors,
-            operation_duration,
-            sign_duration,
-            verify_duration,
-            encrypt_duration,
-            decrypt_duration,
-            keys_total,
-            key_generation_total,
-            key_deletion_total,
-            active_keys_gauge,
-            auth_attempts,
-            auth_failures,
-            active_sessions,
-            storage_read_duration,
-            storage_write_duration,
-            storage_errors,
-            audit_events_written,
-            audit_queue_depth,
-            audit_write_duration,
-            active_connections,
-            memory_usage,
-            storage_usage,
-            cpu_usage,
-            component_health,
-            cpu_saturation,
-            memory_saturation,
-            disk_saturation,
-            component_errors,
-            cardinality_limiter: CardinalityLimiter::new(max_cardinality),
-            cardinality_gauge,
-            sampling_config,
+            registry,
+            operations,
+            errors,
+            durations,
+            namespaces: CardinalityLimiter::new(MAX_NAMESPACES),
         })
     }
 
-    /// Sentinel label used when a high-cardinality value exceeds the cap.
-    const OVERFLOW_LABEL: &'static str = "_other_";
-
-    /// Coerce a namespace label into the bounded set.
-    ///
-    /// Untrusted input (namespace, key_id) flows into Prometheus label values; without bounding,
-    /// an attacker — or a buggy client — can explode metric cardinality and OOM the scrape pipeline.
-    /// Excess labels collapse into a single `_other_` bucket.
-    fn bounded_ns<'a>(&self, namespace: &'a str) -> &'a str {
-        self.cardinality_limiter
-            .bound(namespace, Self::OVERFLOW_LABEL)
+    /// Count an operation.
+    pub fn record(&self, operation: &Operation<'_>) {
+        let Operation {
+            name, algorithm, ..
+        } = *operation;
+        let namespace = self.namespaces.bound(operation.namespace, OTHER_NAMESPACES);
+        let status = match operation.error {
+            None => "success",
+            Some(error) => {
+                self.errors.with_label_values(&[name, error]).inc();
+                "failure"
+            }
+        };
+        self.operations
+            .with_label_values(&[name, algorithm, namespace, status])
+            .inc();
+        self.durations
+            .with_label_values(&[name, algorithm])
+            .observe(operation.duration.as_secs_f64());
     }
 
-    /// Record an operation
-    pub fn record_operation(
+    /// Also show how many keys and sessions there are. `inventory` is called each time somebody
+    /// asks for the metrics, so the numbers can't differ from what the HSM really has.
+    pub fn show_inventory(
         &self,
-        operation: &str,
-        algorithm: &str,
-        namespace: &str,
-        status: OperationStatus,
-    ) {
-        let ns = self.bounded_ns(namespace);
-        self.operations_total
-            .with_label_values(&[operation, algorithm, ns, status.as_str()])
-            .inc();
-    }
-
-    /// Record operation duration
-    pub fn record_operation_duration(&self, operation: &str, algorithm: &str, duration_secs: f64) {
-        self.operation_duration
-            .with_label_values(&[operation, algorithm])
-            .observe(duration_secs);
-    }
-
-    /// Record a sign operation with lock-free atomic counter
-    pub fn record_sign(&self, algorithm: &str, namespace: &str, duration: std::time::Duration) {
-        // Lock-free atomic increment
-        self.sign_operations_atomic.fetch_add(1, Ordering::Relaxed);
-
-        // Record duration with sampling for high-volume ops
-        if self.sampling_config.should_sample() {
-            let ns = self.bounded_ns(namespace);
-            self.sign_duration
-                .with_label_values(&[algorithm, ns])
-                .observe(duration.as_secs_f64());
-        }
-    }
-
-    /// Record a verify operation with lock-free atomic counter
-    pub fn record_verify(&self, algorithm: &str, namespace: &str, duration: std::time::Duration) {
-        self.verify_operations_atomic
-            .fetch_add(1, Ordering::Relaxed);
-
-        if self.sampling_config.should_sample() {
-            let ns = self.bounded_ns(namespace);
-            self.verify_duration
-                .with_label_values(&[algorithm, ns])
-                .observe(duration.as_secs_f64());
-        }
-    }
-
-    /// Record an encrypt operation with lock-free atomic counter
-    pub fn record_encrypt(&self, algorithm: &str, namespace: &str, duration: std::time::Duration) {
-        self.encrypt_operations_atomic
-            .fetch_add(1, Ordering::Relaxed);
-
-        if self.sampling_config.should_sample() {
-            let ns = self.bounded_ns(namespace);
-            self.encrypt_duration
-                .with_label_values(&[algorithm, ns])
-                .observe(duration.as_secs_f64());
-        }
-    }
-
-    /// Record a decrypt operation with lock-free atomic counter
-    pub fn record_decrypt(&self, algorithm: &str, namespace: &str, duration: std::time::Duration) {
-        self.decrypt_operations_atomic
-            .fetch_add(1, Ordering::Relaxed);
-
-        if self.sampling_config.should_sample() {
-            let ns = self.bounded_ns(namespace);
-            self.decrypt_duration
-                .with_label_values(&[algorithm, ns])
-                .observe(duration.as_secs_f64());
-        }
-    }
-
-    /// Get lock-free operation counts
-    pub fn get_sign_count(&self) -> u64 {
-        self.sign_operations_atomic.load(Ordering::Relaxed)
-    }
-
-    pub fn get_verify_count(&self) -> u64 {
-        self.verify_operations_atomic.load(Ordering::Relaxed)
-    }
-
-    pub fn get_encrypt_count(&self) -> u64 {
-        self.encrypt_operations_atomic.load(Ordering::Relaxed)
-    }
-
-    pub fn get_decrypt_count(&self) -> u64 {
-        self.decrypt_operations_atomic.load(Ordering::Relaxed)
-    }
-
-    /// Record an operation error
-    pub fn record_error(&self, operation: &str, error_type: &str) {
-        self.operation_errors
-            .with_label_values(&[operation, error_type])
-            .inc();
-    }
-
-    /// Record key generation
-    pub fn record_key_generation(&self, algorithm: &str, namespace: &str) {
-        let ns = self.bounded_ns(namespace);
-        self.key_generation_total
-            .with_label_values(&[algorithm, ns])
-            .inc();
-    }
-
-    /// Record key deletion
-    pub fn record_key_deletion(&self, namespace: &str, reason: &str) {
-        let ns = self.bounded_ns(namespace);
-        self.key_deletion_total
-            .with_label_values(&[ns, reason])
-            .inc();
-    }
-
-    /// Set active keys count
-    pub fn set_active_keys(&self, namespace: &str, algorithm: &str, count: i64) {
-        let ns = self.bounded_ns(namespace);
-        self.active_keys_gauge
-            .with_label_values(&[ns, algorithm])
-            .set(count as f64);
-    }
-
-    /// Record authentication attempt
-    pub fn record_auth_attempt(&self, method: &str, status: &str) {
-        self.auth_attempts
-            .with_label_values(&[method, status])
-            .inc();
-    }
-
-    /// Record authentication failure
-    pub fn record_auth_failure(&self, method: &str, reason: &str) {
-        self.auth_failures
-            .with_label_values(&[method, reason])
-            .inc();
-    }
-
-    /// Set active sessions count
-    pub fn set_active_sessions(&self, count: i64) {
-        self.active_sessions.set(count as f64);
-    }
-
-    /// Record storage read duration
-    pub fn record_storage_read(&self, duration: std::time::Duration) {
-        self.storage_read_duration.observe(duration.as_secs_f64());
-    }
-
-    /// Record storage write duration
-    pub fn record_storage_write(&self, duration: std::time::Duration) {
-        self.storage_write_duration.observe(duration.as_secs_f64());
-    }
-
-    /// Record storage error
-    pub fn record_storage_error(&self) {
-        self.storage_errors.inc();
-    }
-
-    /// Record audit event written
-    pub fn record_audit_event(&self) {
-        self.audit_events_written.inc();
-    }
-
-    /// Set audit queue depth
-    pub fn set_audit_queue_depth(&self, depth: i64) {
-        self.audit_queue_depth.set(depth as f64);
-    }
-
-    /// Record audit write duration
-    pub fn record_audit_write(&self, duration: std::time::Duration) {
-        self.audit_write_duration.observe(duration.as_secs_f64());
-    }
-
-    /// Set CPU usage percentage
-    pub fn set_cpu_usage(&self, percent: f64) {
-        self.cpu_usage.set(percent);
-    }
-
-    /// Set component health (0=unhealthy, 1=healthy)
-    pub fn set_component_health(&self, component: &str, healthy: bool) {
-        self.component_health
-            .with_label_values(&[component])
-            .set(if healthy { 1.0 } else { 0.0 });
-    }
-
-    /// Set saturation metrics (0-1)
-    pub fn set_cpu_saturation(&self, saturation: f64) {
-        self.cpu_saturation.set(saturation.clamp(0.0, 1.0));
-    }
-
-    pub fn set_memory_saturation(&self, saturation: f64) {
-        self.memory_saturation.set(saturation.clamp(0.0, 1.0));
-    }
-
-    pub fn set_disk_saturation(&self, saturation: f64) {
-        self.disk_saturation.set(saturation.clamp(0.0, 1.0));
-    }
-
-    /// Record component error
-    pub fn record_component_error(&self, component: &str, error_type: &str) {
-        self.component_errors
-            .with_label_values(&[component, error_type])
-            .inc();
-    }
-
-    /// Update cardinality metric
-    pub fn update_cardinality(&self) {
-        let cardinality = self.cardinality_limiter.current_cardinality();
-        self.cardinality_gauge.set(cardinality as f64);
-    }
-
-    /// Get current cardinality
-    pub fn get_cardinality(&self) -> usize {
-        self.cardinality_limiter.current_cardinality()
-    }
-
-    /// Check if a label is allowed (for cardinality control)
-    pub fn check_label(&self, label: &str) -> Result<()> {
-        self.cardinality_limiter.check_label(label)
-    }
-
-    /// Set key count
-    pub fn set_key_count(&self, namespace: &str, key_type: &str, state: KeyState, count: i64) {
-        self.keys_total
-            .with_label_values(&[namespace, key_type, state.as_str()])
-            .set(count as f64);
-    }
-
-    /// Set active connections
-    pub fn set_active_connections(&self, conn_type: &str, count: i64) {
-        self.active_connections
-            .with_label_values(&[conn_type])
-            .set(count as f64);
-    }
-
-    /// Increment active connections
-    pub fn increment_active_connections(&self, conn_type: &str) {
-        self.active_connections
-            .with_label_values(&[conn_type])
-            .inc();
-    }
-
-    /// Decrement active connections
-    pub fn decrement_active_connections(&self, conn_type: &str) {
-        self.active_connections
-            .with_label_values(&[conn_type])
-            .dec();
-    }
-
-    /// Set memory usage
-    pub fn set_memory_usage(&self, component: &str, bytes: i64) {
-        self.memory_usage
-            .with_label_values(&[component])
-            .set(bytes as f64);
-    }
-
-    /// Set storage usage
-    pub fn set_storage_usage(&self, namespace: &str, bytes: i64) {
-        self.storage_usage
-            .with_label_values(&[namespace])
-            .set(bytes as f64);
-    }
-
-    /// Get the registry for exporting metrics
-    pub fn registry(&self) -> Arc<Registry> {
-        self.registry.clone()
+        inventory: impl Fn() -> Inventory + Send + Sync + 'static,
+    ) -> Result<()> {
+        let metrics = InventoryMetrics {
+            inventory,
+            keys: IntGaugeVec::new(
+                Opts::new("hsm_keys_total", "Keys in the HSM"),
+                &["namespace", "type", "state"],
+            )?,
+            sessions: IntGauge::new("hsm_active_sessions", "Sessions that are open")?,
+            namespaces: self.namespaces.clone(),
+            collecting: Mutex::default(),
+        };
+        self.registry.register(Box::new(metrics))?;
+        Ok(())
     }
 
     /// Gather all metrics
@@ -944,146 +365,179 @@ impl Default for MetricsCollector {
     }
 }
 
-/// Status of an operation
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OperationStatus {
-    Success,
-    Failure,
-    Timeout,
-    Cancelled,
+/// See [`MetricsCollector::show_inventory`]
+struct InventoryMetrics<F> {
+    inventory: F,
+    keys: IntGaugeVec,
+    sessions: IntGauge,
+    namespaces: CardinalityLimiter,
+    /// Held while the numbers are replaced. Otherwise, another reader could see only some of them.
+    collecting: Mutex<()>,
 }
 
-impl OperationStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::Failure => "failure",
-            Self::Timeout => "timeout",
-            Self::Cancelled => "cancelled",
+impl<F: Fn() -> Inventory + Send + Sync> Collector for InventoryMetrics<F> {
+    fn desc(&self) -> Vec<&Desc> {
+        [self.keys.desc(), self.sessions.desc()].concat()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let Inventory { keys, sessions } = (self.inventory)();
+        let _only_one = self
+            .collecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.keys.reset();
+        for key in &keys {
+            let namespace = self.namespaces.bound(&key.namespace, OTHER_NAMESPACES);
+            self.keys
+                .with_label_values(&[namespace, key.key_type, key.state])
+                .add(number(key.count));
         }
+        self.sessions.set(number(sessions));
+        [self.keys.collect(), self.sessions.collect()].concat()
     }
 }
 
-/// State of a key
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyState {
-    Active,
-    Inactive,
-    Compromised,
-    Destroyed,
-}
-
-impl KeyState {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Inactive => "inactive",
-            Self::Compromised => "compromised",
-            Self::Destroyed => "destroyed",
-        }
-    }
-}
-
-/// Helper to measure operation duration
-pub struct OperationTimer {
-    start: std::time::Instant,
-    collector: MetricsCollector,
-    operation: String,
-    algorithm: String,
-}
-
-impl OperationTimer {
-    /// Create a new operation timer
-    pub fn new(
-        collector: MetricsCollector,
-        operation: impl Into<String>,
-        algorithm: impl Into<String>,
-    ) -> Self {
-        Self {
-            start: std::time::Instant::now(),
-            collector,
-            operation: operation.into(),
-            algorithm: algorithm.into(),
-        }
-    }
-
-    /// Stop the timer and record the duration
-    pub fn stop(self) {
-        let duration = self.start.elapsed();
-        self.collector.record_operation_duration(
-            &self.operation,
-            &self.algorithm,
-            duration.as_secs_f64(),
-        );
-    }
+fn number(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prometheus::TextEncoder;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn test_metrics_collector_creation() {
-        let collector = MetricsCollector::new().unwrap();
-
-        // Record some data to ensure metrics appear
-        collector.record_operation("test", "test", "test", OperationStatus::Success);
-
-        let metrics = collector.gather();
-        // Verify metrics are registered
-        assert!(!metrics.is_empty(), "Expected metrics to be gathered");
+    /// The metrics as Prometheus reads them, without the comments
+    fn lines(metrics: &MetricsCollector) -> Vec<String> {
+        let text = TextEncoder::new().encode_to_string(&metrics.gather());
+        let text = text.unwrap();
+        let lines = text.lines().filter(|line| !line.starts_with('#'));
+        lines.map(str::to_string).collect()
     }
 
-    #[test]
-    fn test_record_operation() {
-        let collector = MetricsCollector::new().unwrap();
-        collector.record_operation("sign", "rsa", "default", OperationStatus::Success);
-
-        let metrics = collector.gather();
-        assert!(metrics.iter().any(|m| m.name() == "hsm_operations_total"));
+    fn keys(namespace: &str, state: &'static str, count: usize) -> KeyCount {
+        KeyCount {
+            namespace: namespace.to_string(),
+            key_type: "ED25519",
+            state,
+            count,
+        }
     }
 
-    #[test]
-    fn test_record_duration() {
-        let collector = MetricsCollector::new().unwrap();
-        collector.record_operation_duration("sign", "rsa", 0.123);
+    const SIGN: Operation = Operation {
+        name: "sign",
+        algorithm: "ED25519",
+        namespace: "team-a",
+        error: None,
+        duration: Duration::from_millis(20),
+    };
 
-        let metrics = collector.gather();
-        assert!(metrics
-            .iter()
-            .any(|m| m.name() == "hsm_operation_duration_seconds"));
+    #[test]
+    fn each_operation_has_a_status_and_each_failure_a_reason() {
+        let metrics = MetricsCollector::new().unwrap();
+        assert_eq!(metrics.gather().len(), 0);
+
+        metrics.record(&SIGN);
+        metrics.record(&SIGN);
+        metrics.record(&Operation {
+            algorithm: "",
+            error: Some("not_found"),
+            duration: Duration::from_secs(11),
+            ..SIGN
+        });
+        let lines = lines(&metrics);
+        for line in [
+            r#"hsm_operations_total{algorithm="ED25519",namespace="team-a",operation="sign",status="success"} 2"#,
+            r#"hsm_operations_total{algorithm="",namespace="team-a",operation="sign",status="failure"} 1"#,
+            r#"hsm_operation_errors_total{error_type="not_found",operation="sign"} 1"#,
+            r#"hsm_operation_duration_seconds_bucket{algorithm="ED25519",operation="sign",le="0.01"} 0"#,
+            r#"hsm_operation_duration_seconds_bucket{algorithm="ED25519",operation="sign",le="0.025"} 2"#,
+            r#"hsm_operation_duration_seconds_sum{algorithm="ED25519",operation="sign"} 0.04"#,
+            r#"hsm_operation_duration_seconds_count{algorithm="ED25519",operation="sign"} 2"#,
+            r#"hsm_operation_duration_seconds_bucket{algorithm="",operation="sign",le="10"} 0"#,
+            r#"hsm_operation_duration_seconds_bucket{algorithm="",operation="sign",le="+Inf"} 1"#,
+        ] {
+            assert!(lines.iter().any(|l| l == line), "no {line} in {lines:#?}");
+        }
     }
 
+    /// Only the keys and sessions that are there now have a number.
     #[test]
-    fn test_set_key_count() {
-        let collector = MetricsCollector::new().unwrap();
-        collector.set_key_count("default", "rsa", KeyState::Active, 42);
+    fn the_inventory_is_counted_again_for_each_reader() {
+        let metrics = MetricsCollector::new().unwrap();
+        let readers = AtomicUsize::new(0);
+        let inventory = move || match readers.fetch_add(1, Ordering::Relaxed) {
+            0 => Inventory {
+                keys: vec![keys("team-a", "active", 3), keys("team-b", "active", 1)],
+                sessions: 2,
+            },
+            1 => Inventory {
+                keys: vec![keys("team-a", "deactivated", 4)],
+                sessions: 1,
+            },
+            _ => Inventory::default(),
+        };
+        metrics.show_inventory(inventory).unwrap();
 
-        let metrics = collector.gather();
-        assert!(metrics.iter().any(|m| m.name() == "hsm_keys_total"));
+        let expected = [
+            "hsm_active_sessions 2",
+            r#"hsm_keys_total{namespace="team-a",state="active",type="ED25519"} 3"#,
+            r#"hsm_keys_total{namespace="team-b",state="active",type="ED25519"} 1"#,
+        ];
+        assert_eq!(lines(&metrics), expected);
+        let expected = [
+            "hsm_active_sessions 1",
+            r#"hsm_keys_total{namespace="team-a",state="deactivated",type="ED25519"} 4"#,
+        ];
+        assert_eq!(lines(&metrics), expected);
+        assert_eq!(lines(&metrics), ["hsm_active_sessions 0"]);
     }
 
+    /// Several Prometheus servers can ask at the same time.
     #[test]
-    fn test_active_connections() {
-        let collector = MetricsCollector::new().unwrap();
-        collector.set_active_connections("grpc", 5);
-        collector.increment_active_connections("grpc");
-        collector.decrement_active_connections("grpc");
-
-        let metrics = collector.gather();
-        assert!(metrics.iter().any(|m| m.name() == "hsm_active_connections"));
+    fn readers_at_the_same_time_see_all_keys() {
+        let metrics = MetricsCollector::new().unwrap();
+        let namespaces: Vec<String> = (0..50).map(|n| format!("team-{n}")).collect();
+        let inventory = move || Inventory {
+            keys: namespaces.iter().map(|n| keys(n, "active", 1)).collect(),
+            sessions: 0,
+        };
+        metrics.show_inventory(inventory).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        assert_eq!(lines(&metrics).len(), 51);
+                    }
+                });
+            }
+        });
     }
 
+    /// The labels of namespaces can't fill the memory.
     #[test]
-    fn test_operation_timer() {
-        let collector = MetricsCollector::new().unwrap();
-        let timer = OperationTimer::new(collector.clone(), "encrypt", "aes");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        timer.stop();
-
-        let metrics = collector.gather();
-        assert!(metrics
-            .iter()
-            .any(|m| m.name() == "hsm_operation_duration_seconds"));
+    fn namespaces_above_the_limit_are_counted_together() {
+        let mut metrics = MetricsCollector::new().unwrap();
+        metrics.namespaces = CardinalityLimiter::new(1);
+        let inventory = || Inventory {
+            keys: ["team-a", "team-b", "team-c"]
+                .map(|n| keys(n, "active", 2))
+                .to_vec(),
+            sessions: 0,
+        };
+        metrics.show_inventory(inventory).unwrap();
+        for namespace in ["team-a", "team-b", "team-c"] {
+            metrics.record(&Operation { namespace, ..SIGN });
+        }
+        let lines = lines(&metrics);
+        for line in [
+            r#"hsm_operations_total{algorithm="ED25519",namespace="team-a",operation="sign",status="success"} 1"#,
+            r#"hsm_operations_total{algorithm="ED25519",namespace="_other_",operation="sign",status="success"} 2"#,
+            r#"hsm_keys_total{namespace="team-a",state="active",type="ED25519"} 2"#,
+            r#"hsm_keys_total{namespace="_other_",state="active",type="ED25519"} 4"#,
+        ] {
+            assert!(lines.iter().any(|l| l == line), "no {line} in {lines:#?}");
+        }
     }
 }

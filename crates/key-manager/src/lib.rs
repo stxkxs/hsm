@@ -196,6 +196,7 @@
 use hsm_crypto_engine::{CryptoEngine, DefaultCryptoEngine};
 use hsm_storage::{StorageBackend, StorageError};
 use hsm_time::Timestamp;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod error;
@@ -369,6 +370,11 @@ impl DefaultKeyManager {
             }
         }
         Ok(loaded)
+    }
+
+    /// Count the keys of all namespaces, by namespace, type and state.
+    pub fn count_keys(&self) -> HashMap<(String, KeyType, KeyState), usize> {
+        self.store.counts()
     }
 
     /// Lock the durable backing store (`None` if there is none).
@@ -875,7 +881,6 @@ impl KeyManager for DefaultKeyManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tracing::level_filters::LevelFilter;
     use tracing::subscriber::DefaultGuard;

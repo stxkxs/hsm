@@ -99,7 +99,7 @@
 //!     let exporter_handle = exporter.spawn();
 //!
 //!     // Continue using collector for metrics
-//!     // collector.record_operation(...);
+//!     // collector.record(...);
 //!
 //!     // Wait for exporter if needed
 //!     exporter_handle.await??;
@@ -149,61 +149,27 @@
 //!         replacement: ${1}:9090
 //! ```
 //!
-//! # Grafana Dashboards
-//!
-//! ## Example Queries
+//! # Example Queries
 //!
 //! **Request Rate**:
 //! ```promql
-//! rate(hsm_operations_total[5m])
+//! sum(rate(hsm_operations_total[5m]))
 //! ```
 //!
 //! **Error Rate**:
 //! ```promql
-//! rate(hsm_operation_errors_total[5m]) / rate(hsm_operations_total[5m])
+//! sum(rate(hsm_operation_errors_total[5m])) / sum(rate(hsm_operations_total[5m]))
 //! ```
 //!
 //! **P95 Latency**:
 //! ```promql
-//! histogram_quantile(0.95, rate(hsm_operation_duration_seconds_bucket[5m]))
+//! histogram_quantile(0.95, sum by (le) (rate(hsm_operation_duration_seconds_bucket[5m])))
 //! ```
 //!
-//! **Active Keys by Namespace**:
+//! **Active Keys in a Namespace**:
 //! ```promql
-//! hsm_active_keys{namespace="production"}
+//! sum(hsm_keys_total{namespace="production", state="active"})
 //! ```
-//!
-//! ## Dashboard Panels
-//!
-//! Recommended panels for HSM monitoring:
-//!
-//! 1. **Overview**:
-//!    - Total operations/sec
-//!    - Error rate %
-//!    - P50/P95/P99 latency
-//!    - Active connections
-//!
-//! 2. **Operations**:
-//!    - Operations by type (sign, verify, encrypt, decrypt)
-//!    - Batch operation performance
-//!    - Operation errors by type
-//!
-//! 3. **Keys**:
-//!    - Total keys by namespace
-//!    - Active keys
-//!    - Key generation rate
-//!    - Key operations per key
-//!
-//! 4. **System**:
-//!    - Memory usage
-//!    - CPU usage
-//!    - Storage usage
-//!    - Connection count
-//!
-//! 5. **Health**:
-//!    - Component health status
-//!    - Circuit breaker state
-//!    - Audit queue depth
 //!
 //! # Production Deployment
 //!
@@ -347,7 +313,7 @@ async fn health_handler() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collector::OperationStatus;
+    use crate::collector::Operation;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -360,7 +326,13 @@ mod tests {
     #[tokio::test]
     async fn test_metrics_endpoint() {
         let collector = MetricsCollector::new().unwrap();
-        collector.record_operation("test", "none", "default", OperationStatus::Success);
+        collector.record(&Operation {
+            name: "sign",
+            algorithm: "ED25519",
+            namespace: "default",
+            error: None,
+            duration: std::time::Duration::from_millis(1),
+        });
 
         let exporter = MetricsExporter::new(collector.clone(), "127.0.0.1:0".parse().unwrap());
 

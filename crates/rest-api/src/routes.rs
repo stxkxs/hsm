@@ -4,6 +4,7 @@
 
 use crate::console;
 use crate::handlers;
+use crate::measure::measure;
 use crate::middleware::{
     auth_middleware, forbid_storing, per_client_rate_limit_middleware, rate_limit_middleware,
     request_tracking_middleware, AppState,
@@ -104,16 +105,21 @@ pub fn create_router(state: AppState) -> Router {
         ));
 
     // Build the full router with middleware stack:
-    // 1. Browsers don't store the answers
-    // 2. Request body-size limit (bounds buffered memory per request)
-    // 3. Request timeout (30s)
-    // 4. Global rate limiting (pre-auth DoS protection)
-    // 5. Request tracking (logging, metrics)
+    // 1. Metrics, also of the requests that the other layers refuse
+    // 2. Browsers don't store the answers
+    // 3. Request body-size limit (bounds buffered memory per request)
+    // 4. Request timeout (30s)
+    // 5. Global rate limiting (pre-auth DoS protection)
+    // 6. Request tracking (logging)
     Router::new()
         .merge(public_routes)
         .merge(authenticated_routes)
         .layer(
             ServiceBuilder::new()
+                .layer(middleware::from_fn_with_state(
+                    state.metrics.clone(),
+                    measure,
+                ))
                 .layer(middleware::map_response(forbid_storing))
                 .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
                 .layer(TimeoutLayer::with_status_code(

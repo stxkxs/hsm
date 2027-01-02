@@ -1,7 +1,8 @@
-use super::key::{Key, KeyId};
+use super::key::{Key, KeyId, KeyState, KeyType};
 use dashmap::DashMap;
 use lru::LruCache;
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -215,6 +216,17 @@ impl KeyStore {
             .count()
     }
 
+    /// Count the keys of all namespaces, by namespace, type and state
+    pub fn counts(&self) -> HashMap<(String, KeyType, KeyState), usize> {
+        let mut counts = HashMap::new();
+        for entry in self.keys.iter() {
+            let (namespace, _) = entry.key();
+            let kind = (namespace.clone(), entry.key_type, entry.state);
+            *counts.entry(kind).or_default() += 1;
+        }
+        counts
+    }
+
     /// Delete multiple keys atomically (for batch operations)
     pub fn delete_batch(
         &self,
@@ -258,7 +270,7 @@ impl Clone for KeyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::key::{KeyState, KeyType, KeyUsagePolicy};
+    use crate::key::KeyUsagePolicy;
 
     #[test]
     fn test_key_store_basic_operations() {
@@ -410,6 +422,33 @@ mod tests {
         // offset within range but limit overruns end: clamped, no panic.
         let tail = store.list_batch(namespace, 2, usize::MAX).unwrap();
         assert_eq!(tail.len(), 1);
+    }
+
+    #[test]
+    fn keys_are_counted_by_namespace_type_and_state() {
+        let store = KeyStore::new();
+        assert!(store.counts().is_empty());
+
+        let (active, deactivated) = (create_test_key("a"), create_test_key("a"));
+        let (rsa, other) = (create_test_key("a"), create_test_key("b"));
+        let (changed, deleted) = (deactivated.id, other.id);
+        let key_type = KeyType::Rsa2048;
+        store.insert("a", active).unwrap();
+        store.insert("a", deactivated).unwrap();
+        store.insert("a", Key { key_type, ..rsa }).unwrap();
+        store.insert("b", other).unwrap();
+        store
+            .update("a", &changed, |key| key.state = KeyState::Deactivated)
+            .unwrap();
+        store.delete("b", &deleted).unwrap();
+
+        let of = |key_type, state| ("a".to_string(), key_type, state);
+        let expected = [
+            (of(KeyType::Ed25519, KeyState::Active), 1),
+            (of(KeyType::Ed25519, KeyState::Deactivated), 1),
+            (of(KeyType::Rsa2048, KeyState::Active), 1),
+        ];
+        assert_eq!(store.counts(), HashMap::from(expected));
     }
 
     fn create_test_key(namespace: &str) -> Key {
