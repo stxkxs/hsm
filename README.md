@@ -326,6 +326,7 @@ doesn't start if a variable asks for something that it can't do: a [cluster](doc
 | `HSM_TLS_CERT`, `HSM_TLS_KEY` | Certificate and private key of the server | None, required |
 | `HSM_TLS_CA` | Authority that signs the certificates of the clients | None, required |
 | `HSM_CLIENTS_FILE` | List of the clients that may sign in ([authentication.md](docs/authentication.md)) | None: nobody can sign in |
+| `HSM_CONSOLE_DIR` | Directory with the files of the [web console](docs/authentication.md#the-web-console) | None: there is no console |
 | `HSM_DATA_DIR` | Directory of the encrypted keys | None: a restart loses all keys |
 | `HSM_MASTER_KEY_SHARES_DIR`, `HSM_MASTER_KEY_FILE` or `HSM_MASTER_KEY` | Source of the master key. `HSM_DATA_DIR` needs one of them | None |
 | `HSM_AUDIT_DIR` | Directory of the audit log | `/data/hsm/audit` |
