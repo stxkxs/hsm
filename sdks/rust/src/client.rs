@@ -374,8 +374,15 @@ impl KeyManager {
     }
 
     /// Check if a key exists.
-    pub async fn exists(&self, key_id: &str) -> bool {
-        self.client.get_key(key_id).await.is_ok()
+    ///
+    /// The result is only `false` if the server answers 404. It returns any other error,
+    /// because then nobody knows whether the key exists.
+    pub async fn exists(&self, key_id: &str) -> Result<bool> {
+        match self.client.get_key(key_id).await {
+            Ok(_) => Ok(true),
+            Err(HsmError::NotFound { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 

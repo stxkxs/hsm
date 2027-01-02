@@ -4,6 +4,7 @@
  * High-level key management operations.
  */
 
+import { NotFoundError } from './errors';
 import type {
   GenerateKeyRequest,
   GenerateKeyResponse,
@@ -167,14 +168,20 @@ export class KeyManager {
   }
 
   /**
-   * Check if a key exists
+   * Check if a key exists.
+   *
+   * The result is only `false` if the server answers 404. It throws any other error, because
+   * then nobody knows whether the key exists.
    */
   async exists(keyId: string): Promise<boolean> {
     try {
       await this.client.getKey(keyId);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      if (error instanceof NotFoundError) {
+        return false;
+      }
+      throw error;
     }
   }
 }

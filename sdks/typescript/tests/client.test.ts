@@ -131,6 +131,30 @@ describe('HsmClient', () => {
     });
   });
 
+  describe('exists', () => {
+    it('should only say no if the server does not know the key', async () => {
+      client = clientFor(404);
+      expect(await client.keys.exists('key-1')).toBe(true);
+      expect(await client.keys.exists('missing')).toBe(false);
+    });
+
+    it.each([400, 401, 403, 408, 429, 500, 503])(
+      'should throw after a %i answer',
+      async (status) => {
+        client = clientFor(status);
+        await expect(client.keys.exists('bad')).rejects.toMatchObject({ statusCode: status });
+      }
+    );
+
+    it('should throw if the server cannot be reached', async () => {
+      vi.stubGlobal('fetch', async () => {
+        throw new TypeError('fetch failed');
+      });
+      client = createClient({ baseUrl: 'https://hsm.example.com', retry: { maxRetries: 0 } });
+      await expect(client.keys.exists('key-1')).rejects.toBeInstanceOf(NetworkError);
+    });
+  });
+
   describe('list of keys', () => {
     it('should list the keys of all pages, with the filters on each', async () => {
       const queries: string[] = [];
