@@ -205,8 +205,37 @@ async fn other_error_answers_leave_the_circuit_closed() {
             CircuitState::Closed,
             "status {status}"
         );
-        assert!(client.keys().exists("key-1").await, "status {status}");
+        let exists = client.keys().exists("key-1").await;
+        assert!(exists.expect("an answer"), "status {status}");
     }
+}
+
+#[tokio::test]
+async fn exists_says_no_only_for_an_unknown_key() {
+    for status in [400, 401, 403, 404, 408, 429, 500, 503] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/keys/bad"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let client = HsmClient::new(config(server.uri(), 0));
+        let exists = client.keys().exists("bad").await;
+        if status == 404 {
+            assert!(!exists.expect("an answer"));
+        } else {
+            let err = exists.expect_err("no answer about the key");
+            assert_eq!(err.status_code(), Some(status));
+        }
+    }
+}
+
+#[tokio::test]
+async fn exists_returns_network_errors() {
+    // Nothing listens on port 1.
+    let client = HsmClient::new(config("http://127.0.0.1:1".to_string(), 0));
+    let err = client.keys().exists("key-1").await.expect_err("no server");
+    assert!(matches!(err, HsmError::Network { .. }), "got {err:?}");
 }
 
 #[tokio::test]

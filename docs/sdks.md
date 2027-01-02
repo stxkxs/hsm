@@ -222,6 +222,8 @@ try {
 }
 ```
 
+`keys.exists` only says no if the server answers that it doesn't know the key. If the server can't be reached, or refuses to answer, it returns an error.
+
 ## gRPC Support
 
 Go and Rust SDKs also support gRPC for lower latency:

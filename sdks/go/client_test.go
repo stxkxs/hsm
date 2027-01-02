@@ -114,7 +114,9 @@ func TestCircuitStaysClosedAfterOtherErrorAnswers(t *testing.T) {
 			assert.Error(t, err)
 		}
 		assert.Equal(t, "closed", client.CircuitState(), "status %d", status)
-		assert.True(t, client.Keys.Exists(context.Background(), "key-1"), "status %d", status)
+		exists, err := client.Keys.Exists(context.Background(), "key-1")
+		assert.NoError(t, err, "status %d", status)
+		assert.True(t, exists, "status %d", status)
 	}
 }
 
@@ -158,6 +160,30 @@ func TestHalfOpenCircuitClosesOnErrorAnswers(t *testing.T) {
 	breaker.recordStatus(404)
 	breaker.recordStatus(404)
 	assert.Equal(t, "closed", breaker.State())
+}
+
+func TestExistsSaysNoOnlyForAnUnknownKey(t *testing.T) {
+	client := clientFor(t, 404)
+	exists, err := client.Keys.Exists(context.Background(), "missing")
+	assert.NoError(t, err)
+	assert.False(t, exists)
+}
+
+func TestExistsReturnsOtherErrorAnswers(t *testing.T) {
+	for _, status := range []int{400, 401, 403, 408, 429, 500, 503} {
+		client := clientFor(t, status)
+		_, err := client.Keys.Exists(context.Background(), "bad")
+		assert.Error(t, err, "status %d", status)
+	}
+}
+
+func TestExistsReturnsNetworkErrors(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+	client := NewClient(ClientConfig{BaseURL: server.URL, Retry: &RetryConfig{}})
+	_, err := client.Keys.Exists(context.Background(), "key-1")
+	var network *NetworkError
+	assert.ErrorAs(t, err, &network)
 }
 
 func TestListKeysReachesTheNextPage(t *testing.T) {

@@ -820,7 +820,14 @@ func (km *KeyManager) Delete(ctx context.Context, keyID string) error {
 }
 
 // Exists checks if a key exists.
-func (km *KeyManager) Exists(ctx context.Context, keyID string) bool {
+//
+// The answer is only no if the server answers 404. It returns any other error,
+// because then nobody knows whether the key exists.
+func (km *KeyManager) Exists(ctx context.Context, keyID string) (bool, error) {
 	_, err := km.client.GetKey(ctx, keyID)
-	return err == nil
+	var notFound *NotFoundError
+	if errors.As(err, &notFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
