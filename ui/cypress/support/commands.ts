@@ -218,16 +218,6 @@ Cypress.Commands.add('selectAlgorithm', (algorithm: string) => {
 })
 
 /**
- * Select a purpose in the Create Key dialog
- */
-Cypress.Commands.add('selectPurpose', (purpose: string) => {
-  cy.get('[role="dialog"]').within(() => {
-    cy.get('button[role="combobox"]').eq(1).click()
-  })
-  cy.get('[role="option"]').contains(purpose).click()
-})
-
-/**
  * Wait for loading spinners to disappear
  */
 Cypress.Commands.add('waitForLoading', () => {

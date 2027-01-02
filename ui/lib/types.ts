@@ -77,26 +77,6 @@ export interface VerifyResponse {
   key_id: string;
 }
 
-export interface EncryptRequest {
-  plaintext: string;
-}
-
-export interface EncryptResponse {
-  ciphertext: string;
-  nonce: string;
-  key_id: string;
-}
-
-export interface DecryptRequest {
-  ciphertext: string;
-  nonce: string;
-}
-
-export interface DecryptResponse {
-  plaintext: string;
-  key_id: string;
-}
-
 // Blockchain types
 export interface Wallet {
   id: string;

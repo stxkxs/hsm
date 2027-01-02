@@ -35,7 +35,7 @@ export const navigation: NavItem[] = [
     title: "Operations",
     href: "/operations",
     icon: Shield,
-    description: "Sign, verify, encrypt, decrypt",
+    description: "Sign and verify",
   },
   {
     title: "Blockchain",
@@ -87,18 +87,6 @@ export const operationsSubNav: NavItem[] = [
     href: "/operations/verify",
     icon: Shield,
     description: "Verify a signature",
-  },
-  {
-    title: "Encrypt",
-    href: "/operations/encrypt",
-    icon: Shield,
-    description: "Encrypt data",
-  },
-  {
-    title: "Decrypt",
-    href: "/operations/decrypt",
-    icon: Shield,
-    description: "Decrypt data",
   },
 ];
 

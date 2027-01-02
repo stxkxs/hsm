@@ -145,6 +145,12 @@ export default function WebhooksPage() {
         }
       />
       <PageContainer>
+        <Alert className="mb-4">
+          <AlertDescription>
+            The HSM doesn&apos;t send events to webhooks yet. Only &quot;Test Webhook&quot; sends a
+            message.
+          </AlertDescription>
+        </Alert>
         <Card>
           <CardHeader className="flex flex-row items-center justify-between">
             <CardTitle>Webhooks</CardTitle>

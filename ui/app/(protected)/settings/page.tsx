@@ -11,38 +11,30 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { useAuth } from "@/context/auth-context";
 import { API_BASE, hsmApi } from "@/lib/api";
+import type { HealthResponse } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 export default function SettingsPage() {
   const { user } = useAuth();
   const { theme, setTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
-  const [healthStatus, setHealthStatus] = useState<{
-    status?: string;
-    version?: string;
-    uptime?: number;
-  }>({});
+  /** What the server says about itself, null if it doesn't answer, undefined until then */
+  const [health, setHealth] = useState<HealthResponse | null>();
 
   useEffect(() => {
     setMounted(true);
-    const fetchHealth = async () => {
-      try {
-        const response = await hsmApi.health();
-        if (response.data) {
-          setHealthStatus({
-            status: response.data.status,
-            version: response.data.version,
-            uptime: response.data.uptime_seconds,
-          });
-        }
-      } catch {
-        // Ignore health check failures
-      }
-    };
-    fetchHealth();
+    hsmApi.health().then(({ data }) => setHealth(data ?? null));
   }, []);
 
+  const statusColor =
+    health === undefined
+      ? "bg-muted-foreground"
+      : health?.status === "healthy"
+        ? "bg-success status-active"
+        : "bg-destructive";
+
   const formatUptime = (seconds?: number) => {
-    if (!seconds) return "-";
+    if (seconds === undefined) return "–";
     const days = Math.floor(seconds / 86400);
     const hours = Math.floor((seconds % 86400) / 3600);
     const mins = Math.floor((seconds % 3600) / 60);
@@ -99,29 +91,29 @@ export default function SettingsPage() {
           <Card>
             <CardHeader className="pb-3">
               <CardTitle className="text-sm font-medium">HSM Status</CardTitle>
-              <CardDescription>Connected module information</CardDescription>
+              <CardDescription>What the server says about itself</CardDescription>
             </CardHeader>
             <CardContent>
               <div className="grid gap-4 sm:grid-cols-3">
                 <div className="space-y-1">
                   <p className="text-xs text-muted-foreground uppercase tracking-wider">Status</p>
                   <div className="flex items-center gap-2 mt-0.5">
-                    <div className="h-2 w-2 rounded-full bg-success status-active" />
+                    <div className={cn("h-2 w-2 rounded-full", statusColor)} />
                     <span className="text-sm font-medium capitalize">
-                      {healthStatus.status || "Connected"}
+                      {health === undefined ? "Checking" : (health?.status ?? "No answer")}
                     </span>
                   </div>
                 </div>
                 <div className="space-y-1">
                   <p className="text-xs text-muted-foreground uppercase tracking-wider">Version</p>
                   <p className="text-sm font-medium font-mono">
-                    {healthStatus.version || "1.0.0"}
+                    {health?.version ?? "–"}
                   </p>
                 </div>
                 <div className="space-y-1">
                   <p className="text-xs text-muted-foreground uppercase tracking-wider">Uptime</p>
                   <p className="text-sm font-medium">
-                    {formatUptime(healthStatus.uptime)}
+                    {formatUptime(health?.uptime_seconds)}
                   </p>
                 </div>
               </div>

@@ -29,7 +29,6 @@ import { algorithms } from "@/config/site";
 
 const createKeySchema = z.object({
   algorithm: z.string().min(1, "Algorithm is required"),
-  purpose: z.string().min(1, "Purpose is required"),
   namespace: z.string().optional(),
 });
 
@@ -60,7 +59,6 @@ export function CreateKeyDialog({
     resolver: zodResolver(createKeySchema),
     defaultValues: {
       algorithm: "",
-      purpose: "SIGN",
       namespace: "",
     },
   });
@@ -70,7 +68,7 @@ export function CreateKeyDialog({
     try {
       const response = await hsmApi.createKey({
         algorithm: data.algorithm,
-        purpose: data.purpose,
+        purpose: "SIGN",
         namespace: data.namespace || undefined,
       });
 
@@ -95,7 +93,7 @@ export function CreateKeyDialog({
         <DialogHeader>
           <DialogTitle>Create New Key</DialogTitle>
           <DialogDescription>
-            Generate a new cryptographic key in the HSM
+            Generate a new signing key in the HSM
           </DialogDescription>
         </DialogHeader>
 
@@ -111,12 +109,7 @@ export function CreateKeyDialog({
               <SelectContent>
                 {algorithms.map((alg) => (
                   <SelectItem key={alg.value} value={alg.value}>
-                    <div className="flex items-center gap-2">
-                      <span>{alg.label}</span>
-                      <span className="text-xs text-muted-foreground">
-                        ({alg.type})
-                      </span>
-                    </div>
+                    {alg.label}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -124,28 +117,6 @@ export function CreateKeyDialog({
             {errors.algorithm && (
               <p className="text-xs text-destructive">
                 {errors.algorithm.message}
-              </p>
-            )}
-          </div>
-
-          <div className="space-y-2">
-            <Label htmlFor="purpose">Purpose</Label>
-            <Select
-              defaultValue="SIGN"
-              onValueChange={(value) => setValue("purpose", value)}
-            >
-              <SelectTrigger>
-                <SelectValue placeholder="Select purpose" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="SIGN">Sign (signatures)</SelectItem>
-                <SelectItem value="ENCRYPT">Encrypt (encryption)</SelectItem>
-                <SelectItem value="GENERAL">General (both)</SelectItem>
-              </SelectContent>
-            </Select>
-            {errors.purpose && (
-              <p className="text-xs text-destructive">
-                {errors.purpose.message}
               </p>
             )}
           </div>

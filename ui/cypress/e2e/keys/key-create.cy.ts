@@ -56,6 +56,7 @@ describe('Create Key', () => {
       cy.get('[role="option"]').contains('Ed25519').should('exist')
       cy.get('[role="option"]').contains('ECDSA').should('exist')
       cy.get('[role="option"]').contains('RSA').should('exist')
+      cy.get('[role="option"]').contains('AES').should('not.exist')
     })
 
     it('selects Ed25519 algorithm', () => {
@@ -92,26 +93,6 @@ describe('Create Key', () => {
     })
   })
 
-  describe('Purpose Selection', () => {
-    beforeEach(() => {
-      cy.contains('button', /create key/i).click()
-    })
-
-    it('displays purpose dropdown', () => {
-      cy.get('[role="dialog"]').within(() => {
-        cy.contains(/purpose/i).should('be.visible')
-      })
-    })
-
-    it('shows available purposes', () => {
-      cy.get('[role="dialog"]').within(() => {
-        cy.get('button[role="combobox"]').eq(1).click()
-      })
-
-      cy.get('[role="option"]').contains(/sign/i).should('exist')
-    })
-  })
-
   describe('Create Key Success', () => {
     afterEach(() => {
       // Cleanup - delete any keys created during tests
@@ -135,6 +116,16 @@ describe('Create Key', () => {
         cy.contains('button', /create key/i).click()
       })
       cy.wait('@createKey').its('request.body').should('not.have.property', 'namespace')
+    })
+
+    it('creates the key for signatures', () => {
+      cy.intercept('POST', '**/api/hsm/keys').as('createKey')
+      cy.contains('button', /create key/i).click()
+      cy.selectAlgorithm('Ed25519')
+      cy.get('[role="dialog"]').within(() => {
+        cy.contains('button', /create key/i).click()
+      })
+      cy.wait('@createKey').its('request.body.purpose').should('eq', 'SIGN')
     })
 
     it('creates Ed25519 key successfully', () => {
