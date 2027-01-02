@@ -14,6 +14,7 @@ It describes the design and its limits. It is not a list of known defects. None 
 | Audit log | `HSM_AUDIT_DIR` | Hash chain and checkpoint; see [Someone with access to the disk](#someone-with-access-to-the-disk) |
 | Session tokens | Memory of the server, as hashes | Compared in constant time |
 | List of clients | The file named by `HSM_CLIENTS_FILE` | The permissions of the file. Whoever can change it decides who may use the keys after the next start |
+| Web console | The folder named by `HSM_CONSOLE_DIR` | The permissions of the files. Whoever can change them decides what the console does after the next start |
 | Private key of the TLS certificate | The file named by `HSM_TLS_KEY` | The permissions of the file |
 
 ## Attackers
@@ -62,6 +63,21 @@ The REST API has no endpoint for importing keys, changing access lists or backup
 - A new key's access list is open, so every client of the namespace can use the key if its role allows it.
 - Debug builds have a second login, `/auth/dev-login`, with a password that everyone knows. Its sessions work with any certificate that the server accepts. Release builds don't have it.
 
+### Another website
+
+A person with a certificate in their browser can open a page of this attacker. Each request from there to the HSM has the certificate too.
+
+**Controls**
+
+- The page can't sign in: the server refuses a sign-in if the browser says that it comes from another website.
+- It can't use the session of the person. It doesn't know the token, and browsers don't let it send one.
+- It can't show the web console inside itself, to make the person click on something there.
+- If the attacker gets a script into a page of the console, the browser doesn't run it.
+
+**Limits**
+
+- An extension of the browser can do everything that the person can do in the console.
+
 ### Someone with access to the disk
 
 This attacker can read and change the files of the server, but not its memory.
@@ -106,10 +122,11 @@ The code compares secrets in constant time, and tests look for differences. [con
 
 - `Cargo.lock` pins the version and the checksum of every crate.
 - CI runs `cargo audit` and fails on known vulnerabilities and unsound crates. `.cargo/audit.toml` lists the exceptions with their reasons.
+- `ui/package-lock.json` pins the version and the checksum of every package of the web console. CI runs `npm audit` and fails on known vulnerabilities that are high or critical.
 
 **Limits**
 
-- `cargo audit` finds only what has been reported.
+- `cargo audit` and `npm audit` find only what has been reported.
 
 ### Someone with a quantum computer
 
@@ -126,6 +143,7 @@ RSA, ECDSA and Ed25519 are not safe against this attacker. `crates/crypto-engine
 | Someone changes one bit of a stored key file | The server repairs it from the journal or refuses to start |
 | Someone repeats recorded traffic | TLS rejects it |
 | Someone signs in with a certificate that isn't in the list of clients | 401, with the reason in the audit log |
+| The page of another website makes the browser of a client sign in | 401, with the reason in the audit log |
 | A client uses the session token of another one | 401, with an entry in the audit log |
 
 ## Standards

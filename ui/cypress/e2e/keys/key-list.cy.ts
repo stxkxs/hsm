@@ -187,6 +187,47 @@ describe('Key List Page', () => {
     })
   })
 
+  describe('Filters in the Address', () => {
+    beforeEach(() => {
+      cy.mockKeys(30)
+    })
+
+    it('shows only the active keys', () => {
+      cy.visit('/keys?status=active')
+
+      cy.contains('27 of 27 keys').should('be.visible')
+      cy.get('table tbody').should('not.contain', 'Inactive')
+      cy.get('button[aria-label="Status"]').should('contain', 'Active')
+    })
+
+    it('shows the keys of the chosen status, also after a reload', () => {
+      cy.visit('/keys')
+      cy.contains('30 of 30 keys').should('be.visible')
+
+      cy.get('button[aria-label="Status"]').click()
+      cy.get('[role="option"]').contains('Inactive').click()
+
+      cy.contains('3 of 3 keys').should('be.visible')
+      cy.reload()
+      cy.contains('3 of 3 keys').should('be.visible')
+    })
+
+    it('shows all keys if it does not know the status', () => {
+      cy.visit('/keys?status=unknown')
+
+      cy.contains('30 of 30 keys').should('be.visible')
+      cy.get('button[aria-label="Status"]').should('contain', 'All statuses')
+    })
+
+    it('asks the server for the keys of the namespace', () => {
+      cy.intercept('GET', '**/api/hsm/keys*namespace=payments*').as('getKeys')
+      cy.visit('/keys?namespace=payments')
+
+      cy.wait('@getKeys')
+      cy.contains('Keys in the namespace payments').should('be.visible')
+    })
+  })
+
   describe('Refresh Functionality', () => {
     it('refreshes the key list when refresh button is clicked', () => {
       cy.intercept('GET', '**/api/hsm/keys*').as('getKeys')
@@ -233,7 +274,7 @@ describe('Key List Page', () => {
       // Click View Details in the dropdown
       cy.get('[role="menuitem"]').contains('View Details').click()
 
-      cy.url().should('include', `/keys/${testKeyId}`)
+      cy.url().should('include', `/keys/detail?id=${testKeyId}`)
     })
   })
 

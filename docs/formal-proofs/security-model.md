@@ -51,6 +51,7 @@ No statement uses `HSM_ideal`. [proof-sketches/composition-proof.md](proof-sketc
 | Timing tests | Yes | Comparisons, selection and AES-GCM tags. See [constant-time-guarantees.md](../constant-time-guarantees.md) |
 | `cargo clippy`, `cargo fmt` | Yes | Common mistakes and formatting |
 | `cargo audit` | Yes | Dependencies with a known vulnerability, or known to be unsound |
+| `npm audit` | Yes | Packages of the web console with a high or critical known vulnerability |
 | `crates/verification` | Yes, as part of the tests | Formulas about signature schemes and secret sharing. They don't involve the HSM's code |
 | Fuzz targets in `crates/auth/fuzz` and `crates/crypto-engine/fuzz` | No | Parsing, signing, encryption and roles with random input |
 | `scripts/valgrind_check.sh` | No | Memory errors and leaks |

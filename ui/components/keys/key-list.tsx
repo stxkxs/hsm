@@ -104,7 +104,7 @@ export function KeyList({ keys, onDelete, onRotate }: KeyListProps) {
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem asChild>
-                    <Link href={`/keys/${key.key_id}`}>
+                    <Link href={`/keys/detail?id=${encodeURIComponent(key.key_id)}`}>
                       <Eye className="mr-2 h-4 w-4" />
                       View Details
                     </Link>

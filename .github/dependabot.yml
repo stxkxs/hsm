@@ -12,7 +12,7 @@ version: 2
 #   /ui, /sdks/typescript    npm
 #   /sdks/go                 gomod
 #   /sdks/python             pip
-#   /                        docker  — Dockerfile builder + runtime stages
+#   /                        docker  — the base images of all stages in the Dockerfile
 updates:
   # Rust workspace (24 crates, one shared Cargo.lock)
   - package-ecosystem: cargo
@@ -279,4 +279,9 @@ updates:
       # cannot version-parse a bare codename; this makes the constraint explicit so
       # rewriting the tag as `debian:12-slim` cannot silently open a trixie bump.
       - dependency-name: "debian"
+        update-types: ["version-update:semver-major"]
+      # `node:24-bookworm-slim` (console stage) builds the web console. CI tests the console
+      # with `node-version: '24'` (ui job), but builds the image only on main. So a pull
+      # request that raises only the image would be green without a test. Raise both together.
+      - dependency-name: "node"
         update-types: ["version-update:semver-major"]

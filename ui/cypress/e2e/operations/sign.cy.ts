@@ -145,6 +145,23 @@ describe('Sign Operation', () => {
       // Should show signature result
       cy.contains(/signature result/i, { timeout: 10000 }).should('be.visible')
     })
+
+    it('keeps the copy button beside the signature', () => {
+      cy.intercept('POST', '**/api/hsm/keys/*/sign', {
+        body: { signature: 'A'.repeat(512), algorithm: 'RSA_PKCS1_V15' },
+      })
+      cy.get('button[role="combobox"]').first().click()
+      cy.get('[role="option"]').first().click()
+      cy.get('textarea#data').type('Test message')
+      cy.contains('button', /sign data/i).click()
+
+      cy.contains('pre', 'AAAA').then(($signature) => {
+        const text = $signature[0].ownerDocument.createRange()
+        text.selectNodeContents($signature[0])
+        const button = $signature.next('button')[0].getBoundingClientRect()
+        expect(text.getBoundingClientRect().right).to.be.at.most(button.left)
+      })
+    })
   })
 
   describe('Button States', () => {

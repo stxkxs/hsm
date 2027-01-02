@@ -1,7 +1,10 @@
 target/
 .git/
 .github/
-ui/
+ui/.next/
+ui/cypress/
+ui/node_modules/
+ui/out/
 docs/
 scripts/
 test-data/

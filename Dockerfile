@@ -6,7 +6,7 @@
 # =============================================================================
 
 # -----------------------------------------------------------------------------
-# Stage 1: Build
+# Stage 1: Build the server
 # -----------------------------------------------------------------------------
 FROM rust:1.98-bookworm AS builder
 
@@ -71,7 +71,21 @@ COPY crates/ crates/
 RUN cargo build --release --bin hsm-server
 
 # -----------------------------------------------------------------------------
-# Stage 2: Runtime (minimal image)
+# Stage 2: Build the web console
+# -----------------------------------------------------------------------------
+FROM node:24-bookworm-slim AS console
+
+WORKDIR /build
+
+# The packages come first for layer caching. None of their scripts runs.
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci --ignore-scripts
+
+COPY ui/ ./
+RUN npm run build
+
+# -----------------------------------------------------------------------------
+# Stage 3: Runtime (minimal image)
 # -----------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
@@ -93,6 +107,9 @@ RUN mkdir -p /data/hsm /etc/hsm && \
 
 # Copy the binary
 COPY --from=builder /build/target/release/hsm-server /usr/local/bin/hsm-server
+
+# Copy the web console. HSM_CONSOLE_DIR=/usr/share/hsm/console turns it on.
+COPY --from=console /build/out /usr/share/hsm/console
 
 # Use non-root user
 USER hsm

@@ -39,7 +39,11 @@ export function useKey(keyId: string) {
   const [error, setError] = useState<string | null>(null);
 
   const fetchKey = useCallback(async () => {
-    if (!keyId) return;
+    if (!keyId) {
+      setError("No key selected");
+      setIsLoading(false);
+      return;
+    }
     setIsLoading(true);
     setError(null);
     try {

@@ -15,7 +15,7 @@ use crate::types::{
 };
 use axum::{
     extract::{rejection::QueryRejection, Path, Query, State},
-    http::{request::Parts, StatusCode},
+    http::{header, request::Parts, HeaderMap, StatusCode},
     Extension, Json,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -364,9 +364,15 @@ fn to_key_state(state: KeyStateFilter) -> KeyState {
 ///
 /// The TLS handshake has already proven that the client has this certificate, so the request
 /// has no body. [`AppState::clients`] says what the client may do.
+///
+/// A browser sends the certificate with each request, also if the page of another website
+/// makes it. Such a page can't read the answer, but it must not begin sessions either.
 pub async fn login(State(state): State<AppState>, parts: Parts) -> Result<Json<LoginResponse>> {
     let certificate = parts.extensions.get::<ClientCertificate>().cloned();
     let identity = match &certificate {
+        _ if is_from_another_website(&parts.headers) => {
+            Err("The request comes from another website".to_string())
+        }
         Some(certificate) => state
             .clients
             .identify(certificate)
@@ -388,6 +394,20 @@ pub async fn login(State(state): State<AppState>, parts: Parts) -> Result<Json<L
     metrics::counter!("rest_api.auth.login").increment(1);
 
     Ok(response)
+}
+
+/// Whether the page of another website makes this request. Browsers say that in headers, which
+/// no page can change.
+fn is_from_another_website(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return site != "same-origin" && site != "none";
+    }
+    // Older browsers only say which website it is. Clients that are not browsers send neither.
+    headers.get(header::ORIGIN).is_some_and(|origin| {
+        let website = origin.to_str().ok().and_then(|o| o.split_once("://"));
+        let server = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+        !matches!((website, server), (Some((_, host)), Some(server)) if host == server)
+    })
 }
 
 /// Development login endpoint (for testing only)

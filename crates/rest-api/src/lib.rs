@@ -13,6 +13,7 @@
 //! - Pagination for key listing
 //! - CORS support for browser clients
 //! - Audit log access
+//! - The web console
 //! - Health and readiness endpoints
 //!
 //! ## Architecture
@@ -59,6 +60,7 @@
 //! | GET    | `/auth/me`        | Who the client is              | Yes           |
 //! | GET    | `/health`         | Health check                   | No            |
 //! | GET    | `/ready`          | Readiness check                | No            |
+//! | GET    | `/console`        | The web console                | No            |
 //!
 //! ### Lists of keys
 //!
@@ -127,6 +129,26 @@
 //! | `ECDSA_P384`                    | Uncompressed SEC 1 point, 97 bytes | SHA-384; r and s, 96 bytes |
 //! | `RSA2048`, `RSA3072`, `RSA4096` | `RSAPublicKey` of PKCS #1, in DER  | SHA-256; PKCS #1 v1.5      |
 //!
+//! ### Web console
+//!
+//! With [`Console`], the server delivers the files that `npm run build` makes in `ui/out`, at
+//! `/console` and below it. `/` leads there. Without it, these addresses are unknown.
+//!
+//! The files are the same for everyone and need no session. The requests that the pages send to
+//! the API need one, as from any other client. People begin it with the client certificate of
+//! their browser.
+//!
+//! A browser sends this certificate with every request to the server, also if the page of
+//! another website makes it. Such a page can't do anything with it:
+//!
+//! - `POST /auth/login` refuses requests that come from another website.
+//! - All other requests need the token of the session in a header. Another website doesn't know
+//!   the token, and browsers don't let it send this header unless CORS allows it, see below.
+//! - A page of the console only runs the scripts that belong to it, and no other website can
+//!   show it as a part of its own.
+//!
+//! Browsers don't store the answers of the API.
+//!
 //! ## Quick Start
 //!
 //! ```rust,no_run
@@ -165,7 +187,8 @@
 //! }
 //! ```
 //!
-//! All other endpoints, except `/health` and `/ready`, need this token:
+//! All other endpoints, except `/health`, `/ready` and the [web console](#web-console), need
+//! this token:
 //!
 //! ```text
 //! POST /keys HTTP/1.1
@@ -289,6 +312,7 @@
 //!   a key, sign-in, sign-out and refused request. Requests that only read have none
 
 pub mod config;
+mod console;
 pub mod error;
 pub mod handlers;
 pub mod middleware;
@@ -298,6 +322,7 @@ pub mod server;
 pub mod types;
 
 pub use config::RestApiConfig;
+pub use console::Console;
 pub use error::{ApiError, Result};
 pub use routes::{create_router, create_router_with_cors};
 pub use server::RestApiServer;

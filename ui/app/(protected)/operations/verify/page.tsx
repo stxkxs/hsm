@@ -73,6 +73,7 @@ export default function VerifyPage() {
                 value={keyId}
                 onChange={setKeyId}
                 filterType="signing"
+                includeInactive
                 label="Verification Key"
               />
 

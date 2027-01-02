@@ -2,6 +2,7 @@
 //!
 //! Middleware for authentication, request tracking, and rate limiting.
 
+use crate::console::Console;
 use crate::error::ApiError;
 use crate::refusals::{log_all_numbers, log_failed_sign_in, FailedSignIns};
 use axum::{
@@ -44,6 +45,8 @@ pub struct AppState {
     /// Webhook registry — stores event-notification registrations served by the
     /// `/webhooks` routes and consulted by the dispatcher on lifecycle events.
     pub webhooks: Arc<WebhookRegistry>,
+    /// The web console, if this server delivers it
+    pub(crate) console: Option<Arc<Console>>,
     /// Tamper-evident audit logger. When present, every change has an entry
     /// before it is made and one with its result, and every signature has one
     /// before it is returned. `None` only in lightweight unit tests that do not
@@ -68,6 +71,7 @@ impl AppState {
             namespaces: Arc::new(NamespaceManager::new()),
             acls: Arc::new(AclManager::new()),
             webhooks: Arc::new(WebhookRegistry::new()),
+            console: None,
             audit: None,
             changes: Arc::default(),
             start_time: std::time::Instant::now(),
@@ -89,6 +93,7 @@ impl AppState {
             namespaces: Arc::new(NamespaceManager::new()),
             acls: Arc::new(AclManager::new()),
             webhooks: Arc::new(WebhookRegistry::new()),
+            console: None,
             audit: None,
             changes: Arc::default(),
             start_time: std::time::Instant::now(),
@@ -101,6 +106,12 @@ impl AppState {
     /// connection to the extensions of its requests.
     pub fn with_clients(mut self, clients: ClientList) -> Self {
         self.clients = Arc::new(clients);
+        self
+    }
+
+    /// Deliver this web console to browsers.
+    pub fn with_console(mut self, console: Console) -> Self {
+        self.console = Some(Arc::new(console));
         self
     }
 
@@ -279,6 +290,17 @@ pub async fn request_tracking_middleware(request: Request, next: Next) -> Respon
         "Request completed"
     );
 
+    response
+}
+
+/// Tell browsers not to store the answers of the API, for example the audit log, on their disk.
+///
+/// Only the files of the console say themselves how long a browser may keep them.
+pub(crate) async fn forbid_storing(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     response
 }
 
