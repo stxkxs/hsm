@@ -4,6 +4,28 @@
 
 Build a production-grade, software-based HSM in Rust that runs as a secure service in Kubernetes (EKS). The HSM will provide multi-purpose cryptographic operations with enterprise-grade security, multi-tenancy, comprehensive audit logging, and high performance.
 
+## What the Server Does Today
+
+The requirements, the development plan and the success criteria in this document are goals. This table shows what the server `hsm-server` does today, and what is only in a library, for programs of your own:
+
+| Area | In the server | Only in a library | Doesn't exist |
+|---|---|---|---|
+| **Interfaces** | REST API and web console on port 8443, metrics and health on port 9090 | gRPC (`grpc-api`), KMIP (`kmip-server`), PKCS#11 with keys of its own (`pkcs11-bridge`) | None |
+| **Settings** | Options and environment variables | Configuration files (`config`) | None |
+| **Signatures** | Ed25519, ECDSA P-256 and P-384, RSA 2048, 3072 and 4096 with PKCS#1 v1.5 | RSA-PSS, secp256k1, BLS12-381 (`crypto-engine`) | ECDSA P-521, Ed448 |
+| **Encryption and hashing** | None | AES-GCM, AES-CBC, hashes, HKDF, PBKDF2, Argon2 (`crypto-engine`) | AES-CTR |
+| **Keys** | Create, look up, list, rotate and delete | Import, expiry, limits on use, all states (`key-manager`) | Export over an API |
+| **Access** | Client certificates, sessions, four roles, separate namespaces, fixed rate limits | Access lists per key and OpenID Connect (`auth`), WASM policies (`wasm-policy`) | Quotas and allowed algorithms per namespace |
+| **Storage** | Encrypted files with a journal, or memory only | A master key file, encrypted with another key (`storage`) | None |
+| **Recovery** | Master key from Shamir shares | Encrypted backups with a password (`backup`) | Return to a point in time |
+| **Audit log** | Hash chain, Merkle tree, rotation | Experiments with zero-knowledge proofs (`zk-proofs`) | Forwarding to other systems |
+| **Metrics** | Operations, errors, durations, keys, sessions | None | TLS handshakes, connections, size of the storage |
+| **Webhooks** | Registration and signed test requests | Delivery of real events (`webhooks`) | None |
+| **Blockchains** | None | Keys, addresses and signatures (`blockchain`), slashing protection (`validator`) | None |
+| **Clusters** | None. Each data folder has one server | Parts without communication between nodes (`cluster`) | Copies of the keys on other nodes, failover |
+
+[README.md](../../README.md) explains how to run the server, [docs/authentication.md](../authentication.md) how clients sign in, and [docs/sdks.md](../sdks.md) what the SDKs offer.
+
 ## Requirements
 
 ### Functional Requirements
@@ -76,7 +98,7 @@ Build a production-grade, software-based HSM in Rust that runs as a secure servi
 
 #### Security
 - Keys never exposed in plaintext outside secure boundary
-- Memory encryption for sensitive data (using `secrecy`, `zeroize` crates)
+- Sensitive data kept out of logs and wiped from memory (`secrecy` and `zeroize` crates)
 - Constant-time operations where possible
 - Side-channel attack mitigation
 - Regular security dependency updates
@@ -107,67 +129,49 @@ Build a production-grade, software-based HSM in Rust that runs as a secure servi
 ### System Components
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                           HSM Service                                │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                       │
-│  ┌─────────────────────────────────────────────────────────────┐    │
-│  │                      API Layer                               │    │
-│  │   gRPC Server (50051)  │  REST API  │  KMIP  │  PKCS#11     │    │
-│  └─────────────────────────────────────────────────────────────┘    │
-│                              │                                        │
-│  ┌───────────────────────────┼─────────────────────────────────┐    │
-│  │                  Security Layer                              │    │
-│  │   mTLS/OIDC Auth  │  RBAC  │  WASM Policy Engine            │    │
-│  └───────────────────────────┼─────────────────────────────────┘    │
-│                              │                                        │
-│  ┌───────────────────────────┼─────────────────────────────────┐    │
-│  │                  Core Services                               │    │
-│  │  ┌─────────────┐  ┌─────────────────┐  ┌────────────────┐   │    │
-│  │  │Crypto Engine│  │  Key Manager    │  │ Audit Logger   │   │    │
-│  │  │- RSA/ECDSA  │  │  - Generation   │  │ - Hash chain   │   │    │
-│  │  │- Ed25519    │  │  - Rotation     │  │ - Merkle tree  │   │    │
-│  │  │- AES-GCM    │  │  - HD Derivation│  │ - Webhooks     │   │    │
-│  │  └─────────────┘  └─────────────────┘  └────────────────┘   │    │
-│  └─────────────────────────────────────────────────────────────┘    │
-│                                                                       │
-│  ┌─────────────────────────────────────────────────────────────┐    │
-│  │                  Blockchain & Web3                           │    │
-│  │   BIP-32/39/44  │  EIP-191/712  │  Multi-chain Signing      │    │
-│  │   Validator Anti-Slashing (Ethereum, Babylon)                │    │
-│  └─────────────────────────────────────────────────────────────┘    │
-│                                                                       │
-│  ┌─────────────────────────────────────────────────────────────┐    │
-│  │                  Storage & Infrastructure                    │    │
-│  │   Encrypted Storage  │  Backup/SSS  │  Metrics  │  Config   │    │
-│  └─────────────────────────────────────────────────────────────┘    │
-│                                                                       │
-└─────────────────────────────────────────────────────────────────────┘
+┌───────────────────────────── hsm-server ─────────────────────────────┐
+│  REST API and web console (8443)    │    Metrics and health (9090)   │
+├──────────────────────────────────────────────────────────────────────┤
+│  Client certificates  │  Sessions  │  Roles  │  Rate limits          │
+├──────────────────────────────────────────────────────────────────────┤
+│  Key manager          │  Crypto engine      │  Audit log             │
+│  - Generation         │  - RSA, ECDSA       │  - Hash chain          │
+│  - Rotation           │  - Ed25519          │  - Merkle tree         │
+├──────────────────────────────────────────────────────────────────────┤
+│  Encrypted storage    │  Master key from Shamir shares               │
+└──────────────────────────────────────────────────────────────────────┘
+┌──────────────── Libraries that the server doesn't use ───────────────┐
+│  APIs           gRPC, KMIP, PKCS#11                                  │
+│  Access         OpenID Connect, one-time passwords, WASM policies    │
+│  Blockchains    BIP-32/39/44, EIP-191/712, signing for many chains   │
+│  Validators     Slashing protection for Ethereum and Babylon         │
+│  Keys           Encrypted backups, sealing with AWS KMS              │
+│  Experiments    Zero-knowledge proofs, Z3 solver, parts of a cluster │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Data Flow
 
 1. **Request Flow**
-   - Client establishes mTLS connection
-   - gRPC request received and authenticated
-   - Namespace and RBAC checks applied
-   - Request routed to appropriate handler
-   - Cryptographic operation performed
-   - Audit log entry created
-   - Response returned with metrics updated
+   - Client opens an mTLS connection and signs in with its certificate, which gives it a session
+   - REST request with the session's token received
+   - Session, rate limits, role and namespace checked
+   - A change, such as a new key, is written to the audit log before it happens. If that fails, the change doesn't happen
+   - Operation performed
+   - A signature or a verification is written to the audit log
+   - Response returned, and the operation counted in the metrics
 
 2. **Key Storage Flow**
-   - Key generated in memory (encrypted immediately)
-   - Key metadata created
-   - Key encrypted with master key (AES-256-GCM)
-   - Encrypted key + metadata written to persistent storage
-   - Audit log entry created
+   - Key generated in memory
+   - Key encrypted with the master key (AES-256-GCM)
+   - Encrypted key and metadata written to the journal, then to their own files
+   - Key available to clients
 
 3. **Audit Log Flow**
-   - Operation logged with full context
-   - Log entry hashed and linked to previous entry (hash chain)
+   - Entry with the operation, client, namespace, key and result
+   - Entry hashed and linked to the previous entry (hash chain)
    - Merkle tree updated
-   - Log persisted to disk and optionally forwarded to external log aggregator
+   - Entry written to `audit.log`, and its number with the Merkle root to `checkpoint.json`
 
 ## Module Breakdown
 
@@ -182,19 +186,21 @@ Build a production-grade, software-based HSM in Rust that runs as a secure servi
 - Secure random number generation
 
 **Dependencies**:
-- `ring` or `RustCrypto` crates for crypto primitives
 - `ed25519-dalek` for Ed25519
-- `p256`, `p384`, `p521` for ECDSA
-- `rsa` crate for RSA operations
-- `aes-gcm` for symmetric encryption
+- `p256`, `p384`, `k256` for ECDSA
+- `rsa` for RSA
+- `aes-gcm`, `aes` and `cbc` for symmetric encryption
+- `sha2`, `sha3`, `hkdf`, `pbkdf2` and `argon2` for hashing and key derivation
+
+**In the server**: key generation, signatures and their verification. The rest is for users of the library `crates/crypto-engine`.
 
 **Key Interfaces**:
 ```rust
-pub trait CryptoEngine {
-    fn sign(&self, key: &Key, data: &[u8], algorithm: SignAlgorithm) -> Result<Vec<u8>>;
-    fn verify(&self, key: &Key, data: &[u8], signature: &[u8]) -> Result<bool>;
-    fn encrypt(&self, key: &Key, plaintext: &[u8], algorithm: EncryptAlgorithm) -> Result<Vec<u8>>;
-    fn decrypt(&self, key: &Key, ciphertext: &[u8]) -> Result<Vec<u8>>;
+pub trait CryptoEngine: Send + Sync {
+    fn sign(&self, key: &KeyMaterial, data: &[u8], algorithm: SignAlgorithm) -> Result<Vec<u8>>;
+    fn verify(&self, public_key: &[u8], data: &[u8], signature: &[u8], algorithm: SignAlgorithm) -> Result<bool>;
+    fn encrypt(&self, key: &KeyMaterial, plaintext: &[u8], algorithm: EncryptAlgorithm, aad: Option<&[u8]>) -> Result<Vec<u8>>;
+    fn decrypt(&self, key: &KeyMaterial, ciphertext: &[u8], algorithm: EncryptAlgorithm, aad: Option<&[u8]>) -> Result<Vec<u8>>;
     fn hash(&self, data: &[u8], algorithm: HashAlgorithm) -> Result<Vec<u8>>;
 }
 ```
@@ -225,16 +231,19 @@ pub trait CryptoEngine {
 
 **Key Interfaces**:
 ```rust
-pub trait KeyManager {
-    fn generate_key(&mut self, spec: KeySpec, namespace: &str) -> Result<KeyId>;
-    fn import_key(&mut self, key_data: EncryptedKey, namespace: &str) -> Result<KeyId>;
-    fn get_key(&self, key_id: &KeyId, namespace: &str) -> Result<Key>;
+pub trait KeyManager: Send + Sync {
+    fn generate_key(&self, spec: KeySpec) -> Result<KeyId>;
+    fn import_key(&self, key_data: Vec<u8>, spec: KeySpec) -> Result<KeyId>;
+    fn get_key(&self, key_id: &KeyId, namespace: &str) -> Result<Arc<Key>>;
     fn list_keys(&self, namespace: &str, filter: KeyFilter) -> Result<Vec<KeyMetadata>>;
-    fn rotate_key(&mut self, key_id: &KeyId) -> Result<KeyId>;
-    fn update_key_state(&mut self, key_id: &KeyId, state: KeyState) -> Result<()>;
-    fn delete_key(&mut self, key_id: &KeyId) -> Result<()>;
+    fn rotate_key(&self, key_id: &KeyId, namespace: &str) -> Result<KeyId>;
+    fn update_state(&self, key_id: &KeyId, namespace: &str, state: KeyState) -> Result<()>;
+    fn delete_key(&self, key_id: &KeyId, namespace: &str) -> Result<()>;
+    // and functions for several keys at once
 }
 ```
+
+**In the server**: everything except import, expiry, limits on use and changing a state. A rotation makes a new key and deactivates the old one, which can then only verify.
 
 **Testing**:
 - Key lifecycle tests
@@ -256,22 +265,18 @@ pub trait KeyManager {
 - Session management
 
 **Dependencies**:
-- `rustls` for TLS 1.3
+- `rustls` for TLS 1.2 and 1.3, and for checking the certificates
 - `tokio-rustls` for async TLS
 - `x509-parser` for certificate parsing
-- `webpki` for certificate validation
 
-**Key Interfaces**:
-```rust
-pub trait Authenticator {
-    fn authenticate(&self, cert: &Certificate) -> Result<ClientIdentity>;
-}
-
-pub trait Authorizer {
-    fn authorize(&self, identity: &ClientIdentity, operation: Operation, resource: &Resource) -> Result<()>;
-    fn check_namespace_access(&self, identity: &ClientIdentity, namespace: &str) -> Result<()>;
-}
-```
+**Key Types** in `crates/auth`:
+- `ClientList`: which name, role and namespaces belong to a certificate
+- `MtlsAuthenticator`: checks a certificate
+- `SessionManager`: sessions and their end
+- `RbacPolicy`: what each role may do
+- `NamespaceManager`: who may use a namespace
+- `RateLimiter`: limits for each client, each namespace and in total
+- `AclManager`: who may use a key. The server checks these lists, but the REST API can't set them
 
 **Testing**:
 - Certificate validation tests
@@ -281,32 +286,27 @@ pub trait Authorizer {
 
 ---
 
-### Module 4: gRPC API Server
-**Purpose**: Expose HSM functionality via high-performance gRPC API
+### Module 4: APIs
+**Purpose**: Offer the functions of the HSM to clients
 
 **Responsibilities**:
-- gRPC service implementation
-- Request/response serialization (protobuf)
+- Service implementation
+- Reading requests and writing responses
 - Connection management
-- Rate limiting and throttling
+- Rate limiting
 - Request validation
 - Error handling and status codes
 
-**Dependencies**:
-- `tonic` for gRPC framework
-- `prost` for protobuf serialization
-- `tokio` for async runtime
+**REST API** (`crates/rest-api`): This is the API of the server. It uses `axum` and JSON. The documentation in [`src/lib.rs`](../../crates/rest-api/src/lib.rs) lists its addresses.
 
-**API Definitions** (`proto/hsm.proto`):
+**gRPC API** (`crates/grpc-api`): A library with a service of its own, which the server doesn't start. It uses `tonic` and `prost`. [`proto/hsm.proto`](../../crates/grpc-api/proto/hsm.proto) has the messages:
 ```protobuf
 service HSM {
   // Key Management
   rpc GenerateKey(GenerateKeyRequest) returns (GenerateKeyResponse);
-  rpc ImportKey(ImportKeyRequest) returns (ImportKeyResponse);
-  rpc ExportKey(ExportKeyRequest) returns (ExportKeyResponse);
+  rpc GetKey(GetKeyRequest) returns (GetKeyResponse);
+  rpc ListKeys(ListKeysRequest) returns (stream KeyMetadata);
   rpc DeleteKey(DeleteKeyRequest) returns (DeleteKeyResponse);
-  rpc ListKeys(ListKeysRequest) returns (ListKeysResponse);
-  rpc GetKeyMetadata(GetKeyMetadataRequest) returns (GetKeyMetadataResponse);
   rpc RotateKey(RotateKeyRequest) returns (RotateKeyResponse);
 
   // Cryptographic Operations
@@ -314,15 +314,19 @@ service HSM {
   rpc Verify(VerifyRequest) returns (VerifyResponse);
   rpc Encrypt(EncryptRequest) returns (EncryptResponse);
   rpc Decrypt(DecryptRequest) returns (DecryptResponse);
-  rpc Hash(HashRequest) returns (HashResponse);
-  rpc DeriveKey(DeriveKeyRequest) returns (DeriveKeyResponse);
 
   // Batch Operations
   rpc BatchSign(BatchSignRequest) returns (BatchSignResponse);
+  rpc BatchVerify(BatchVerifyRequest) returns (BatchVerifyResponse);
+  rpc BatchEncrypt(BatchEncryptRequest) returns (BatchEncryptResponse);
+  rpc BatchDecrypt(BatchDecryptRequest) returns (BatchDecryptResponse);
 
-  // Audit & Monitoring
-  rpc GetAuditLogs(GetAuditLogsRequest) returns (stream AuditLogEntry);
-  rpc VerifyAuditLog(VerifyAuditLogRequest) returns (VerifyAuditLogResponse);
+  // Audit
+  rpc GetAuditLog(GetAuditLogRequest) returns (GetAuditLogResponse);
+  rpc StreamAuditLog(StreamAuditLogRequest) returns (stream AuditLogEntry);
+  rpc GenerateZkAuditProof(ZkAuditProofRequest) returns (ZkAuditProofResponse);
+  rpc VerifyZkAuditProof(VerifyZkAuditProofRequest) returns (VerifyZkAuditProofResponse);
+  rpc GetMerkleRoot(GetMerkleRootRequest) returns (GetMerkleRootResponse);
 
   // Health
   rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
@@ -330,8 +334,8 @@ service HSM {
 ```
 
 **Testing**:
-- Integration tests with gRPC clients
-- Load testing with `ghz`
+- Integration tests with clients
+- Load tests
 - Error handling tests
 - Timeout and retry tests
 
@@ -345,9 +349,10 @@ service HSM {
 - Log authentication/authorization events
 - Log key lifecycle events
 - Create tamper-evident log chain (Merkle tree)
-- Periodic log verification
-- Log rotation and archival
-- Integration with external log systems (optional)
+- Log verification at the start of the server
+- Log rotation
+
+To keep the log in another place, copy its files. The server doesn't send them anywhere.
 
 **Dependencies**:
 - `tracing` for structured logging
@@ -357,31 +362,32 @@ service HSM {
 
 **Key Interfaces**:
 ```rust
-pub trait AuditLogger {
-    fn log_operation(&mut self, event: AuditEvent) -> Result<()>;
-    fn get_logs(&self, filter: LogFilter) -> Result<Vec<AuditEvent>>;
-    fn verify_log_integrity(&self, from: LogIndex, to: LogIndex) -> Result<bool>;
-    fn get_merkle_root(&self) -> Result<Hash>;
+impl AuditLogger {
+    pub fn log(&self, builder: AuditEventBuilder) -> Result<u64, AuditError>;
+    pub fn get_events_range(&self, from: u64, to: u64) -> Result<Vec<AuditEvent>, AuditError>;
+    pub fn verify_integrity(&self) -> Result<(), AuditError>;
+    pub fn get_merkle_root(&self) -> Result<String, AuditError>;
 }
 ```
 
 **Log Format**:
 ```json
 {
-  "timestamp": "2026-01-15T10:30:45.123Z",
+  "timestamp": "2026-01-15T10:30:45.123456789Z",
   "sequence": 12345,
-  "event_type": "crypto_operation",
+  "event_type": "sign",
   "operation": "sign",
   "namespace": "production",
   "client_id": "service-a",
-  "key_id": "key-abc123",
-  "algorithm": "Ed25519",
+  "key_id": "3a7fed9e-87d2-4984-9922-b67f862cfad6",
   "result": "success",
-  "latency_ms": 2.3,
   "prev_hash": "a1b2c3...",
-  "current_hash": "d4e5f6..."
+  "current_hash": "d4e5f6...",
+  "metadata": null
 }
 ```
+
+[docs/audit-log.md](../audit-log.md) explains the entries.
 
 **Testing**:
 - Log integrity tests
@@ -397,13 +403,13 @@ pub trait AuditLogger {
 **Responsibilities**:
 - Expose Prometheus metrics
 - Track operation counters, latencies, errors
-- Monitor key usage and storage
+- Count keys and sessions
 - Health check endpoints
-- Custom dashboards support
+- Alerts and a dashboard for Grafana
 
 **Dependencies**:
 - `prometheus` crate for metrics
-- `axum` or `warp` for HTTP metrics endpoint
+- `axum` for HTTP metrics endpoint
 
 **Metrics**:
 ```
@@ -438,36 +444,39 @@ hsm_active_sessions
 - Automatic compaction and cleanup
 
 **Dependencies**:
-- `sled` or `rocksdb` for embedded database (optional)
 - `aes-gcm` for encryption
 - `sha2` for checksums
 
 **Storage Layout**:
 ```
-/data/hsm/
-├── master_key.enc          # Encrypted master key
-├── namespaces/
-│   ├── production/
-│   │   ├── keys/
-│   │   │   ├── key-abc123.enc
-│   │   │   └── key-def456.enc
-│   │   └── metadata.db
-│   └── staging/
-│       └── ...
-└── audit/
-    └── logs/
-        ├── 2026-01-15.log
-        └── merkle_tree.dat
+HSM_DATA_DIR, for example /data/hsm/keys
+└── namespaces/
+    ├── production/
+    │   ├── keys/
+    │   │   ├── key-3a7fed9e-….enc    # The key, encrypted with the master key
+    │   │   └── key-3a7fed9e-….meta   # Checksum and times
+    │   └── journal/
+    │       └── wal.log               # Changes that are not finished
+    └── staging/
+        └── …
+
+HSM_AUDIT_DIR, for example /data/hsm/audit
+├── audit.log                         # The newest entries
+├── audit.log.1 … audit.log.10        # Older entries, 100 MB each
+└── checkpoint.json                   # Number and Merkle root of the last entry
 ```
+
+The server never writes the master key to these folders. Without it, nobody can read the keys.
 
 **Key Interfaces**:
 ```rust
-pub trait StorageBackend {
-    fn store_key(&mut self, key_id: &KeyId, encrypted_key: &[u8], namespace: &str) -> Result<()>;
-    fn load_key(&self, key_id: &KeyId, namespace: &str) -> Result<Vec<u8>>;
-    fn delete_key(&mut self, key_id: &KeyId, namespace: &str) -> Result<()>;
-    fn list_keys(&self, namespace: &str) -> Result<Vec<KeyId>>;
-    fn sync(&mut self) -> Result<()>;
+pub trait StorageBackend: Send + Sync {
+    fn store_keys(&mut self, keys: &[(&KeyId, &[u8])], namespace: &str) -> StorageResult<()>;
+    fn load_key(&self, key_id: &KeyId, namespace: &str) -> StorageResult<Vec<u8>>;
+    fn delete_key(&mut self, key_id: &KeyId, namespace: &str) -> StorageResult<()>;
+    fn list_keys(&self, namespace: &str) -> StorageResult<Vec<KeyId>>;
+    fn sync(&mut self) -> StorageResult<()>;
+    // and functions for namespaces
 }
 ```
 
@@ -487,7 +496,8 @@ pub trait StorageBackend {
 - Key import with validation
 - Master key split/recovery (Shamir's Secret Sharing)
 - Backup verification
-- Point-in-time recovery support
+
+**In the server**: only the master key from its Shamir shares. The server makes no backups, so back up its volume, and keep the master key in another place.
 
 **Dependencies**:
 - `sharks` for Shamir's Secret Sharing
@@ -497,8 +507,8 @@ pub trait StorageBackend {
 **Key Interfaces**:
 ```rust
 pub trait BackupManager {
-    fn export_keys(&self, namespace: &str, encryption_key: &[u8]) -> Result<Vec<u8>>;
-    fn import_keys(&mut self, backup_data: &[u8], encryption_key: &[u8]) -> Result<usize>;
+    fn export_keys(&self, namespace: &str, password: &[u8]) -> Result<Vec<u8>>;
+    fn import_keys(&mut self, backup: &[u8], password: &[u8]) -> Result<usize>;
     fn split_master_key(&self, threshold: u8, shares: u8) -> Result<Vec<Vec<u8>>>;
     fn recover_master_key(&mut self, shares: &[Vec<u8>]) -> Result<()>;
 }
@@ -512,64 +522,14 @@ pub trait BackupManager {
 ---
 
 ### Module 9: Configuration Management
-**Purpose**: Runtime configuration and policy management
+**Purpose**: Settings of the server
 
-**Responsibilities**:
-- Load configuration from files (YAML/TOML)
-- Environment variable overrides
-- Hot reload of policies (where safe)
-- Configuration validation
-- Default policies
+**In the server**: options and environment variables, which [README.md](../../README.md#configuration) lists. The server reads no configuration file. It doesn't start with a setting that it doesn't know or can't use.
 
-**Dependencies**:
-- `serde` for serialization
-- `config` crate for configuration management
-- `toml` and `serde-saphyr`
-
-**Configuration Structure**:
-```yaml
-server:
-  bind_address: "0.0.0.0:8443"
-  tls_cert: "/etc/hsm/certs/server.crt"
-  tls_key: "/etc/hsm/certs/server.key"
-  ca_cert: "/etc/hsm/certs/ca.crt"
-  max_connections: 1000
-  request_timeout: "30s"
-
-storage:
-  data_dir: "/data/hsm"
-  sync_interval: "5s"
-  backup_dir: "/backups/hsm"
-
-security:
-  master_key_path: "/secrets/master.key"
-  key_rotation_interval: "90d"
-  min_key_size:
-    rsa: 2048
-    ecdsa: 256
-
-logging:
-  level: "info"
-  format: "json"
-  output: "/var/log/hsm/audit.log"
-  rotation: "daily"
-  retention: "365d"
-
-metrics:
-  enabled: true
-  bind_address: "0.0.0.0:9090"
-
-namespaces:
-  production:
-    max_keys: 10000
-    allowed_algorithms: ["Ed25519", "ECDSA-P256", "RSA-2048"]
-  staging:
-    max_keys: 1000
-    allowed_algorithms: ["Ed25519"]
-```
+**Library**: `crates/config` reads settings from YAML, TOML and JSON files, and checks them. The server doesn't use it. [Its README](../../crates/config/README.md) explains the format.
 
 **Testing**:
-- Configuration parsing tests
+- Parsing tests
 - Validation tests
 - Default value tests
 
@@ -577,6 +537,8 @@ namespaces:
 
 ### Module 10: Blockchain & Web3
 **Purpose**: HD key derivation, multi-chain signing, and blockchain-specific transaction support
+
+**In the server**: nothing. This is the library `crates/blockchain`.
 
 **Responsibilities**:
 - BIP-32/39/44 hierarchical deterministic key derivation
@@ -596,16 +558,15 @@ namespaces:
 
 **Key Types**:
 ```rust
-pub struct HdWallet {
-    mnemonic: Mnemonic,
-    seed: [u8; 64],
-}
+pub struct Mnemonic { /* phrase, number of words, language */ }
+
+pub struct ExtendedPrivateKey { /* BIP-32 key */ }
 
 pub struct Eip712TypedData {
-    types: HashMap<String, Vec<TypedDataField>>,
-    primary_type: String,
-    domain: EIP712Domain,
-    message: Value,
+    pub domain: Eip712Domain,
+    pub primary_type: String,
+    pub types: HashMap<String, Vec<TypeField>>,
+    pub message: Value,
 }
 ```
 
@@ -618,6 +579,8 @@ pub struct Eip712TypedData {
 
 ### Module 11: Transaction Policy Engine
 **Purpose**: WASM-based custom transaction authorization policies
+
+**In the server**: nothing. This is the library `crates/wasm-policy`.
 
 **Responsibilities**:
 - Load and validate WASM policy modules
@@ -660,6 +623,8 @@ pub struct PolicyContext {
 ### Module 12: Validator Anti-Slashing
 **Purpose**: Protect validator keys from slashable offenses
 
+**In the server**: nothing. This is the library `crates/validator`.
+
 **Responsibilities**:
 - Ethereum validator slashing protection
   - Double vote prevention (same target epoch, different root)
@@ -678,17 +643,18 @@ pub struct PolicyContext {
 
 **Key Types**:
 ```rust
-pub struct SlashingDb {
-    db: sled::Db,
+pub struct SlashingProtectionDb {
     validators: Tree,    // pubkey -> ValidatorRecord
     attestations: Tree,  // pubkey:epoch -> AttestationRecord
     blocks: Tree,        // pubkey:slot -> BlockRecord
+    // and a lock for each validator
 }
 
 pub struct AttestationRecord {
-    source_epoch: u64,
-    target_epoch: u64,
-    signing_root: [u8; 32],
+    pub source_epoch: Epoch,
+    pub target_epoch: Epoch,
+    pub signing_root: SigningRoot,
+    pub signed_at: Timestamp,
 }
 ```
 
@@ -714,28 +680,33 @@ pub struct AttestationRecord {
 - Async event dispatch with retry logic
 - HMAC-SHA256 signature for payload verification
 - Event filtering by type and namespace
-- Delivery tracking and metrics
+- Delivery tracking
+
+**In the server**: registration, and a signed test request for each webhook. The server doesn't send the other events.
 
 **Dependencies**:
 - `reqwest` for HTTP delivery
 - `tokio` for async dispatch
 
 **Event Types**:
-- `key.created`, `key.deleted`, `key.rotated`, `key.used`
+- `key.created`, `key.deleted`, `key.rotated`, `key.used`, `key.exported`
 - `session.created`, `session.expired`, `session.revoked`
 - `policy.violated`, `policy.updated`
-- `backup.started`, `backup.completed`
+- `backup.started`, `backup.completed`, `backup.failed`
+- `system.startup`, `system.shutdown`
+- `security.auth_failed`, `security.authz_denied`, `security.rate_limited`
+- `webhook.test`
 
-**Webhook Payload**:
+**Webhook Request**: `X-Webhook-Event` has the type of the event, `X-Webhook-ID` its ID, `X-Webhook-Timestamp` the time in seconds, and `X-Webhook-Signature` has `sha256=` and the HMAC-SHA256 of `<time>.<body>` in hex. The body of the test request:
 ```json
 {
-  "id": "evt_abc123",
-  "type": "key.created",
-  "timestamp": "2024-01-15T10:30:00Z",
+  "id": "5f0c1a52-6f5e-4a53-9a38-0d2f6e1f3c11",
+  "event_type": "Test",
+  "timestamp": "2026-01-15T10:30:00.123456789Z",
   "namespace": "production",
   "data": {
-    "key_id": "signing-key-1",
-    "algorithm": "Ed25519"
+    "message": "HSM webhook connectivity test",
+    "webhook_id": "0b9d0a1e-3c6f-4a55-8f0c-2d7c5a1b9e42"
   }
 }
 ```
@@ -749,7 +720,7 @@ pub struct AttestationRecord {
 
 ## Parallel Development Plan
 
-The HSM is built using **13 core modules** that can be developed independently with well-defined interfaces. Additional utility crates (rest-api, verification, zk-proofs, hardware-backend, pkcs11-bridge, secrets, kmip-server) provide specialized functionality.
+The HSM is built using **13 core modules** that can be developed independently with well-defined interfaces. More crates (time, bridge-monitor, cluster, verification, zk-proofs, hardware-backend, pkcs11-bridge, secrets, kmip-server) have special functions.
 
 ### Phase 1: Foundation (Weeks 1-2)
 
@@ -851,31 +822,27 @@ The HSM is built using **13 core modules** that can be developed independently w
 **Mitigations**:
 1. **Key Extraction**
    - Keys encrypted at rest (AES-256-GCM)
-   - Keys encrypted in memory (`secrecy` crate)
-   - No plaintext key export
-   - Secure memory wiping (`zeroize`)
+   - Keys kept out of logs and wiped from memory (`zeroize`)
+   - No key export over the API
 
 2. **Unauthorized Operations**
    - mTLS client authentication
    - RBAC with principle of least privilege
-   - Per-key ACLs
    - Namespace isolation
 
 3. **Log Tampering**
-   - Tamper-evident logs (hash chain + Merkle tree)
-   - Write-once audit logs
-   - External log forwarding (optional)
+   - Tamper-evident logs (hash chain, Merkle tree and a checkpoint with a key)
+   - The server doesn't start with a changed log
+   - Copies of the log in another place are up to the operator
 
 4. **Denial of Service**
-   - Rate limiting per client
+   - Rate limiting per client, per namespace and in total
    - Connection limits
-   - Request timeouts
-   - Resource quotas per namespace
+   - Timeouts for handshakes and requests
 
 5. **Side-Channel Attacks**
-   - Constant-time crypto operations (where available)
-   - Memory access pattern obfuscation
-   - Limited scope (software HSM)
+   - Constant-time crypto operations (where available), see [docs/constant-time-guarantees.md](../constant-time-guarantees.md)
+   - No protection from others on the same machine, because this is software
 
 6. **Insider Threats**
    - Principle of least privilege
@@ -887,7 +854,6 @@ The HSM is built using **13 core modules** that can be developed independently w
    - Dependency pinning
    - Regular security audits (`cargo-audit`)
    - Minimal dependencies
-   - Reproducible builds
 
 ### Security Best Practices
 
@@ -952,71 +918,13 @@ The HSM is built using **13 core modules** that can be developed independently w
 
 ### Kubernetes Deployment
 
-```yaml
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: hsm
-spec:
-  serviceName: hsm
-  replicas: 3
-  selector:
-    matchLabels:
-      app: hsm
-  template:
-    metadata:
-      labels:
-        app: hsm
-    spec:
-      containers:
-      - name: hsm
-        image: hsm:latest
-        ports:
-        - containerPort: 8443
-          name: grpc
-        - containerPort: 9090
-          name: metrics
-        volumeMounts:
-        - name: data
-          mountPath: /data/hsm
-        - name: config
-          mountPath: /etc/hsm
-        - name: certs
-          mountPath: /etc/hsm/certs
-        env:
-        - name: HSM_MASTER_KEY
-          valueFrom:
-            secretKeyRef:
-              name: hsm-master-key
-              key: key
-        resources:
-          requests:
-            memory: "512Mi"
-            cpu: "500m"
-          limits:
-            memory: "2Gi"
-            cpu: "2000m"
-        livenessProbe:
-          grpc:
-            port: 8443
-            service: liveness
-          initialDelaySeconds: 10
-          periodSeconds: 10
-        readinessProbe:
-          grpc:
-            port: 8443
-            service: readiness
-          initialDelaySeconds: 5
-          periodSeconds: 5
-  volumeClaimTemplates:
-  - metadata:
-      name: data
-    spec:
-      accessModes: [ "ReadWriteOnce" ]
-      resources:
-        requests:
-          storage: 10Gi
-```
+[`deploy/kubernetes`](../../deploy/kubernetes) has the files for one server:
+
+- A StatefulSet with one replica, because each data folder has one server
+- A volume for the encrypted keys and the audit log
+- The certificate of the server, the authority for client certificates and the master key as secrets
+- The list of clients with their roles and namespaces as a ConfigMap
+- Probes on the metrics port: `/live` for startup and liveness, `/health` for readiness
 
 ---
 
@@ -1025,8 +933,8 @@ spec:
 1. **Hardware Integration**: Support for HSM hardware backends (YubiHSM, AWS CloudHSM)
 2. **Clustering**: Active-active replication for high availability
 3. **Key Federation**: Cross-cluster key synchronization
-4. **Advanced Algorithms**: Post-quantum cryptography (Kyber, Dilithium)
-5. **PKCS#11 Interface**: Standard HSM interface support
+4. **Advanced Algorithms**: Post-quantum cryptography in the server. The library `crypto-engine` has ML-KEM and ML-DSA
+5. **PKCS#11 Interface**: PKCS#11 with the keys of the server. The library `pkcs11-bridge` has keys of its own
 6. **TPM Integration**: Leverage TPM for root of trust
 7. **Distributed Key Generation**: MPC-based key generation
 8. **Compliance Certifications**: FIPS 140-3, Common Criteria
@@ -1047,66 +955,19 @@ spec:
 
 ## Dependencies & Crates
 
-### Core Dependencies
-```toml
-[dependencies]
-# Async runtime
-tokio = { version = "1.35", features = ["full"] }
-tokio-rustls = "0.25"
+[`Cargo.toml`](../../Cargo.toml) has the versions that the workspace shares, and `Cargo.lock` the exact version of every crate. These are the most important ones:
 
-# gRPC
-tonic = "0.11"
-prost = "0.12"
-
-# Cryptography
-ring = "0.17"
-ed25519-dalek = "2.1"
-p256 = "0.13"
-p384 = "0.13"
-rsa = "0.10"
-aes-gcm = "0.10"
-sha2 = "0.10"
-sha3 = "0.10"
-hkdf = "0.12"
-argon2 = "0.5"
-
-# TLS
-rustls = "0.22"
-rustls-pemfile = "2.0"
-webpki = "0.22"
-x509-parser = "0.16"
-
-# Security
-secrecy = "0.8"
-zeroize = "1.7"
-getrandom = "0.2"
-sharks = "0.5"  # Shamir secret sharing
-
-# Storage
-sled = "0.34"  # or rocksdb
-
-# Logging & Metrics
-tracing = "0.1"
-tracing-subscriber = "0.3"
-prometheus = "0.13"
-
-# Serialization
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-prost = "0.12"
-
-# Configuration
-config = "0.14"
-toml = "0.8"
-
-# Error handling
-thiserror = "1.0"
-anyhow = "1.0"
-
-[dev-dependencies]
-criterion = "0.5"
-proptest = "1.4"
-```
+| For | Crates |
+|---|---|
+| **Runtime** | `tokio` |
+| **APIs** | `axum`, `tower-http`; `tonic` and `prost` for gRPC |
+| **Cryptography** | `ed25519-dalek`, `p256`, `p384`, `k256`, `rsa`, `aes-gcm`, `sha2`, `sha3`, `hkdf`, `argon2` |
+| **TLS and certificates** | `rustls`, `tokio-rustls`, `x509-parser` |
+| **Protection of secrets** | `secrecy`, `zeroize`, `subtle`, `getrandom`, `sharks` |
+| **Logs and metrics** | `tracing`, `tracing-subscriber`, `prometheus` |
+| **Data formats** | `serde`, `serde_json`, `postcard` |
+| **Errors** | `thiserror`, `anyhow` |
+| **Tests** | `criterion`, `proptest` |
 
 ---
 
@@ -1134,17 +995,14 @@ HSM_TLS_CERT=server.crt HSM_TLS_KEY=server.key HSM_TLS_CA=client-ca.crt \
 HSM_CLIENTS_FILE=clients.toml ./target/release/hsm-server
 ```
 
-### Generate Certificates (for testing)
-```bash
-./scripts/generate-certs.sh
-```
+[README.md](../../README.md#configuration) explains the settings, and how to start a server without certificates for local development.
 
 ---
 
 ## Documentation Plan
 
 1. **Architecture Documentation**: System design, component interactions
-2. **API Documentation**: gRPC API reference with examples
+2. **API Documentation**: REST API reference with examples
 3. **Security Documentation**: Threat model, security controls, compliance
 4. **Operations Runbook**: Deployment, monitoring, troubleshooting
 5. **Developer Guide**: How to contribute, coding standards

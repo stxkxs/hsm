@@ -334,6 +334,8 @@ impl KeyManager {
     }
 
     /// Generate an AES encryption key.
+    ///
+    /// The REST API does not implement this: the call returns a validation error (400).
     pub async fn generate_aes(
         &self,
         size: u32,

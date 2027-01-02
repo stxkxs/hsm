@@ -1,9 +1,8 @@
 #![deny(unsafe_code)]
-//! # REST/JSON API Gateway for HSM
+//! # REST/JSON API of the HSM
 //!
-//! This module provides a REST API wrapper around the HSM's gRPC API,
-//! enabling easier integration for web clients and applications that
-//! prefer JSON over Protocol Buffers.
+//! This is the API that `hsm-server` offers to its clients. It works directly with the
+//! key manager, the cryptographic library and the audit log.
 //!
 //! ## Features
 //!
@@ -13,6 +12,7 @@
 //! - Pagination for key listing
 //! - CORS support for browser clients
 //! - Audit log access
+//! - Namespaces, and webhooks with test events
 //! - The web console
 //! - Health and readiness endpoints
 //!
@@ -24,9 +24,9 @@
 //! ├─────────────────────────────────────────────────────────────────────┤
 //! │                                                                       │
 //! │  ┌──────────────┐     ┌──────────────┐     ┌──────────────┐         │
-//! │  │   Client     │────▶│  REST API    │────▶│   gRPC API   │         │
-//! │  │  (Browser,   │     │  (this crate)│     │   (HSM Core) │         │
-//! │  │   cURL, etc) │◀────│              │◀────│              │         │
+//! │  │   Client     │────▶│  REST API    │────▶│  Key manager │         │
+//! │  │  (Browser,   │     │  (this crate)│     │  Crypto      │         │
+//! │  │   cURL, etc) │◀────│              │◀────│  Audit log   │         │
 //! │  └──────────────┘     └──────────────┘     └──────────────┘         │
 //! │        │                     │                                       │
 //! │        │ JSON/HTTP           │ Axum handlers                         │
@@ -55,6 +55,16 @@
 //! | POST   | `/keys/:id/encrypt`| Not implemented (501)         | Yes           |
 //! | POST   | `/keys/:id/decrypt`| Not implemented (501)         | Yes           |
 //! | GET    | `/audit`          | Get audit log entries          | Yes (Auditor) |
+//! | GET    | `/namespaces`     | List namespaces                | Yes (Admin)   |
+//! | POST   | `/namespaces`     | Create a namespace             | Yes (Admin)   |
+//! | GET    | `/namespaces/:name` | Get a namespace              | Yes (Admin)   |
+//! | DELETE | `/namespaces/:name` | Delete a namespace           | Yes (Admin)   |
+//! | GET    | `/webhooks`       | List webhooks                  | Yes (Admin)   |
+//! | POST   | `/webhooks`       | Create a webhook               | Yes (Admin)   |
+//! | GET    | `/webhooks/:id`   | Get a webhook                  | Yes (Admin)   |
+//! | PUT    | `/webhooks/:id`   | Change a webhook               | Yes (Admin)   |
+//! | DELETE | `/webhooks/:id`   | Delete a webhook               | Yes (Admin)   |
+//! | POST   | `/webhooks/:id/test` | Send a test event           | Yes (Admin)   |
 //! | POST   | `/auth/login`     | Sign in with a certificate     | No            |
 //! | POST   | `/auth/logout`    | End the session                | Yes           |
 //! | GET    | `/auth/me`        | Who the client is              | Yes           |

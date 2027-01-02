@@ -42,24 +42,11 @@
  * const ed25519Key = await client.keys.generateEd25519();
  * const ecdsaKey = await client.keys.generateEcdsaP256();
  * const rsaKey = await client.keys.generateRsa({ size: 4096 });
- * const aesKey = await client.keys.generateAes({ size: 256 });
  *
  * // List keys with pagination
  * for await (const key of client.keys.listAll({ namespace: 'my-app' })) {
  *   console.log(key.key_id, key.algorithm);
  * }
- * ```
- *
- * @example Batch Operations
- * ```typescript
- * const messages = ['message1', 'message2', 'message3'];
- *
- * const { results } = await client.batchSign({
- *   requests: messages.map((msg) => ({
- *     key_id: key.key_id,
- *     data: msg,
- *   })),
- * });
  * ```
  *
  * @example Error Handling

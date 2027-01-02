@@ -4,16 +4,20 @@ Official client libraries for integrating with HSM in your preferred language.
 
 ## Installation
 
+The SDKs aren't in npm, PyPI or crates.io. If you find a package with the same name there, it isn't from this project. Install them from the repository:
+
 ### TypeScript / JavaScript
 
 ```bash
-npm install @hsm/client
+git clone https://github.com/stxkxs/hsm
+(cd hsm/sdks/typescript && npm ci && npm run build)
+npm install ./hsm/sdks/typescript
 ```
 
 ### Python
 
 ```bash
-pip install hsm-client
+pip install "hsm-client @ git+https://github.com/stxkxs/hsm#subdirectory=sdks/python"
 ```
 
 ### Go
@@ -26,7 +30,7 @@ go get github.com/stxkxs/hsm/sdks/go
 
 ```toml
 [dependencies]
-hsm-client = "0.1"
+hsm-client = { git = "https://github.com/stxkxs/hsm" }
 ```
 
 ## Quick Start
@@ -171,19 +175,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Features
 
-All SDKs support:
+All SDKs have:
 
 | Feature | Description |
 |---------|-------------|
-| Key Management | create, import, export, rotate, delete keys |
-| Key Lists | read keys page by page, filtered by state |
-| Signing | ed25519, ecdsa (p-256/p-384/secp256k1), rsa, bls12-381, schnorr |
-| Encryption | not available: the rest api answers `encrypt` and `decrypt` with 501 |
-| Hashing | sha-256, sha-384, sha-512, sha3 |
-| Batch Operations | sign/verify/encrypt multiple items in one request |
-| Audit Log | read entries page by page, filtered by time, user and operation |
-| Session Management | sign-in with a client certificate, renewed by itself |
-| Retry Logic | exponential backoff with jitter |
+| Keys | Generate Ed25519, ECDSA (P-256 and P-384) and RSA keys (2048, 3072 and 4096 bits), look them up and delete them |
+| Key lists | Read the keys page by page, filtered by state |
+| Signatures | Sign data, and verify signatures |
+| Audit log | Read the entries page by page, filtered by time, user and operation |
+| Sign-in | With a client certificate, renewed by itself |
+| Health | Ask whether the server works, and whether it is ready |
+| Helpers | Base64, hexadecimal, SHA-256, and the two formats of ECDSA signatures (DER and raw) |
+
+The server doesn't encrypt, and it has no AES keys and no batches. The functions for these, such as `encrypt`, always fail.
 
 ## Authentication
 
@@ -207,12 +211,12 @@ If you already have a session, for example from the development login, give the 
 All SDKs use typed errors:
 
 ```typescript
-import { HsmError, RateLimitError, KeyNotFoundError } from '@hsm/client';
+import { HsmError, NotFoundError, RateLimitError } from '@hsm/client';
 
 try {
   await client.keys.get('nonexistent');
 } catch (e) {
-  if (e instanceof KeyNotFoundError) {
+  if (e instanceof NotFoundError) {
     console.log('key does not exist');
   } else if (e instanceof RateLimitError) {
     console.log(`rate limited, retry after ${e.retryAfter}s`);
@@ -224,56 +228,17 @@ try {
 
 `keys.exists` only says no if the server answers that it doesn't know the key. If the server can't be reached, or refuses to answer, it returns an error.
 
-## gRPC Support
+## Timeouts and Retries
 
-Go and Rust SDKs also support gRPC for lower latency:
+| | Longest time for a request | Retries |
+|---|---|---|
+| TypeScript | `timeout`, in milliseconds | `retry` |
+| Python | `timeout`, in seconds | `retry`, a `RetryConfig` |
+| Go | `Timeout` | `Retry`, a `*RetryConfig` |
+| Rust | `timeout` | `retry`, a `RetryConfig` |
 
-```go
-client := hsm.NewClient(
-    hsm.WithGRPC("hsm.example.com:9090"),
-    hsm.WithTLS(tlsConfig),
-)
-```
+A request can take 30 seconds if you set nothing else.
 
-```rust
-let client = HsmClient::new_grpc("https://hsm.example.com:9090", tls_config)?;
-```
+If the server answers 429, 502, 503 or 504, the SDKs send the request again, up to three times and after a growing delay. TypeScript and Python also do this if they can't reach the server.
 
-## Connection Pooling
-
-All SDKs maintain connection pools for performance:
-
-```typescript
-const client = new HsmClient({
-  baseUrl: 'https://hsm.example.com',
-  pool: {
-    maxConnections: 100,
-    idleTimeout: 30_000,
-  },
-});
-```
-
-## Timeouts
-
-Configure request timeouts:
-
-```python
-client = HsmClient(
-    base_url="https://hsm.example.com",
-    timeout=30.0,  # seconds
-    connect_timeout=5.0,
-)
-```
-
-## Observability
-
-SDKs emit metrics and support tracing:
-
-```go
-import "go.opentelemetry.io/otel"
-
-client := hsm.NewClient(
-    hsm.WithTracer(otel.Tracer("hsm-client")),
-    hsm.WithMetrics(promRegistry),
-)
-```
+After five failures in a row, an SDK sends nothing for 30 seconds and returns an error at once. This gives the server time to recover.

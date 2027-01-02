@@ -1,5 +1,7 @@
 # Zero-Knowledge Audit Proofs
 
+> These proofs are an experiment in the library `crates/zk-proofs`. The server doesn't make or check them, and doesn't start the gRPC API below. [What is missing](zk-proofs-implementation-status.md)
+
 ## Overview
 
 The HSM implements privacy-preserving audit verification using zero-knowledge proofs (ZK-SNARKs) with Lasso lookup optimization. This allows external auditors to verify audit log integrity without seeing sensitive event details.

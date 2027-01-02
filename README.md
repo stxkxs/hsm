@@ -1,6 +1,6 @@
 # hsm
 
-[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](#license)
 [![Rust Version](https://img.shields.io/badge/rust-1.98%2B-orange.svg)](https://www.rust-lang.org)
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)]()
 
@@ -11,22 +11,24 @@ A production-grade, software-based Hardware Security Module (HSM) implemented in
 This HSM provides cryptographic key management and operations as a service, with features typically found in hardware HSMs but implemented in hardened software for Kubernetes environments. It supports multi-tenancy, provides tamper-evident audit logs, and offers comprehensive key lifecycle management.
 
 **Key Capabilities:**
-- Cryptographic operations (sign, verify, encrypt, decrypt, key generation)
+- Key generation, signatures and their verification
 - Multi-tenant namespace isolation with RBAC
 - Tamper-evident audit trail using hash chains and Merkle trees
 - mTLS client authentication
 - Web console, with the same certificates
 - Prometheus metrics and health checks
 - Encrypted key storage with atomic operations
-- Disaster recovery via Shamir's Secret Sharing
+- Master key from Shamir shares, so that no single place has all of it
+
+Other parts are libraries for programs of your own. This page says which ones the server doesn't use.
 
 ## Quick Start
 
 ### Prerequisites
 
 - Rust 1.98 or later
-- Protocol Buffers compiler (`protoc`)
-- OpenSSL development libraries
+- Protocol Buffers compiler (`protobuf-compiler`)
+- Development files of Z3 (`libz3-dev`), libclang (`libclang-dev`) and OpenSSL (`libssl-dev`)
 
 > **📚 Documentation**: After installation, run `cargo doc --workspace --no-deps --open` to view comprehensive API documentation with examples.
 
@@ -69,33 +71,23 @@ HSM_ALLOW_INSECURE_TRANSPORT=true cargo run --bin hsm-server
 
 ### Basic Usage
 
-> The default `hsm-server` binary exposes the **REST API** on port 8443 and
-> Prometheus **metrics** on 9090. The gRPC interface shown below is implemented
-> in the `hsm-grpc-api` crate (proto package `hsm.v1`, service `HSM`) and is not
-> started by the default binary.
+These commands use the server for local development, as started above. In production, clients sign in with a certificate instead ([docs/authentication.md](docs/authentication.md)).
 
 ```bash
-# Generate a signing key (gRPC)
-grpcurl -plaintext -d '{
-  "namespace": "default",
-  "key_id": "signing-key-1",
-  "algorithm": "Ed25519"
-}' localhost:50051 hsm.v1.HSM/GenerateKey
+# Sign in. Only debug builds of the server have this login
+TOKEN=$(curl -s http://localhost:8443/auth/dev-login -H 'Content-Type: application/json' \
+  -d '{"username": "admin", "password": "dev"}' | jq -r .token)
+hsm() { curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' "$@"; }
 
-# Sign data
-grpcurl -plaintext -d '{
-  "namespace": "default",
-  "key_id": "signing-key-1",
-  "data": "SGVsbG8gV29ybGQ="
-}' localhost:50051 hsm.v1.HSM/Sign
+# Generate a signing key
+KEY=$(hsm http://localhost:8443/keys -d '{"algorithm": "ED25519", "purpose": "SIGN"}' | jq -r .key_id)
 
-# Verify signature
-grpcurl -plaintext -d '{
-  "namespace": "default",
-  "key_id": "signing-key-1",
-  "data": "SGVsbG8gV29ybGQ=",
-  "signature": "<base64-signature>"
-}' localhost:50051 hsm.v1.HSM/Verify
+# Sign data, which is in base64
+SIGNATURE=$(hsm "http://localhost:8443/keys/$KEY/sign" -d '{"data": "SGVsbG8gV29ybGQ="}' | jq -r .signature)
+
+# Verify the signature
+hsm "http://localhost:8443/keys/$KEY/verify" \
+  -d "{\"data\": \"SGVsbG8gV29ybGQ=\", \"signature\": \"$SIGNATURE\"}"
 ```
 
 ### Web Console
@@ -116,24 +108,22 @@ Open `http://localhost:3000` and sign in as `admin` with the password `dev`. Onl
 
 ### Cryptographic Operations
 
-**Asymmetric Algorithms:**
-- **RSA**: 2048, 3072, 4096-bit keys (PKCS#1, PSS padding)
-- **ECDSA**: P-256, P-384, P-521 curves
-- **Ed25519**: EdDSA signatures (high performance)
+The server creates keys of these types, signs with them, and verifies the signatures:
 
-**Symmetric Encryption:**
-- **AES-GCM**: 128, 192, 256-bit keys
-- **AES-CBC**: PKCS#7 padding
+- **Ed25519**
+- **ECDSA**: P-256 and P-384
+- **RSA**: 2048, 3072 and 4096 bits, with PKCS#1 v1.5 padding
 
-**Key Derivation:**
-- **PBKDF2**: Password-based key derivation
-- **HKDF**: HMAC-based key derivation
-- **Argon2**: Memory-hard password hashing
+The library `crates/crypto-engine` has more, which the server doesn't offer:
 
-**Hashing:**
-- SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-512
+- **Signatures**: RSA-PSS, ECDSA and Schnorr with secp256k1, BLS12-381
+- **Encryption**: AES-GCM and AES-CBC with 128 and 256 bits
+- **Key derivation**: HKDF, PBKDF2, Argon2
+- **Hashing**: SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-512
 
 ### Blockchain & Web3
+
+In the libraries `crates/blockchain` and `crates/validator`. The server doesn't offer this.
 
 **HD Key Derivation:**
 - **BIP-32**: Hierarchical deterministic key derivation
@@ -162,6 +152,8 @@ Open `http://localhost:3000` and sign in as `admin` with the password `dev`. Onl
 
 ### Transaction Policies
 
+In the library `crates/wasm-policy`. The server doesn't use it.
+
 **WASM Policy Engine:**
 - Write custom policies in Rust, AssemblyScript, or any WASM language
 - Fuel-based execution limits (gas metering)
@@ -184,7 +176,7 @@ Open `http://localhost:3000` and sign in as `admin` with the password `dev`. Onl
 - **Client List**: A file gives each client its namespace and roles, by the name in its certificate. [docs/authentication.md](docs/authentication.md) describes it
 - **OIDC/OAuth2**: Integration with identity providers (Okta, Auth0, Azure AD, Google), in the `hsm-auth` library only
 - **Session Management**: Time-limited sessions with automatic expiration, which only work with the client's certificate
-- **Rate Limiting**: Configurable per-client and per-namespace rate limits
+- **Rate Limiting**: 100 requests per second for each client, 1,000 for each namespace and 10,000 in total
 
 #### Authorization
 - **RBAC (Role-Based Access Control)**: Fine-grained permissions system
@@ -192,7 +184,7 @@ Open `http://localhost:3000` and sign in as `admin` with the password `dev`. Onl
   - `operator`: Create, rotate and use keys
   - `user`: Use keys
   - `auditor`: Read-only access to the audit log and the metadata of keys
-- **ACLs (Access Control Lists)**: Per-key access restrictions
+- **ACLs (Access Control Lists)**: The library `hsm-auth` has restrictions for single keys. The REST API can't set them
 - **Namespace Isolation**: Complete logical separation between tenants
 
 #### Audit Trail
@@ -208,17 +200,16 @@ Open `http://localhost:3000` and sign in as `admin` with the password `dev`. Onl
 ### Storage & Durability
 
 #### Encrypted Storage
-- **Encryption-at-Rest**: AES-256-GCM for all key material
-- **Key Encryption Key (KEK)**: Derived from master password using Argon2
+- **Encryption-at-Rest**: AES-256-GCM with the master key for all key material
+- **Master Key**: 256 bits from Shamir shares, a file or the environment. The server doesn't store it
 - **Atomic Writes**: Write-ahead logging ensures consistency
 - **Journaling**: Crash recovery via journal replay
 
 #### Backup & Recovery
-- **Full Backup**: Export all keys and configuration
-- **Incremental Backup**: Export only changed keys since last backup
-- **Shamir's Secret Sharing**: Split KEK into N shares, require M to recover
-- **Encrypted Export**: Backups are encrypted with separate passphrase
-- **Integrity Verification**: SHA-256 checksums for all backup artifacts
+The server makes no backups. Back up its volume, for example with snapshots. The keys on it are encrypted, so keep the master key in another place.
+
+- **Shamir's Secret Sharing**: The master key can be split into N shares, of which the server needs M to start
+- **Encrypted Export**: The library `crates/backup` has full and incremental backups, encrypted with a password
 
 ### Monitoring & Observability
 
@@ -239,35 +230,31 @@ hsm_active_sessions
 The server counts every request to the REST API. [crates/metrics](crates/metrics/README.md) explains the metrics, and has alerts and a Grafana dashboard for them.
 
 #### Health Checks
-- **Liveness**: `/health/live` - Server is running
-- **Readiness**: `/health/ready` - Ready to accept requests
-- **Startup**: `/health/startup` - Initialization complete
+- **Liveness**: `/live` on port 9090 answers as long as the server is running
+- **Readiness**: `/health` on port 9090 says whether the server works, and shows its version and the number of sessions
+- **For clients**: port 8443 has `/health` and `/ready`. They need a client certificate, like every request to this port
 
 ## Architecture
 
-The HSM is built as a modular monolith with 24 independent crates organized into functional groups:
+The HSM has 24 crates. One of them is the server, `hsm-server`. It uses `rest-api`, `auth`, `key-manager`, `crypto-engine`, `storage`, `audit`, `metrics`, `webhooks`, `time` and, for the master key, `backup`. The others are libraries for programs of your own:
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        API Layer                                 │
-│         gRPC API (50051)  │  REST API  │  KMIP Server           │
-├─────────────────────────────────────────────────────────────────┤
-│                     Security & Auth                              │
-│     Auth/RBAC/OIDC  │  WASM Policy Engine  │  Webhooks          │
-├─────────────────────────────────────────────────────────────────┤
-│                    Core Services                                 │
-│  Key Manager │ Crypto Engine │ Audit │ Metrics │ Secrets        │
-├─────────────────────────────────────────────────────────────────┤
-│                   Blockchain & Web3                              │
-│   HD Keys (BIP-32/39/44) │ EIP-191/712 │ Validator/Anti-Slash   │
-│   Bitcoin │ Solana │ StarkNet                                    │
-├─────────────────────────────────────────────────────────────────┤
-│                  Storage & Recovery                              │
-│     Storage  │  Backup/Shamir  │  Config  │  Hardware Backend   │
-├─────────────────────────────────────────────────────────────────┤
-│                 Advanced Cryptography                            │
-│         ZK Proofs  │  Verification  │  PKCS#11 Bridge           │
-└─────────────────────────────────────────────────────────────────┘
+┌───────────────────────────── hsm-server ─────────────────────────────┐
+│  REST API and web console (8443)    │    Metrics and health (9090)   │
+├──────────────────────────────────────────────────────────────────────┤
+│  Client certificates  │  Sessions  │  Roles  │  Rate limits          │
+├──────────────────────────────────────────────────────────────────────┤
+│  Key manager  │  Crypto engine  │  Audit log  │  Webhooks            │
+├──────────────────────────────────────────────────────────────────────┤
+│  Encrypted storage  │  Master key from Shamir shares                 │
+└──────────────────────────────────────────────────────────────────────┘
+┌──────────────── Libraries that the server doesn't use ───────────────┐
+│  APIs           gRPC, KMIP, PKCS#11                                  │
+│  Access         OpenID Connect, one-time passwords, WASM policies    │
+│  Blockchains    HD keys, signing for many chains, validators         │
+│  Keys           Encrypted backups, sealing with AWS KMS              │
+│  Experiments    Zero-knowledge proofs, Z3 solver, parts of a cluster │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Module Responsibilities
@@ -275,7 +262,7 @@ The HSM is built as a modular monolith with 24 independent crates organized into
 **Core HSM:**
 | Module | Purpose | Key Types |
 |--------|---------|-----------|
-| **crypto-engine** | Cryptographic primitives | `Ed25519Signer`, `RsaSigner`, `AesGcm` |
+| **crypto-engine** | Cryptographic primitives | `Ed25519Engine`, `RsaEngine`, `AesGcmEngine` |
 | **key-manager** | Key lifecycle & policies | `KeyStore`, `RotationPolicy` |
 | **auth** | Authentication, RBAC, OIDC | `MtlsAuthenticator`, `RbacPolicy`, `OidcProvider` |
 | **audit** | Tamper-evident logging | `AuditLogger`, `TamperDetector` |
@@ -288,28 +275,28 @@ The HSM is built as a modular monolith with 24 independent crates organized into
 **Blockchain & Web3:**
 | Module | Purpose | Key Types |
 |--------|---------|-----------|
-| **blockchain** | HD keys, chain signing | `HdWallet`, `Eip191Signer`, `Eip712TypedData`, `StarknetKey` |
-| **validator** | Anti-slashing protection | `SlashingDb`, `EthereumValidator`, `BabylonEots` |
+| **blockchain** | HD keys, chain signing | `ExtendedPrivateKey`, `Eip191Message`, `Eip712TypedData`, `StarkPrivateKey` |
+| **validator** | Anti-slashing protection | `SlashingProtectionDb`, `EthereumValidator`, `BabylonValidator` |
 
 **Policy & Events:**
 | Module | Purpose | Key Types |
 |--------|---------|-----------|
 | **wasm-policy** | Custom WASM policies | `PolicyEngine`, `PolicyContext`, `PolicyDecision` |
-| **webhooks** | Event delivery | `WebhookDispatcher`, `WebhookRegistry` |
+| **webhooks** | Signed requests to your own addresses. The server sends only test events | `WebhookDispatcher`, `WebhookRegistry` |
 
 **APIs & Protocols:**
 | Module | Purpose | Key Types |
 |--------|---------|-----------|
-| **grpc-api** | gRPC server | `HsmServiceImpl` |
-| **rest-api** | REST server | `RestService` |
-| **kmip-server** | KMIP protocol | `KmipServer` |
-| **pkcs11-bridge** | PKCS#11 interface | `Pkcs11Provider` |
+| **grpc-api** | gRPC server (library only) | `GrpcServer` |
+| **rest-api** | REST server | `RestApiServer` |
+| **kmip-server** | KMIP protocol (library only) | `KmipServer` |
+| **pkcs11-bridge** | PKCS#11 interface with keys of its own (library only) | `Pkcs11Config`, `Session` |
 
 **Advanced:**
 | Module | Purpose | Key Types |
 |--------|---------|-----------|
 | **verification** | Z3 solver experiments, not used by the HSM | `BoundedChecker` |
-| **zk-proofs** | Zero-knowledge proofs | `ZkProver`, `ZkVerifier` |
+| **zk-proofs** | Zero-knowledge proofs | `EventProofSystem`, `MerkleProofSystem` |
 | **hardware-backend** | Seals keys with AWS KMS (library only) | `HardwareBackend` |
 | **secrets** | Secret management | `SecretStore` |
 
@@ -349,82 +336,22 @@ Comprehensive API documentation is available as Rust documentation (rustdoc):
 cargo doc --workspace --no-deps --open
 
 # Or view specific crate documentation
-cargo doc -p crypto-engine --no-deps --open
-cargo doc -p audit --no-deps --open
-cargo doc -p key-manager --no-deps --open
+cargo doc -p hsm-crypto-engine --no-deps --open
+cargo doc -p hsm-audit --no-deps --open
+cargo doc -p hsm-key-manager --no-deps --open
 ```
 
-**What's Documented:**
-- All public APIs with examples and error handling
-- Module-level architecture overviews
-- Security considerations for cryptographic functions
-- Performance characteristics and complexity analysis
-- Algorithm explanations (Merkle trees, hash chains, Shamir's Secret Sharing)
+The pages are in `target/doc`.
 
-**Direct Links** (after building):
-- [crypto-engine](target/doc/crypto_engine/index.html) - Cryptographic primitives
-- [audit](target/doc/audit/index.html) - Tamper-evident logging
-- [key-manager](target/doc/key_manager/index.html) - Key lifecycle management
-- [auth](target/doc/auth/index.html) - Authentication & authorization
-- [grpc-api](target/doc/grpc_api/index.html) - gRPC service implementation
-- [storage](target/doc/storage/index.html) - Encrypted persistence
-- [backup](target/doc/backup/index.html) - Backup & recovery
-- [config](target/doc/hsm_config/index.html) - Configuration management
-- [metrics](target/doc/metrics/index.html) - Prometheus metrics
+### REST API
 
-### gRPC Service Definition
+The documentation of [`crates/rest-api`](crates/rest-api/src/lib.rs) lists all addresses, with what the server promises when it changes a key.
 
-See `crates/grpc-api/proto/hsm.proto` for the complete API specification.
+There are SDKs for TypeScript, Python, Go and Rust: [docs/sdks.md](docs/sdks.md).
 
-**Core Operations:**
-- `GenerateKey(GenerateKeyRequest) -> GenerateKeyResponse`
-- `ImportKey(ImportKeyRequest) -> ImportKeyResponse`
-- `DeleteKey(DeleteKeyRequest) -> DeleteKeyResponse`
-- `ListKeys(ListKeysRequest) -> ListKeysResponse`
-- `RotateKey(RotateKeyRequest) -> RotateKeyResponse`
+### gRPC API
 
-**Cryptographic Operations:**
-- `Sign(SignRequest) -> SignResponse`
-- `Verify(VerifyRequest) -> VerifyResponse`
-- `Encrypt(EncryptRequest) -> EncryptResponse`
-- `Decrypt(DecryptRequest) -> DecryptResponse`
-- `Hash(HashRequest) -> HashResponse`
-
-**Administrative:**
-- `CreateNamespace(CreateNamespaceRequest) -> CreateNamespaceResponse`
-- `GetAuditLog(GetAuditLogRequest) -> GetAuditLogResponse`
-- `CreateBackup(CreateBackupRequest) -> CreateBackupResponse`
-- `RestoreBackup(RestoreBackupRequest) -> RestoreBackupResponse`
-
-### Client Libraries
-
-```rust
-// Rust client example
-use tonic::transport::Channel;
-use hsm_proto::hsm_service_client::HsmServiceClient;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let channel = Channel::from_static("https://hsm.example.com:50051")
-        .tls_config(tls_config)?
-        .connect()
-        .await?;
-
-    let mut client = HsmServiceClient::new(channel);
-
-    let request = tonic::Request::new(GenerateKeyRequest {
-        namespace: "production".to_string(),
-        key_id: "api-signing-key".to_string(),
-        algorithm: Algorithm::Ed25519 as i32,
-        ..Default::default()
-    });
-
-    let response = client.generate_key(request).await?;
-    println!("Generated key: {:?}", response.get_ref());
-
-    Ok(())
-}
-```
+The library `crates/grpc-api` has a gRPC service with its own functions, which [`hsm.proto`](crates/grpc-api/proto/hsm.proto) defines. The server doesn't start it.
 
 ## Deployment
 
@@ -489,9 +416,10 @@ cargo bench --workspace
 
 ### Optimization Tips
 
-1. **Batch Operations**: Use batch APIs for multiple operations
-2. **Session Reuse**: Keep sessions alive to avoid re-authentication
-3. **Connection Pooling**: Maintain persistent gRPC connections
+1. **Session Reuse**: Keep a session instead of signing in for each request
+2. **Connection Reuse**: Keep connections open, because a TLS handshake takes longer than a signature
+
+The [SDKs](docs/sdks.md) do both by themselves.
 
 ## Development
 
@@ -530,7 +458,9 @@ hsm/
 ├── .claude/                # Claude Code configuration
 │   ├── skills/             # Custom development skills
 │   └── settings.json       # Hooks and preferences
-└── config/                 # Example configurations
+├── deploy/kubernetes/      # Kubernetes files
+├── sdks/                   # Client libraries
+└── ui/                     # Web console
 ```
 
 ### Running Tests
@@ -540,7 +470,7 @@ hsm/
 cargo test --workspace
 
 # Specific module
-cargo test -p crypto-engine
+cargo test -p hsm-crypto-engine
 
 # Integration tests
 cargo test --test integration_tests
@@ -575,7 +505,7 @@ open target/llvm-cov/html/index.html
 # Check for outdated dependencies
 cargo outdated
 
-# Fuzzing (crypto-engine only)
+# Fuzzing (crypto-engine and auth)
 cd crates/crypto-engine
 cargo fuzz run fuzz_ed25519_sign
 ```
@@ -632,13 +562,12 @@ reported as warnings.
 
 ### Best Practices
 
-1. **Key Rotation**: Rotate KEK and data keys regularly
-2. **Access Control**: Use least-privilege RBAC policies
+1. **Key Rotation**: Rotate the keys regularly. The master key of a store can't be changed
+2. **Access Control**: Give each client only the role that it needs
 3. **Audit Review**: Monitor audit logs for suspicious activity
 4. **Backup Security**: Store backups in separate, secure location
-5. **TLS Configuration**: Use strong cipher suites and TLS 1.3+
-6. **Rate Limiting**: Configure appropriate rate limits per namespace
-7. **Monitoring**: Set up alerts for metric anomalies
+5. **Certificates**: Use an authority that issues certificates only for clients of the HSM
+6. **Monitoring**: Set up the [alerts](crates/metrics/README.md#alerts)
 
 ### Compliance
 

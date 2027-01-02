@@ -339,7 +339,11 @@ export class HsmClient implements KeyManagerClient {
   // Batch Operations
   // ===========================================================================
 
-  /** Sign multiple messages in batch */
+  /**
+   * Sign multiple messages in batch
+   *
+   * The REST API does not implement this: the call always rejects.
+   */
   async batchSign(request: BatchSignRequest): Promise<BatchSignResponse> {
     const requests = request.requests.map((r) => ({
       key_id: r.key_id,
@@ -349,7 +353,11 @@ export class HsmClient implements KeyManagerClient {
     return this.post('/keys/batch/sign', { requests });
   }
 
-  /** Verify multiple signatures in batch */
+  /**
+   * Verify multiple signatures in batch
+   *
+   * The REST API does not implement this: the call always rejects.
+   */
   async batchVerify(request: BatchVerifyRequest): Promise<BatchVerifyResponse> {
     const requests = request.requests.map((r) => ({
       key_id: r.key_id,
@@ -359,7 +367,11 @@ export class HsmClient implements KeyManagerClient {
     return this.post('/keys/batch/verify', { requests });
   }
 
-  /** Encrypt multiple messages in batch */
+  /**
+   * Encrypt multiple messages in batch
+   *
+   * The REST API does not implement this: the call always rejects.
+   */
   async batchEncrypt(request: BatchEncryptRequest): Promise<BatchEncryptResponse> {
     const requests = request.requests.map((r) => ({
       key_id: r.key_id,
@@ -369,7 +381,11 @@ export class HsmClient implements KeyManagerClient {
     return this.post('/keys/batch/encrypt', { requests });
   }
 
-  /** Decrypt multiple messages in batch */
+  /**
+   * Decrypt multiple messages in batch
+   *
+   * The REST API does not implement this: the call always rejects.
+   */
   async batchDecrypt(request: BatchDecryptRequest): Promise<BatchDecryptResponse> {
     return this.post('/keys/batch/decrypt', request);
   }

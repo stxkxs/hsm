@@ -731,8 +731,8 @@ async fn test_verify_with_wrong_data_returns_false() {
 
 #[tokio::test]
 async fn test_encrypt_returns_not_implemented() {
-    // The encrypt endpoint returns 501 Not Implemented because encryption
-    // is not yet available via REST API.
+    // The encrypt endpoint returns 501 Not Implemented because the server
+    // does not encrypt data.
     let state = test_app_state();
     let token = create_test_session(&state, "operator", vec![Role::Operator]);
 
@@ -812,8 +812,8 @@ async fn test_encrypt_without_permission_returns_403() {
 
 #[tokio::test]
 async fn test_decrypt_returns_bad_request() {
-    // The decrypt endpoint returns 501 Not Implemented because decryption
-    // is not yet available via REST API.
+    // The decrypt endpoint returns 501 Not Implemented because the server
+    // does not decrypt data.
     let state = test_app_state();
     let token = create_test_session(&state, "operator", vec![Role::Operator]);
 
