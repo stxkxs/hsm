@@ -86,7 +86,7 @@ pub struct OidcProviderConfig {
     pub required_claims: Vec<String>,
     /// Namespace claim (claim containing HSM namespace)
     pub namespace_claim: Option<String>,
-    /// Roles claim (claim containing HSM roles)
+    /// Roles claim (claim whose values are mapped to HSM roles), or `groups` if not set
     pub roles_claim: Option<String>,
     /// Whether to validate token expiration
     #[serde(default = "default_true")]

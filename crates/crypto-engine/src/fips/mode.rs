@@ -6,10 +6,9 @@
 use super::algorithms::{Algorithm, ApprovedAlgorithms};
 use super::integrity::IntegrityChecker;
 use super::rng::FipsDrbg;
-use super::self_test::{SelfTestRunner, SelfTestStatus};
+use super::self_test::{SelfTestResult, SelfTestRunner, SelfTestStatus};
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use thiserror::Error;
 
 /// FIPS mode errors
@@ -79,7 +78,7 @@ pub enum FipsStatus {
     Operational,
     /// Self-test failed
     SelfTestFailed,
-    /// Error state
+    /// Error state, in which [`FipsMode`] allows nothing
     Error,
     /// Degraded (some algorithms unavailable)
     Degraded,
@@ -100,7 +99,7 @@ pub struct FipsMode {
     /// Approved algorithms
     approved: ApprovedAlgorithms,
     /// FIPS DRBG instance
-    drbg: Option<Arc<RwLock<FipsDrbg>>>,
+    drbg: Option<RwLock<FipsDrbg>>,
 }
 
 impl FipsMode {
@@ -159,7 +158,7 @@ impl FipsMode {
         // 3. Initialize DRBG
         tracing::info!("Initializing FIPS DRBG...");
         let drbg = FipsDrbg::new().map_err(FipsError::RngHealthFailed)?;
-        fips.drbg = Some(Arc::new(RwLock::new(drbg)));
+        fips.drbg = Some(RwLock::new(drbg));
 
         // All checks passed
         fips.enabled.store(true, Ordering::SeqCst);
@@ -169,9 +168,20 @@ impl FipsMode {
         Ok(fips)
     }
 
-    /// Check if FIPS mode is enabled
+    /// Check if FIPS mode is enabled. It stays enabled in the error state.
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::SeqCst)
+    }
+
+    /// Whether only approved algorithms are allowed. It returns an error in the error state,
+    /// because then nothing is allowed.
+    fn is_restricted(&self) -> Result<bool, FipsError> {
+        match self.status() {
+            FipsStatus::Error => Err(FipsError::ErrorState(
+                self.error_message().unwrap_or_default(),
+            )),
+            _ => Ok(self.is_enabled()),
+        }
     }
 
     /// Get current status
@@ -184,22 +194,23 @@ impl FipsMode {
         self.self_test_passed.load(Ordering::SeqCst)
     }
 
-    /// Check if an algorithm is approved
+    /// Check if an algorithm is approved. None is in the error state.
     pub fn is_approved(&self, algorithm: Algorithm) -> bool {
-        self.approved.is_approved(algorithm)
+        self.is_restricted().is_ok() && self.approved.is_approved(algorithm)
     }
 
-    /// Check if algorithm can be used
+    /// Check if algorithm can be used. None can in the error state.
     pub fn can_use(&self, algorithm: Algorithm, for_verification: bool) -> bool {
-        if !self.is_enabled() {
-            return true; // All algorithms allowed when FIPS mode disabled
+        match self.is_restricted() {
+            Ok(true) => self.approved.can_use(algorithm, for_verification),
+            Ok(false) => true, // All algorithms allowed when FIPS mode disabled
+            Err(_) => false,
         }
-        self.approved.can_use(algorithm, for_verification)
     }
 
     /// Require that an algorithm is approved, returning error if not
     pub fn require_approved(&self, algorithm: Algorithm) -> Result<(), FipsError> {
-        if !self.is_enabled() {
+        if !self.is_restricted()? {
             return Ok(());
         }
 
@@ -221,7 +232,7 @@ impl FipsMode {
         algorithm: Algorithm,
         for_verification: bool,
     ) -> Result<(), FipsError> {
-        if !self.is_enabled() {
+        if !self.is_restricted()? {
             return Ok(());
         }
 
@@ -241,7 +252,7 @@ impl FipsMode {
 
     /// Validate key length for an algorithm
     pub fn validate_key_length(&self, algorithm: Algorithm, bits: usize) -> Result<(), FipsError> {
-        if !self.is_enabled() {
+        if !self.is_restricted()? {
             return Ok(());
         }
 
@@ -276,23 +287,21 @@ impl FipsMode {
         Ok(())
     }
 
-    /// Get the FIPS DRBG for random number generation
-    pub fn drbg(&self) -> Option<Arc<RwLock<FipsDrbg>>> {
-        self.drbg.clone()
-    }
-
     /// Generate random bytes using FIPS DRBG
     pub fn generate_random(&self, output: &mut [u8]) -> Result<(), FipsError> {
+        self.is_restricted()?;
         let drbg = self.drbg.as_ref().ok_or(FipsError::NotInitialized)?;
         let mut drbg = drbg.write();
         drbg.generate(output).map_err(FipsError::RngHealthFailed)
     }
 
     /// Enter error state
+    ///
+    /// From now on, every check returns an error, and there are no random numbers. Only a new
+    /// [`FipsMode`] works again.
     pub fn enter_error_state(&self, message: &str) {
-        self.enabled.store(false, Ordering::SeqCst);
-        *self.status.write() = FipsStatus::Error;
         *self.error_message.write() = Some(message.to_string());
+        *self.status.write() = FipsStatus::Error;
         tracing::error!("FIPS module entered error state: {}", message);
     }
 
@@ -302,18 +311,25 @@ impl FipsMode {
     }
 
     /// Run conditional self-test (on-demand)
+    ///
+    /// If a test fails, the module enters the error state.
     pub fn run_conditional_test(&self) -> Result<(), FipsError> {
-        let test_runner = SelfTestRunner::new();
-        let result = test_runner.run_all_tests()?;
+        self.is_restricted()?;
+        self.conclude_conditional_test(SelfTestRunner::new().run_all_tests())
+    }
 
-        if result.status != SelfTestStatus::Passed {
-            self.enter_error_state("Conditional self-test failed");
-            return Err(FipsError::SelfTestFailed(
-                "Conditional test failed".to_string(),
-            ));
+    fn conclude_conditional_test(
+        &self,
+        result: Result<SelfTestResult, FipsError>,
+    ) -> Result<(), FipsError> {
+        if matches!(&result, Ok(tests) if tests.status == SelfTestStatus::Passed) {
+            return Ok(());
         }
-
-        Ok(())
+        self.self_test_passed.store(false, Ordering::SeqCst);
+        self.enter_error_state("Conditional self-test failed");
+        Err(FipsError::SelfTestFailed(
+            "Conditional test failed".to_string(),
+        ))
     }
 
     // ============ Threshold Cryptography FIPS Enforcement ============
@@ -331,7 +347,7 @@ impl FipsMode {
     /// Under evaluation:
     /// - ThresholdBls12381 (BLS is under NIST evaluation)
     pub fn require_approved_threshold(&self, scheme: ThresholdScheme) -> Result<(), FipsError> {
-        if !self.is_enabled() {
+        if !self.is_restricted()? {
             return Ok(());
         }
 
@@ -366,7 +382,7 @@ impl FipsMode {
     /// - Total participants must be >= threshold
     /// - For Byzantine fault tolerance, threshold should be <= (total/2) + 1
     pub fn validate_threshold_config(&self, config: &ThresholdConfig) -> Result<(), FipsError> {
-        if !self.is_enabled() {
+        if !self.is_restricted()? {
             return Ok(());
         }
 
@@ -544,6 +560,101 @@ mod tests {
 
         // All key lengths valid when FIPS disabled
         assert!(fips.validate_key_length(Algorithm::Aes256, 128).is_ok());
+    }
+
+    /// Everything that `fips` allows
+    fn allowed(fips: &FipsMode) -> Vec<String> {
+        let mut allowed = Vec::new();
+        let mut add = |what: String, is_allowed: bool| {
+            if is_allowed {
+                allowed.push(what);
+            }
+        };
+        for algorithm in [
+            Algorithm::Aes256,
+            Algorithm::EcdsaP256,
+            Algorithm::Sha1,
+            Algorithm::ChaCha20,
+            Algorithm::Secp256k1,
+        ] {
+            add(format!("{algorithm:?}"), fips.is_approved(algorithm));
+            for for_verification in [false, true] {
+                add(
+                    format!("{algorithm:?}, {for_verification}"),
+                    fips.can_use(algorithm, for_verification)
+                        || fips
+                            .require_for_operation(algorithm, for_verification)
+                            .is_ok(),
+                );
+            }
+            add(
+                format!("require {algorithm:?}"),
+                fips.require_approved(algorithm).is_ok(),
+            );
+            add(
+                format!("256 bits of {algorithm:?}"),
+                fips.validate_key_length(algorithm, 256).is_ok(),
+            );
+        }
+        let config = ThresholdConfig::new(2, 3).unwrap();
+        add(
+            "2 of 3".to_string(),
+            fips.validate_threshold_config(&config).is_ok(),
+        );
+        for scheme in [
+            ThresholdScheme::FrostEd25519,
+            ThresholdScheme::ThresholdEcdsaSecp256k1,
+        ] {
+            add(
+                format!("{scheme:?}"),
+                fips.require_approved_threshold(scheme).is_ok()
+                    || fips.check_threshold_operation(scheme, &config).is_ok(),
+            );
+        }
+        let mut random = [0u8; 32];
+        add(
+            "random numbers".to_string(),
+            fips.generate_random(&mut random).is_ok() || random != [0u8; 32],
+        );
+        allowed
+    }
+
+    #[test]
+    fn the_error_state_allows_nothing() {
+        let fips = FipsMode::initialize().unwrap();
+        assert!(allowed(&fips).contains(&"Aes256".to_string()));
+        assert!(!allowed(&fips).contains(&"ChaCha20, false".to_string()));
+
+        fips.enter_error_state("a self-test failed");
+        assert_eq!(allowed(&fips), Vec::<String>::new());
+        assert!(fips.is_enabled(), "the rules still apply");
+        assert_eq!(fips.status(), FipsStatus::Error);
+        assert_eq!(
+            fips.require_approved(Algorithm::Aes256),
+            Err(FipsError::ErrorState("a self-test failed".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_failed_self_test_leads_to_the_error_state() {
+        let failed = SelfTestResult {
+            status: SelfTestStatus::Failed,
+            tests: Vec::new(),
+            failed_tests: Vec::new(),
+            total_duration_us: 0,
+        };
+        for result in [Ok(failed), Err(FipsError::NotInitialized)] {
+            let fips = FipsMode::initialize().unwrap();
+            fips.run_conditional_test().unwrap();
+            assert_eq!(fips.status(), FipsStatus::Operational);
+
+            let error = fips.conclude_conditional_test(result).unwrap_err();
+            assert!(matches!(error, FipsError::SelfTestFailed(_)), "{error}");
+            assert!(!fips.self_test_passed());
+            assert_eq!(allowed(&fips), Vec::<String>::new());
+            let error = fips.run_conditional_test().unwrap_err();
+            assert!(matches!(error, FipsError::ErrorState(_)), "{error}");
+        }
     }
 
     // ============ Threshold FIPS Tests ============

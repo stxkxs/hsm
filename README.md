@@ -311,7 +311,7 @@ The HSM is built as a modular monolith with 24 independent crates organized into
 |--------|---------|-----------|
 | **verification** | Z3 solver experiments, not used by the HSM | `BoundedChecker` |
 | **zk-proofs** | Zero-knowledge proofs | `ZkProver`, `ZkVerifier` |
-| **hardware-backend** | Hardware HSM support | `HardwareProvider` |
+| **hardware-backend** | Seals keys with AWS KMS (library only) | `HardwareBackend` |
 | **secrets** | Secret management | `SecretStore` |
 
 ## Configuration
@@ -518,7 +518,7 @@ hsm/
 │   ├── webhooks/           # Event delivery system
 │   ├── verification/       # Z3 solver experiments, not used by the HSM
 │   ├── zk-proofs/          # Zero-knowledge proofs
-│   ├── hardware-backend/   # Hardware HSM support
+│   ├── hardware-backend/   # Seals keys with AWS KMS (library only)
 │   ├── pkcs11-bridge/      # PKCS#11 interface
 │   ├── secrets/            # Secret management
 │   ├── kmip-server/        # KMIP protocol support

@@ -26,7 +26,6 @@ async-trait = "0.1"
 
 # Cryptography
 aes-gcm = "0.10"
-sha2 = "0.10"
 ring = "0.17"
 rand = "0.8"
 
@@ -36,39 +35,24 @@ tracing = "0.1"
 # Time
 hsm-time = { path = "../time" }
 
-# Concurrency
-parking_lot = "0.13"
-
 # AWS Nitro Enclaves backend
 aws-config = { version = "1.10", optional = true }
 aws-sdk-kms = { version = "1.114", optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-nitro-enclaves-cose = { version = "0.6", optional = true }
-
-# Intel SGX backend
-sgx_types = { version = "1.1", optional = true }
-sgx_urts = { version = "1.1", optional = true }
-sgx_tcrypto = { version = "1.1", optional = true }
-
-# AMD SEV backend
-sev = { version = "7.1", optional = true }
 
 # Base64 encoding for attestation reports
 base64 = "0.23"
 
-# HTTP client for attestation verification
-reqwest = { version = "0.12", features = ["json"], optional = true }
-
 [dev-dependencies]
 criterion = { version = "0.8", features = ["async_tokio", "html_reports"] }
 tokio-test = "0.4"
-proptest = "1.11"
 tempfile = "3.27"
 
 [features]
 default = []
-aws-nitro = ["aws-config", "aws-sdk-kms", "aws-nitro-enclaves-cose", "reqwest"]
-intel-sgx = ["sgx_types", "sgx_urts", "sgx_tcrypto"]
-amd-sev = ["sev", "reqwest"]
+aws-nitro = ["aws-config", "aws-sdk-kms"]
+# These two have no implementation: their backends can't be created
+intel-sgx = []
+amd-sev = []
 all-backends = ["aws-nitro", "intel-sgx", "amd-sev"]
 
 [[bench]]

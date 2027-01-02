@@ -5,8 +5,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// A key that has been sealed (encrypted) by a hardware backend
 ///
-/// Sealed keys are cryptographically bound to the TEE and can only be unsealed
-/// within the same TEE environment.
+/// The backend says who can unseal it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SealedKey {
     /// The sealed (encrypted) key material

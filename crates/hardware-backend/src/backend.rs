@@ -2,7 +2,10 @@
 //!
 //! This module defines the core `HardwareBackend` trait that all TEE implementations must provide.
 
-use crate::{error::HardwareResult, AttestationReport, PlaintextKey, SealedKey, TeeMeasurements};
+use crate::{
+    error::{HardwareError, HardwareResult},
+    AttestationReport, PlaintextKey, SealedKey, TeeMeasurements,
+};
 use async_trait::async_trait;
 
 /// Core hardware backend trait for TEE operations
@@ -10,22 +13,16 @@ use async_trait::async_trait;
 /// This trait provides a uniform interface for key sealing, unsealing, attestation,
 /// and remote signing across different TEE platforms (AWS Nitro, Intel SGX, AMD SEV).
 ///
-/// # Security Properties
+/// # What is implemented
 ///
-/// Implementations must guarantee:
+/// Only sealing and unsealing with AWS KMS, in the backend for AWS Nitro. Everything else returns
+/// [`HardwareError::NotImplemented`]. An implementation must never return an invented result,
+/// because the caller relies on it:
 ///
-/// 1. **Binding**: Sealed keys can only be unsealed within the same TEE with the same measurements
-/// 2. **Confidentiality**: Key material never leaves the TEE in plaintext
-/// 3. **Integrity**: Attestation reports are cryptographically signed and verifiable
-/// 4. **Freshness**: Attestation includes nonces to prevent replay attacks
-///
-/// # Performance
-///
-/// Target latencies (production deployment):
-/// - `seal_key`: < 10ms
-/// - `unseal_key`: < 10ms
-/// - `attest`: < 50ms (includes network roundtrip for remote attestation)
-/// - `remote_sign`: < 5ms (critical path for transaction signing)
+/// 1. **Sealing**: what the sealed key contains isn't enough to unseal it
+/// 2. **Attestation**: the platform has signed the report, and the nonce in it is the caller's
+/// 3. **Verification**: the signature leads to the root certificate of the platform's vendor
+/// 4. **Signing**: the signature can be verified with the public key of the key
 ///
 /// # Examples
 ///
@@ -33,74 +30,34 @@ use async_trait::async_trait;
 /// use hsm_hardware_backend::{HardwareBackend, PlaintextKey};
 ///
 /// async fn example(backend: &dyn HardwareBackend) -> Result<(), Box<dyn std::error::Error>> {
-///     // Seal a key inside the TEE
 ///     let plaintext = PlaintextKey::new(vec![0u8; 32]);
 ///     let sealed = backend.seal_key(&plaintext).await?;
-///
-///     // Later, unseal it (only works inside the same TEE)
 ///     let unsealed = backend.unseal_key(&sealed).await?;
-///
-///     // Generate attestation proof
-///     let attestation = backend.attest(Some(b"challenge-nonce")).await?;
-///
-///     // Remote sign a message inside the TEE
-///     let signature = backend.remote_sign("key-id", b"message to sign").await?;
-///
+///     assert_eq!(unsealed.as_bytes(), plaintext.as_bytes());
 ///     Ok(())
 /// }
 /// ```
 #[async_trait]
 pub trait HardwareBackend: Send + Sync {
-    /// Seal (encrypt) a plaintext key using the TEE's sealing capabilities
+    /// Seal (encrypt) a plaintext key
     ///
-    /// The sealed key is cryptographically bound to the TEE's measurements and
-    /// can only be unsealed within the same TEE environment.
-    ///
-    /// # Arguments
-    ///
-    /// * `plaintext` - The key material to seal
-    ///
-    /// # Returns
-    ///
-    /// A `SealedKey` containing the encrypted key and metadata
+    /// The backend says who can unseal the sealed key.
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - The TEE is not available
-    /// - Sealing operation fails
-    /// - Internal encryption error
-    ///
-    /// # Security
-    ///
-    /// - The plaintext key is zeroized from memory after sealing
-    /// - The sealed key can only be unsealed by this TEE instance
-    /// - Sealed keys are portable across restarts (saved to disk)
+    /// Returns an error if the key can't be sealed
     async fn seal_key(&self, plaintext: &PlaintextKey) -> HardwareResult<SealedKey>;
 
-    /// Unseal (decrypt) a sealed key using the TEE's unsealing capabilities
+    /// Unseal (decrypt) a sealed key
     ///
-    /// # Arguments
-    ///
-    /// * `sealed` - The sealed key to unseal
-    ///
-    /// # Returns
-    ///
-    /// The plaintext key material
+    /// The plaintext key is zeroized when dropped.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The sealed key was sealed by a different TEE
-    /// - TEE measurements have changed (code update, config change)
-    /// - Decryption fails
-    /// - Sealed key format is invalid
-    ///
-    /// # Security
-    ///
-    /// - The plaintext key is zeroized when dropped
-    /// - Unsealing verifies the TEE measurements match
-    /// - Tampering with sealed keys is detected
+    /// - The sealed key was sealed by another type of backend
+    /// - The sealed key has been changed
+    /// - The backend doesn't allow it
     async fn unseal_key(&self, sealed: &SealedKey) -> HardwareResult<PlaintextKey>;
 
     /// Generate an attestation report proving code is running in a TEE
@@ -121,16 +78,10 @@ pub trait HardwareBackend: Send + Sync {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - The backend can't attest ([`HardwareError::NotImplemented`])
     /// - Attestation service is unavailable
     /// - TEE is not properly initialized
     /// - Signature generation fails
-    ///
-    /// # Performance
-    ///
-    /// This may involve network communication with attestation services:
-    /// - AWS Nitro: Communicates with KMS for signature
-    /// - Intel SGX: May communicate with IAS (Intel Attestation Service)
-    /// - AMD SEV: Local attestation (no network)
     async fn attest(&self, nonce: Option<&[u8]>) -> HardwareResult<AttestationReport>;
 
     /// Verify an attestation report from another TEE
@@ -147,6 +98,7 @@ pub trait HardwareBackend: Send + Sync {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - The backend can't verify reports ([`HardwareError::NotImplemented`])
     /// - Signature verification fails
     /// - Measurements don't match expected values
     /// - Attestation document is malformed
@@ -158,9 +110,6 @@ pub trait HardwareBackend: Send + Sync {
     ) -> HardwareResult<()>;
 
     /// Perform a cryptographic signing operation inside the TEE
-    ///
-    /// This is the critical path for transaction signing in applications like
-    /// cryptocurrency wallets. Keys never leave the TEE.
     ///
     /// # Arguments
     ///
@@ -174,18 +123,10 @@ pub trait HardwareBackend: Send + Sync {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - The backend can't sign ([`HardwareError::NotImplemented`])
     /// - Key not found
     /// - Signing operation fails
     /// - TEE is not available
-    ///
-    /// # Performance
-    ///
-    /// **Target: < 5ms latency** (critical for high-throughput signing)
-    ///
-    /// Optimizations:
-    /// - Keys are cached in TEE memory (no disk I/O)
-    /// - Signing uses hardware acceleration when available
-    /// - Minimal network communication
     async fn remote_sign(&self, key_id: &str, message: &[u8]) -> HardwareResult<Vec<u8>>;
 
     /// Get the backend type
@@ -199,54 +140,16 @@ pub trait HardwareBackend: Send + Sync {
 
 /// Verify an attestation report against expected measurements
 ///
-/// This is a convenience function that works across different backend types.
-///
-/// # Arguments
-///
-/// * `report` - The attestation report to verify
-/// * `expected_measurements` - The expected TEE measurements
-///
-/// # Returns
-///
-/// `Ok(())` if verification succeeds
-///
 /// # Errors
 ///
-/// Returns an error if verification fails or backend type is unsupported
+/// Always [`HardwareError::NotImplemented`]: no backend verifies who signed a report, and the
+/// measurements in a report prove nothing without that.
 pub async fn verify_attestation_report(
     report: &AttestationReport,
     _expected_measurements: &TeeMeasurements,
 ) -> HardwareResult<()> {
-    use crate::BackendType;
-
-    match report.backend_type {
-        #[cfg(feature = "aws-nitro")]
-        BackendType::AwsNitro => {
-            crate::nitro::NitroEnclaveBackend::verify_attestation_static(
-                report,
-                _expected_measurements,
-            )
-            .await
-        }
-
-        #[cfg(feature = "intel-sgx")]
-        BackendType::IntelSgx => {
-            crate::sgx::SgxBackend::verify_attestation_static(report, _expected_measurements).await
-        }
-
-        #[cfg(feature = "amd-sev")]
-        BackendType::AmdSev => {
-            crate::sev::SevBackend::verify_attestation_static(report, _expected_measurements).await
-        }
-
-        BackendType::Software => Err(crate::error::HardwareError::NotImplemented(
-            "Software backend does not support attestation".to_string(),
-        )),
-
-        #[allow(unreachable_patterns)]
-        _ => Err(crate::error::HardwareError::BackendNotAvailable(format!(
-            "Backend type {:?} not compiled in",
-            report.backend_type
-        ))),
-    }
+    Err(HardwareError::NotImplemented(format!(
+        "verification of an attestation report ({})",
+        report.backend_type
+    )))
 }

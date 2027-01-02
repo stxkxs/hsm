@@ -1,84 +1,37 @@
-//! AWS Nitro Enclaves Backend
+//! AWS Nitro Enclaves backend
 //!
-//! This module implements hardware-backed key management using AWS Nitro Enclaves.
+//! This backend seals keys with AWS KMS. It doesn't talk to an enclave.
 //!
-//! # Architecture
+//! # Envelope encryption
 //!
-//! ```text
-//! ┌──────────────────────────────────────────────────────────┐
-//! │              Parent EC2 Instance                         │
-//! │  ┌────────────────────────────────────────────────────┐  │
-//! │  │         Nitro Enclave (Isolated TEE)               │  │
-//! │  │                                                    │  │
-//! │  │  ┌─────────────────────────────────────────────┐  │  │
-//! │  │  │   HSM Application                           │  │  │
-//! │  │  │   - Key sealing/unsealing                   │  │  │
-//! │  │  │   - Remote signing (< 5ms target)           │  │  │
-//! │  │  │   - Attestation generation                  │  │  │
-//! │  │  └─────────────────────────────────────────────┘  │  │
-//! │  │           │                                        │  │
-//! │  │           ▼                                        │  │
-//! │  │  ┌─────────────────────────────────────────────┐  │  │
-//! │  │  │   Nitro Secure Module (NSM)                 │  │  │
-//! │  │  │   - Cryptographic operations                │  │  │
-//! │  │  │   - PCR measurements                        │  │  │
-//! │  │  │   - Attestation document generation         │  │  │
-//! │  │  └─────────────────────────────────────────────┘  │  │
-//! │  └────────────────────────────────────────────────────┘  │
-//! │                       │                                  │
-//! │                       ▼                                  │
-//! │              ┌────────────────┐                          │
-//! │              │    vsock       │                          │
-//! │              │  (CID:Port)    │                          │
-//! │              └────────┬───────┘                          │
-//! └───────────────────────┼──────────────────────────────────┘
-//!                         │
-//!                         ▼
-//!                ┌────────────────┐
-//!                │   AWS KMS      │
-//!                │  (Envelope     │
-//!                │  Encryption)   │
-//!                └────────────────┘
-//! ```
+//! To seal a key, it
 //!
-//! # Envelope Encryption
+//! 1. encrypts the key with a new random data key (AES-256-GCM),
+//! 2. lets AWS KMS encrypt the data key, and
+//! 3. returns both ciphertexts and the metadata.
 //!
-//! Keys are protected using envelope encryption:
+//! To unseal a key, AWS KMS decrypts the data key, which then decrypts the key.
 //!
-//! 1. **Data Encryption Key (DEK)**: Generated randomly for each key
-//! 2. **Key Encryption Key (KEK)**: Managed by AWS KMS
-//! 3. **Sealing Process**:
-//!    - Generate random DEK
-//!    - Encrypt plaintext key with DEK (AES-256-GCM)
-//!    - Encrypt DEK with KMS (bound to enclave PCRs)
-//!    - Store: {encrypted_key, encrypted_DEK, metadata}
+//! # Who can unseal a key
 //!
-//! 4. **Unsealing Process**:
-//!    - KMS decrypt DEK (verifies PCR measurements)
-//!    - AES decrypt key with DEK
-//!    - Zeroize DEK from memory
+//! Everyone whom the policy of the KMS key allows to decrypt. The sealed key isn't bound to the
+//! measurements (PCRs) of an enclave.
 //!
-//! # PCR Binding
+//! # What isn't implemented
 //!
-//! Sealed keys are cryptographically bound to Platform Configuration Registers:
-//!
-//! - **PCR0**: Enclave image hash (code measurement)
-//! - **PCR1**: Linux kernel + boot parameters
-//! - **PCR2**: Application hash
-//! - **PCR3**: IAM role
-//! - **PCR4**: Instance ID binding (optional, for single-instance keys)
-//!
-//! KMS policies enforce that decryption only succeeds if PCRs match expected values.
+//! Attestation and signing inside an enclave: those functions return
+//! [`HardwareError::NotImplemented`], and so does [`NitroEnclaveBackend::new`] for settings that
+//! need attestation.
 
 use crate::{
     error::{HardwareError, HardwareResult},
-    AttestationReport, BackendType, HardwareBackend, PlaintextKey, SealedKey, SealedKeyMetadata,
-    TeeMeasurements,
+    verify_attestation_report, AttestationReport, BackendType, HardwareBackend, PlaintextKey,
+    SealedKey, SealedKeyMetadata, TeeMeasurements,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use zeroize::Zeroizing;
 
 #[cfg(feature = "aws-nitro")]
@@ -95,45 +48,26 @@ pub struct NitroConfig {
     /// KMS key ARN for envelope encryption
     pub kms_key_arn: String,
 
-    /// Enclave CID (Context ID) for vsock communication
-    /// Default: 16 (first available enclave)
+    /// Enclave CID (Context ID). It has no effect: this backend doesn't talk to an enclave.
     pub enclave_cid: Option<u32>,
 
-    /// Verify attestation on every operation (performance vs security tradeoff)
+    /// Verify attestation on every operation. It has to be false, because attestation isn't
+    /// implemented.
     pub verify_attestation: bool,
 
-    /// Expected PCR values for attestation verification
+    /// Expected PCR values. It has to be None, because attestation isn't implemented.
     pub expected_pcrs: Option<HashMap<u32, Vec<u8>>>,
 }
 
 /// AWS Nitro Enclaves backend implementation
 ///
-/// This backend uses AWS KMS for envelope encryption and Nitro Secure Module (NSM)
-/// for attestation and secure operations.
-///
-/// # Performance
-///
-/// Expected performance:
-/// - `seal_key`: ~8ms (1 KMS call)
-/// - `unseal_key`: ~7ms (1 KMS call)
-/// - `remote_sign`: ~4ms (no KMS, signing in enclave memory)
-/// - `attest`: ~45ms (attestation document generation + KMS)
-///
-/// # Security
-///
-/// - All keys are bound to enclave PCRs via KMS encryption context
-/// - Attestation documents are signed by AWS Nitro hardware root of trust
-/// - Keys never leave the enclave in plaintext
-/// - DEKs are zeroized immediately after use
+/// It seals keys with AWS KMS. The [module](self) says what that protects, and what isn't
+/// implemented.
 pub struct NitroEnclaveBackend {
     #[cfg(feature = "aws-nitro")]
     kms_client: Arc<KmsClient>,
 
     config: NitroConfig,
-
-    /// In-memory key cache for fast remote signing
-    /// Keys are indexed by key ID and stored encrypted with a session key
-    key_cache: Arc<parking_lot::RwLock<HashMap<String, Vec<u8>>>>,
 }
 
 impl NitroEnclaveBackend {
@@ -146,11 +80,18 @@ impl NitroEnclaveBackend {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - `config` needs attestation ([`HardwareError::NotImplemented`])
     /// - AWS credentials are not available
-    /// - KMS client initialization fails
-    /// - Enclave is not running
+    /// - AWS KMS doesn't describe the key
     #[cfg(feature = "aws-nitro")]
     pub async fn new(config: NitroConfig) -> HardwareResult<Self> {
+        if config.verify_attestation || config.expected_pcrs.is_some() {
+            return Err(HardwareError::NotImplemented(
+                "AWS Nitro attestation: set verify_attestation to false, and no expected_pcrs"
+                    .to_string(),
+            ));
+        }
+
         info!("Initializing AWS Nitro Enclaves backend");
         debug!("Region: {}, KMS Key: {}", config.region, config.kms_key_arn);
 
@@ -174,11 +115,7 @@ impl NitroEnclaveBackend {
 
         info!("AWS Nitro Enclaves backend initialized successfully");
 
-        Ok(Self {
-            kms_client,
-            config,
-            key_cache: Arc::new(parking_lot::RwLock::new(HashMap::new())),
-        })
+        Ok(Self { kms_client, config })
     }
 
     /// Placeholder for when aws-nitro feature is disabled
@@ -186,52 +123,6 @@ impl NitroEnclaveBackend {
     pub async fn new(_config: NitroConfig) -> HardwareResult<Self> {
         Err(HardwareError::BackendNotAvailable(
             "AWS Nitro backend not compiled (enable 'aws-nitro' feature)".to_string(),
-        ))
-    }
-
-    /// Get attestation document from Nitro Secure Module
-    ///
-    /// This communicates with /dev/nsm to generate an attestation document
-    /// signed by the Nitro hardware root of trust.
-    #[cfg(feature = "aws-nitro")]
-    async fn get_nsm_attestation(&self, nonce: Option<&[u8]>) -> HardwareResult<Vec<u8>> {
-        // In a real implementation, this would use the aws-nitro-enclaves-cose crate
-        // to communicate with /dev/nsm and get an attestation document.
-        //
-        // For now, we'll create a placeholder that would be replaced with actual NSM calls.
-
-        use sha2::{Digest, Sha256};
-
-        // Placeholder: In production, this would call NSM via /dev/nsm
-        // The attestation document would include:
-        // - PCR values (measurements of enclave code and configuration)
-        // - Public key for signature verification
-        // - Nonce (for freshness)
-        // - Timestamp
-        // - Signature from AWS Nitro root of trust
-
-        let mut doc = Vec::new();
-        doc.extend_from_slice(b"NITRO_ATTESTATION_V1");
-
-        if let Some(n) = nonce {
-            doc.extend_from_slice(n);
-        }
-
-        // Add dummy PCR values (in production, these come from NSM)
-        for i in 0..5 {
-            let mut hasher = Sha256::new();
-            hasher.update(format!("PCR{}", i));
-            let pcr = hasher.finalize();
-            doc.extend_from_slice(&pcr);
-        }
-
-        Ok(doc)
-    }
-
-    #[cfg(not(feature = "aws-nitro"))]
-    async fn get_nsm_attestation(&self, _nonce: Option<&[u8]>) -> HardwareResult<Vec<u8>> {
-        Err(HardwareError::BackendNotAvailable(
-            "AWS Nitro backend not compiled".to_string(),
         ))
     }
 
@@ -262,7 +153,7 @@ impl NitroEnclaveBackend {
         let mut encrypted_data = nonce_bytes.to_vec();
         encrypted_data.append(&mut ciphertext);
 
-        // Encrypt DEK with KMS (bound to enclave PCRs)
+        // Encrypt DEK with KMS
         let dek_bytes = Zeroizing::new(key.to_vec());
         let encrypted_dek = self.kms_encrypt(&dek_bytes).await?;
 
@@ -288,7 +179,7 @@ impl NitroEnclaveBackend {
             Aes256Gcm, Key, Nonce,
         };
 
-        // Decrypt DEK with KMS (verifies PCR measurements)
+        // Decrypt DEK with KMS
         let dek_bytes = self.kms_decrypt(encrypted_dek).await?;
         let dek = Zeroizing::new(dek_bytes);
 
@@ -324,23 +215,27 @@ impl NitroEnclaveBackend {
         ))
     }
 
-    /// Encrypt data using AWS KMS with PCR binding
+    /// The encryption context of every data key
+    ///
+    /// It is a fixed part of the format: AWS KMS decrypts a data key only with the context it was
+    /// encrypted with. It isn't a measurement of an enclave.
+    #[cfg(feature = "aws-nitro")]
+    fn encryption_context() -> HashMap<String, String> {
+        HashMap::from([
+            ("enclave_pcr0".to_string(), "placeholder_pcr0".to_string()),
+            ("enclave_version".to_string(), "1.0".to_string()),
+        ])
+    }
+
+    /// Encrypt data using AWS KMS
     #[cfg(feature = "aws-nitro")]
     async fn kms_encrypt(&self, plaintext: &[u8]) -> HardwareResult<Vec<u8>> {
-        // Build encryption context with PCR measurements
-        // This binds the encrypted key to specific enclave measurements
-        let mut encryption_context = HashMap::new();
-
-        // In production, get actual PCR values from NSM
-        encryption_context.insert("enclave_pcr0".to_string(), "placeholder_pcr0".to_string());
-        encryption_context.insert("enclave_version".to_string(), "1.0".to_string());
-
         let result = self
             .kms_client
             .encrypt()
             .key_id(&self.config.kms_key_arn)
             .plaintext(Blob::new(plaintext))
-            .set_encryption_context(Some(encryption_context))
+            .set_encryption_context(Some(Self::encryption_context()))
             .send()
             .await
             .map_err(|e| HardwareError::AwsKmsError(format!("KMS encrypt failed: {}", e)))?;
@@ -359,25 +254,18 @@ impl NitroEnclaveBackend {
         ))
     }
 
-    /// Decrypt data using AWS KMS (verifies PCR measurements)
+    /// Decrypt data using AWS KMS
     #[cfg(feature = "aws-nitro")]
     async fn kms_decrypt(&self, ciphertext: &[u8]) -> HardwareResult<Vec<u8>> {
-        // Build encryption context (must match what was used during encryption)
-        let mut encryption_context = HashMap::new();
-        encryption_context.insert("enclave_pcr0".to_string(), "placeholder_pcr0".to_string());
-        encryption_context.insert("enclave_version".to_string(), "1.0".to_string());
-
         let result = self
             .kms_client
             .decrypt()
             .key_id(&self.config.kms_key_arn)
             .ciphertext_blob(Blob::new(ciphertext))
-            .set_encryption_context(Some(encryption_context))
+            .set_encryption_context(Some(Self::encryption_context()))
             .send()
             .await
-            .map_err(|e| {
-                HardwareError::AwsKmsError(format!("KMS decrypt failed (PCR mismatch?): {}", e))
-            })?;
+            .map_err(|e| HardwareError::AwsKmsError(format!("KMS decrypt failed: {}", e)))?;
 
         let plaintext = result.plaintext().ok_or_else(|| {
             HardwareError::DecryptionError("KMS returned no plaintext".to_string())
@@ -391,43 +279,6 @@ impl NitroEnclaveBackend {
         Err(HardwareError::BackendNotAvailable(
             "AWS Nitro backend not compiled".to_string(),
         ))
-    }
-
-    /// Verify attestation report (can be called without instance)
-    pub async fn verify_attestation_static(
-        report: &AttestationReport,
-        expected_measurements: &TeeMeasurements,
-    ) -> HardwareResult<()> {
-        // Verify backend type
-        if report.backend_type != BackendType::AwsNitro {
-            return Err(HardwareError::AttestationVerificationFailed(
-                "Report is not from AWS Nitro".to_string(),
-            ));
-        }
-
-        // In production, this would:
-        // 1. Parse the COSE attestation document
-        // 2. Verify the signature using AWS Nitro root certificate
-        // 3. Extract PCR values from the document
-        // 4. Compare PCRs with expected_measurements
-        // 5. Verify nonce freshness
-        // 6. Check certificate chain back to AWS root
-
-        // For now, basic validation
-        if report.document.is_empty() {
-            return Err(HardwareError::AttestationVerificationFailed(
-                "Empty attestation document".to_string(),
-            ));
-        }
-
-        // Verify measurements match
-        if report.measurements.code_hash != expected_measurements.code_hash {
-            return Err(HardwareError::AttestationVerificationFailed(
-                "Code hash mismatch".to_string(),
-            ));
-        }
-
-        Ok(())
     }
 }
 
@@ -474,36 +325,10 @@ impl HardwareBackend for NitroEnclaveBackend {
         Ok(PlaintextKey::new(plaintext_bytes))
     }
 
-    async fn attest(&self, nonce: Option<&[u8]>) -> HardwareResult<AttestationReport> {
-        debug!("Generating attestation with AWS Nitro Enclaves");
-
-        let document = self.get_nsm_attestation(nonce).await?;
-
-        // In production, extract these from the actual attestation document
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(b"enclave-code");
-        let code_hash = hasher.finalize().to_vec();
-
-        hasher = Sha256::new();
-        hasher.update(b"enclave-data");
-        let data_hash = hasher.finalize().to_vec();
-
-        let measurements = TeeMeasurements {
-            code_hash,
-            data_hash,
-            additional: HashMap::new(),
-        };
-
-        Ok(AttestationReport {
-            backend_type: BackendType::AwsNitro,
-            document: document.clone(),
-            signature: vec![0; 64],  // Placeholder: real NSM signature
-            public_key: vec![0; 32], // Placeholder: AWS Nitro public key
-            measurements,
-            timestamp: hsm_time::Timestamp::now().unix_seconds(),
-            nonce: nonce.map(|n| n.to_vec()),
-        })
+    async fn attest(&self, _nonce: Option<&[u8]>) -> HardwareResult<AttestationReport> {
+        Err(HardwareError::NotImplemented(
+            "AWS Nitro attestation".to_string(),
+        ))
     }
 
     async fn verify_attestation(
@@ -511,40 +336,13 @@ impl HardwareBackend for NitroEnclaveBackend {
         report: &AttestationReport,
         expected_measurements: &TeeMeasurements,
     ) -> HardwareResult<()> {
-        Self::verify_attestation_static(report, expected_measurements).await
+        verify_attestation_report(report, expected_measurements).await
     }
 
-    async fn remote_sign(&self, key_id: &str, message: &[u8]) -> HardwareResult<Vec<u8>> {
-        debug!("Remote signing with key: {}", key_id);
-
-        // Check cache first (hot path optimization)
-        {
-            let cache = self.key_cache.read();
-            if let Some(_cached_key) = cache.get(key_id) {
-                // In production: decrypt cached key and sign
-                // For now, return placeholder signature
-                use sha2::{Digest, Sha256};
-                let mut hasher = Sha256::new();
-                hasher.update(message);
-                return Ok(hasher.finalize().to_vec());
-            }
-        }
-
-        // Key not in cache - this is slower path
-        warn!("Key {} not in cache, signing will be slower", key_id);
-
-        // In production:
-        // 1. Load sealed key from storage
-        // 2. Unseal it
-        // 3. Perform signing operation
-        // 4. Cache the unsealed key
-        // 5. Return signature
-
-        // Placeholder signature
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(message);
-        Ok(hasher.finalize().to_vec())
+    async fn remote_sign(&self, _key_id: &str, _message: &[u8]) -> HardwareResult<Vec<u8>> {
+        Err(HardwareError::NotImplemented(
+            "signing inside an AWS Nitro enclave".to_string(),
+        ))
     }
 
     fn backend_type(&self) -> BackendType {

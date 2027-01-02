@@ -195,13 +195,12 @@ These events indicate potential security issues:
 
 ## Error Handling
 
-`FipsMode::initialize()` returns an error if a self-test fails. If one fails later, `run_conditional_test` returns an error, and the status changes to `Error`. The program has to stop its work then:
+`FipsMode::initialize()` returns an error if a self-test fails. If one fails later, `run_conditional_test` returns an error, and the status changes to `Error`. From then on, this `FipsMode` allows nothing:
 
-```rust
-if fips.status() != FipsStatus::Operational {
-    return Err(fips.error_message().unwrap_or_default().into());
-}
-```
+- No algorithm is approved or can be used: `is_approved` and `can_use` return `false`, and every other check returns `FipsError::ErrorState`.
+- `generate_random` returns an error and no random numbers.
+
+`enter_error_state` has the same effect, for a fault that the program finds itself.
 
 To start again, make a new `FipsMode`:
 
