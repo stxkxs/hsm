@@ -44,8 +44,8 @@ pub struct AppState {
     pub namespaces: Arc<NamespaceManager>,
     /// Per-key ACL manager — fine-grained key access control (authorization layer 3).
     pub acls: Arc<AclManager>,
-    /// Webhook registry — stores event-notification registrations served by the
-    /// `/webhooks` routes and consulted by the dispatcher on lifecycle events.
+    /// Webhook registry — stores the registrations of the `/webhooks` routes. The
+    /// server only sends the test events that these routes offer.
     pub webhooks: Arc<WebhookRegistry>,
     /// The web console, if this server delivers it
     pub(crate) console: Option<Arc<Console>>,

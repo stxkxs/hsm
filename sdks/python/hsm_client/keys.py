@@ -143,7 +143,10 @@ class KeyManager:
         namespace: str | None = None,
         labels: dict[str, str] | None = None,
     ) -> GenerateKeyResponse:
-        """Generate an AES encryption key."""
+        """Generate an AES encryption key.
+
+        The REST API does not implement this: the call raises `ValidationError` (400).
+        """
         algorithm_map = {
             128: KeyAlgorithm.AES128,
             256: KeyAlgorithm.AES256,

@@ -114,6 +114,8 @@ export class KeyManager {
 
   /**
    * Generate an AES encryption key
+   *
+   * The REST API does not implement this: the call rejects with a ValidationError (400).
    */
   async generateAes(options: {
     size: 128 | 256;

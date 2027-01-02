@@ -6,6 +6,9 @@
 //! Provides webhook notifications for HSM events, enabling real-time integration
 //! with external systems like SIEM platforms, alerting services, and audit systems.
 //!
+//! `hsm-server` uses this crate to store webhooks and to send them test events. It sends no
+//! other events.
+//!
 //! ## Features
 //!
 //! - **Reliable Delivery**: Automatic retries with exponential backoff
@@ -150,13 +153,14 @@
 //! POST /webhooks/hsm HTTP/1.1
 //! Host: your-server.com
 //! Content-Type: application/json
+//! X-Webhook-Event: key.created
 //! X-Webhook-ID: evt_abc123
 //! X-Webhook-Timestamp: 1705312800
 //! X-Webhook-Signature: sha256=8d2a1b3c...
 //!
 //! {
 //!   "id": "evt_abc123",
-//!   "event_type": "key.created",
+//!   "event_type": "KeyCreated",
 //!   "timestamp": "2024-01-15T10:00:00Z",
 //!   "namespace": "production",
 //!   "data": {

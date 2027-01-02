@@ -784,6 +784,8 @@ func (km *KeyManager) GenerateRSA(ctx context.Context, size int, keyID, namespac
 }
 
 // GenerateAES generates an AES encryption key.
+//
+// The REST API does not implement this: the call returns a validation error (400).
 func (km *KeyManager) GenerateAES(ctx context.Context, size int, keyID, namespace string, labels map[string]string) (*GenerateKeyResponse, error) {
 	var alg KeyAlgorithm
 	switch size {

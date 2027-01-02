@@ -521,25 +521,37 @@ class HsmClient:
     # =========================================================================
 
     async def batch_sign(self, request: BatchSignRequest) -> BatchSignResponse:
-        """Sign multiple messages in batch."""
+        """Sign multiple messages in batch.
+
+        The REST API does not implement this: the call always raises an error.
+        """
         body = {"requests": [r.model_dump(exclude_none=True) for r in request.requests]}
         result = await self._post("/keys/batch/sign", body)
         return BatchSignResponse(**result)
 
     async def batch_verify(self, request: BatchVerifyRequest) -> BatchVerifyResponse:
-        """Verify multiple signatures in batch."""
+        """Verify multiple signatures in batch.
+
+        The REST API does not implement this: the call always raises an error.
+        """
         body = {"requests": [r.model_dump(exclude_none=True) for r in request.requests]}
         result = await self._post("/keys/batch/verify", body)
         return BatchVerifyResponse(**result)
 
     async def batch_encrypt(self, request: BatchEncryptRequest) -> BatchEncryptResponse:
-        """Encrypt multiple messages in batch."""
+        """Encrypt multiple messages in batch.
+
+        The REST API does not implement this: the call always raises an error.
+        """
         body = {"requests": [r.model_dump(exclude_none=True) for r in request.requests]}
         result = await self._post("/keys/batch/encrypt", body)
         return BatchEncryptResponse(**result)
 
     async def batch_decrypt(self, request: BatchDecryptRequest) -> BatchDecryptResponse:
-        """Decrypt multiple messages in batch."""
+        """Decrypt multiple messages in batch.
+
+        The REST API does not implement this: the call always raises an error.
+        """
         body = {"requests": [r.model_dump(exclude_none=True) for r in request.requests]}
         result = await self._post("/keys/batch/decrypt", body)
         return BatchDecryptResponse(**result)

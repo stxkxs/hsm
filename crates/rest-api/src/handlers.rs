@@ -286,8 +286,7 @@ fn to_key_type(algo: &KeyAlgorithm) -> Result<KeyType> {
         KeyAlgorithm::Rsa3072 => Ok(KeyType::Rsa3072),
         KeyAlgorithm::Rsa4096 => Ok(KeyType::Rsa4096),
         KeyAlgorithm::Aes128 | KeyAlgorithm::Aes256 => Err(ApiError::BadRequest(
-            "Symmetric key generation is not supported via REST API. Use the gRPC API instead."
-                .to_string(),
+            "The server does not generate symmetric keys".to_string(),
         )),
     }
 }
@@ -1251,8 +1250,7 @@ async fn audit_failure_ignore_ok(
 
 /// Encrypt data
 ///
-/// Note: Encryption requires symmetric key storage, which is not yet implemented
-/// in the REST API. Use the gRPC API for encryption operations.
+/// The server has no symmetric keys, so it answers 501.
 pub async fn encrypt_data(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
@@ -1279,15 +1277,13 @@ pub async fn encrypt_data(
     )?;
 
     Err(ApiError::NotImplemented(
-        "Encryption is not yet available via REST API. Use the gRPC API for encryption operations."
-            .to_string(),
+        "The server does not encrypt data".to_string(),
     ))
 }
 
 /// Decrypt data
 ///
-/// Note: Decryption requires symmetric key storage, which is not yet implemented
-/// in the REST API. Use the gRPC API for decryption operations.
+/// The server has no symmetric keys, so it answers 501.
 pub async fn decrypt_data(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
@@ -1314,8 +1310,7 @@ pub async fn decrypt_data(
     )?;
 
     Err(ApiError::NotImplemented(
-        "Decryption is not yet available via REST API. Use the gRPC API for decryption operations."
-            .to_string(),
+        "The server does not decrypt data".to_string(),
     ))
 }
 

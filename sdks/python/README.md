@@ -14,11 +14,13 @@ The client is fully asynchronous (built on [httpx](https://www.python-httpx.org/
 
 ## Installation
 
+The package comes from this repository. It isn't in PyPI, so don't install `hsm-client` from there:
+
 ```bash
-pip install hsm-client
+pip install "hsm-client @ git+https://github.com/stxkxs/hsm#subdirectory=sdks/python"
 ```
 
-From a checkout of this repository:
+To work on the client itself, use a checkout of the repository:
 
 ```bash
 cd sdks/python
@@ -96,7 +98,6 @@ await client.keys.generate_ed25519(namespace="my-app")
 await client.keys.generate_ecdsa_p256()
 await client.keys.generate_ecdsa_p384()
 await client.keys.generate_rsa(2048)     # 2048 | 3072 | 4096
-await client.keys.generate_aes(256)      # 128 | 256
 
 await client.keys.get("key-id")
 await client.keys.exists("key-id")
@@ -141,8 +142,11 @@ sig = await client.sign("key-id", b"message")
 ok = await client.verify("key-id", b"message", sig.signature)
 ```
 
-The client also has `encrypt` and `decrypt`, but the server's REST API does not implement them:
-it answers 501, and the call raises `ServerError`.
+The client also has functions that the server's REST API does not implement. They always raise an error:
+
+- `encrypt` and `decrypt`: The server answers 501, and the call raises `ServerError`.
+- `keys.generate_aes`: The server answers 400, and the call raises `ValidationError`.
+- `batch_sign`, `batch_verify`, `batch_encrypt` and `batch_decrypt`: The server has no such addresses.
 
 Binary payloads are base64-encoded for you. `bytes` are always encoded; a `str` that is
 already valid base64 is passed through unchanged, otherwise it is UTF-8 encoded first.
@@ -152,24 +156,6 @@ already valid base64 is passed through unchanged, otherwise it is UTF-8 encoded 
 > multiple of 4 drawn from the base64 alphabet is assumed to *already* be base64.
 > `sign(key, "test")` therefore signs the three bytes `b"\xb5\xeb-"`, not `b"test"`.
 > `sign(key, b"test")` always signs exactly `b"test"`.
-
-## Batch operations
-
-```python
-from hsm_client import BatchSignItem, BatchSignRequest
-
-resp = await client.batch_sign(
-    BatchSignRequest(
-        requests=[
-            BatchSignItem(key_id="key-a", data="bWVzc2FnZQ=="),
-            BatchSignItem(key_id="key-b", data="bWVzc2FnZQ=="),
-        ]
-    )
-)
-```
-
-Each entry of `resp.results` is either the success model (`SignResponse`) or a
-`dict` describing the per-item error.
 
 ## Audit log
 
