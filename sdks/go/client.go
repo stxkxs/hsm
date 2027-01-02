@@ -599,7 +599,8 @@ func (c *Client) DeleteKey(ctx context.Context, keyID string) error {
 	return err
 }
 
-// Sign signs data with a key.
+// Sign signs data with a key. Leave hashAlgorithm empty: each kind of key signs with its own hash,
+// and the server refuses another one.
 func (c *Client) Sign(ctx context.Context, keyID string, data []byte, hashAlgorithm string) (*SignResponse, error) {
 	req := map[string]interface{}{
 		"data": ToBase64(data),
@@ -730,6 +731,9 @@ func (c *Client) GetAuditLog(ctx context.Context, opts *AuditLogOptions) (*Audit
 }
 
 // KeyManager provides high-level key management operations.
+//
+// The server gives each new key its ID, and keys have no labels. The methods that generate keys
+// fail unless keyID is "" and labels is empty.
 type KeyManager struct {
 	client *Client
 }

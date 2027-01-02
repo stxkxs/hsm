@@ -148,5 +148,5 @@ RSA, ECDSA and Ed25519 are not safe against this attacker. `crates/crypto-engine
 
 ## Standards
 
-- **FIPS 140.** The HSM is not validated. `crates/crypto-engine/src/fips` has self-tests with known answers, but the server does not run them.
+- **FIPS 140.** The HSM is not validated. `crates/crypto-engine/src/fips` has self-tests with known answers, but the server does not run them. It doesn't start with `HSM_FIPS_MODE=true`.
 - **Personal data.** Audit entries name the client by the common name of its identity, which can be the name of a person. Those about sign-ins and refused requests also have the address that the connection came from.

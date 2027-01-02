@@ -124,14 +124,15 @@ from hsm_client import GenerateKeyRequest, KeyAlgorithm, KeyPurpose
 
 await client.generate_key(
     GenerateKeyRequest(
-        key_id="my-key",
         algorithm=KeyAlgorithm.ED25519,
         purpose=KeyPurpose.SIGN,
         namespace="my-app",
-        labels={"env": "prod"},
     )
 )
 ```
+
+The server gives each new key its ID, and keys have no labels: with `key_id` or `labels`, it refuses
+the request with 400.
 
 ## Cryptographic operations
 

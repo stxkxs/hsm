@@ -12,12 +12,13 @@
 //!
 //! # Usage
 //!
+//! Every setting is an option or an environment variable. `hsm-server --help` lists them. There is
+//! no configuration file. The server doesn't start if a variable asks for something that it can't
+//! do, such as `HSM_FIPS_MODE=true`.
+//!
 //! ```bash
 //! # Start with default configuration
 //! hsm-server
-//!
-//! # Start with custom config file
-//! hsm-server --config /path/to/config.toml
 //!
 //! # Start with environment variables
 //! HSM_REST_PORT=8443 HSM_METRICS_PORT=9090 hsm-server
@@ -36,6 +37,7 @@ use clap::Parser;
 use hsm_metrics::MetricsCollector;
 use prometheus::TextEncoder;
 use secrecy::SecretSlice;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -76,10 +78,6 @@ struct ServerState {
 #[command(name = "hsm-server")]
 #[command(author, version, about = "Hardware Security Module Server", long_about = None)]
 struct Args {
-    /// Configuration file path
-    #[arg(short, long, default_value = "config/hsm.toml")]
-    config: String,
-
     /// REST API port
     #[arg(long, env = "HSM_REST_PORT", default_value = "8443")]
     rest_port: u16,
@@ -376,6 +374,51 @@ async fn remove_expired_sessions(sessions: Arc<SessionManager>) {
     }
 }
 
+/// Refuse settings that ask for what the server can't do. Otherwise it would start, and nobody
+/// would notice that it works differently.
+fn refuse_unusable_settings(settings: &[(OsString, OsString)]) -> Result<()> {
+    let is_off = |value: &OsString| {
+        ["0", "false", "no", "off"]
+            .iter()
+            .any(|off| value.eq_ignore_ascii_case(off))
+    };
+    let without_cluster = settings
+        .iter()
+        .any(|(name, value)| name == "HSM_CLUSTER_ENABLED" && is_off(value));
+    let mut unusable: Vec<String> = settings
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .filter_map(|(name, value)| {
+            let name = name.to_str()?;
+            let reason = match name {
+                "HSM_FIPS_MODE" if !is_off(value) => "it has no FIPS mode",
+                "HSM_CLUSTER_ENABLED"
+                | "HSM_CLUSTER_NODE_ID"
+                | "HSM_CLUSTER_BIND_ADDR"
+                | "HSM_CLUSTER_PEERS"
+                    if !without_cluster =>
+                {
+                    "it can't form a cluster"
+                }
+                // Such names are for a configuration file, for example `HSM_SERVER__PORT`.
+                _ if name.starts_with("HSM_") && name.contains("__") => {
+                    "it has no setting with this name"
+                }
+                _ => return None,
+            };
+            Some(format!("{name} ({reason})"))
+        })
+        .collect();
+    unusable.sort();
+    anyhow::ensure!(
+        unusable.is_empty(),
+        "The server can't apply these settings: {}. Remove them. \
+         `hsm-server --help` lists all settings",
+        unusable.join(", ")
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -384,6 +427,7 @@ async fn main() -> Result<()> {
     init_logging(&args)?;
 
     info!("Starting HSM Server v{}", env!("CARGO_PKG_VERSION"));
+    refuse_unusable_settings(&std::env::vars_os().collect::<Vec<_>>())?;
 
     // Validate TLS args
     if args.tls_cert.is_some() != args.tls_key.is_some() {
@@ -1535,6 +1579,82 @@ mod tests {
 
         let args = Args::parse_from(["hsm-server"]);
         assert!(load_clients(&args).unwrap().is_empty());
+    }
+
+    /// The settings are options and environment variables. A server that is told to read them
+    /// from a file must not start with other ones.
+    #[test]
+    fn a_configuration_file_is_refused() {
+        for option in ["--config", "-c"] {
+            let error = Args::try_parse_from(["hsm-server", option, "hsm.toml"]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+            assert!(error.to_string().contains(option), "{error}");
+        }
+    }
+
+    /// A server that is told to form a cluster or to work in FIPS mode must not start without it.
+    #[test]
+    fn settings_that_the_server_cannot_apply_are_refused() {
+        let check = |settings: &[(&str, &str)]| {
+            let settings: Vec<_> = settings
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect();
+            refuse_unusable_settings(&settings).map_err(|error| error.to_string())
+        };
+        for (name, value) in [
+            ("HSM_FIPS_MODE", "true"),
+            ("HSM_FIPS_MODE", "1"),
+            ("HSM_FIPS_MODE", "Yes"),
+            ("HSM_CLUSTER_ENABLED", "true"),
+            ("HSM_CLUSTER_NODE_ID", "node-1"),
+            ("HSM_CLUSTER_BIND_ADDR", "0.0.0.0:7000"),
+            ("HSM_CLUSTER_PEERS", "node-2:10.0.1.2:7000"),
+            ("HSM_STORAGE__DATA_DIR", "/data/hsm"),
+            ("HSM_SECURITY__ENCRYPTION_AT_REST", "false"),
+        ] {
+            let error = check(&[(name, value)]).unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
+
+        // The message names all of them. A value can be secret, so it has none.
+        let settings = [
+            ("HSM_DATA_DIR", "/data/hsm"),
+            ("HSM_SERVER__PORT", "9000"),
+            ("HSM_FIPS_MODE", "true"),
+        ];
+        let error = check(&settings).unwrap_err();
+        assert!(error.contains("HSM_FIPS_MODE") && error.contains("HSM_SERVER__PORT"));
+        assert!(!error.contains("HSM_DATA_DIR") && !error.contains("9000"));
+
+        // A node without a cluster is what the server is.
+        let mut node = vec![
+            ("HSM_CLUSTER_ENABLED", ""),
+            ("HSM_CLUSTER_NODE_ID", "node-1"),
+        ];
+        let error = check(&node).unwrap_err();
+        assert!(!error.contains("HSM_CLUSTER_ENABLED"), "{error}");
+        node[0].1 = "false";
+        assert_eq!(check(&node), Ok(()));
+        let error = check(&[("HSM_FIPS_MODE", "false"), node[1]]).unwrap_err();
+        assert!(!error.contains("HSM_FIPS_MODE"), "{error}");
+
+        for (name, value) in [
+            // They ask for nothing.
+            ("HSM_FIPS_MODE", "False"),
+            ("HSM_FIPS_MODE", "0"),
+            ("HSM_FIPS_MODE", "no"),
+            ("HSM_CLUSTER_ENABLED", "off"),
+            ("HSM_CLUSTER_PEERS", ""),
+            ("HSM_SERVER__PORT", ""),
+            // Kubernetes sets such variables for its services.
+            ("HSM_CLUSTER_SERVICE_HOST", "10.0.1.2"),
+            ("HSM_CLUSTER_PORT", "tcp://10.0.1.2:7000"),
+            ("HSM_SERVER_PORT_8443_TCP_PROTO", "tcp"),
+            ("OTHER__PROGRAM", "1"),
+        ] {
+            assert_eq!(check(&[(name, value)]), Ok(()), "{name}={value}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

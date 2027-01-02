@@ -1,9 +1,12 @@
 #![deny(unsafe_code)]
 //! HSM Cluster Module
 //!
-//! Provides high availability clustering for HSM using Raft consensus.
+//! Parts for a cluster of HSM servers that use Raft consensus.
 //!
-//! # Architecture
+//! `hsm-server` doesn't use this crate, and can't form a cluster. The nodes don't send each
+//! other any messages, so they can't copy keys or replace a failed node.
+//!
+//! # Goal
 //!
 //! ```text
 //! ┌─────────────────────────────────────────────────────────────┐
@@ -26,7 +29,7 @@
 //!          └─────────────────┘ └─────────────────┘
 //! ```
 //!
-//! # Features
+//! A cluster needs:
 //!
 //! - Raft-based consensus for leader election and log replication
 //! - Key replication across nodes

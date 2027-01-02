@@ -45,7 +45,7 @@ pub enum KeyPurpose {
 /// Request to generate a new key
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerateKeyRequest {
-    /// Unique key identifier (optional, generated if not provided)
+    /// Not supported: the server gives each new key its ID, and refuses a request that names one
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
 
@@ -59,7 +59,7 @@ pub struct GenerateKeyRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
 
-    /// Optional labels/tags for the key
+    /// Not supported: the server refuses a request with labels
     #[serde(default)]
     pub labels: std::collections::HashMap<String, String>,
 }
@@ -152,7 +152,8 @@ pub struct SignRequest {
     /// Data to sign (base64-encoded)
     pub data: String,
 
-    /// Optional hash algorithm (defaults to SHA-256)
+    /// Hash in the signature, for example `SHA-256`. Each kind of key has its own, and the server
+    /// refuses a request that names another one
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash_algorithm: Option<String>,
 }

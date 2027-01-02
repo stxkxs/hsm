@@ -2,6 +2,8 @@
 
 Production-grade configuration management for the HSM (Hardware Security Module) system.
 
+`hsm-server` doesn't use this crate. It reads no configuration file, and takes its [settings](../../README.md#configuration) from options and environment variables with other names. It doesn't start if one of the variables described here is set.
+
 ## Features
 
 - **Multiple Format Support**: Load configuration from YAML, TOML, or JSON files

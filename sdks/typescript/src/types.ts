@@ -20,7 +20,7 @@ export type KeyState = 'ACTIVE' | 'INACTIVE' | 'COMPROMISED' | 'DESTROYED';
 
 /** Request to generate a new key */
 export interface GenerateKeyRequest {
-  /** Unique key identifier (optional, generated if not provided) */
+  /** Not supported: the server gives each new key its ID, and refuses a request that names one */
   key_id?: string;
   /** Key algorithm */
   algorithm: KeyAlgorithm;
@@ -28,7 +28,7 @@ export interface GenerateKeyRequest {
   purpose: KeyPurpose;
   /** Namespace for the key (default: the client's own namespace) */
   namespace?: string;
-  /** Optional labels/tags for the key */
+  /** Not supported: the server refuses a request with labels */
   labels?: Record<string, string>;
 }
 
@@ -98,7 +98,7 @@ export interface ListKeysOptions {
 export interface SignRequest {
   /** Data to sign (base64-encoded or raw bytes) */
   data: string | Uint8Array;
-  /** Optional hash algorithm (defaults to SHA-256) */
+  /** Not needed: each kind of key signs with its own hash, and the server refuses another one */
   hash_algorithm?: string;
 }
 

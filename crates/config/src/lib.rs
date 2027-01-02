@@ -7,6 +7,9 @@
 //! - Configuration validation
 //! - Default configurations for different environments
 //!
+//! `hsm-server` doesn't use this crate. Its settings have other names, which
+//! `hsm-server --help` lists.
+//!
 //! # Examples
 //!
 //! ## Loading configuration from a file

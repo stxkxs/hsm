@@ -616,6 +616,7 @@ pub async fn generate_key(
     // Authorization: RBAC (layer 2) + namespace isolation (layer 1).
     require_rbac(&state, &identity, Permission::GenerateKey)?;
     let namespace = resolve_namespace(&state, &identity, request.namespace.as_deref())?;
+    refuse_unsupported(&request)?;
 
     tracing::info!(
         client = %identity.common_name,
@@ -633,7 +634,7 @@ pub async fn generate_key(
         key_type,
         namespace: namespace.clone(),
         policy,
-        labels: request.labels.clone(),
+        labels: HashMap::new(),
     };
 
     let change = Change::new(
@@ -679,6 +680,19 @@ pub async fn generate_key(
     metrics::counter!("rest_api.keys.generated").increment(1);
 
     Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// Refuse what the HSM can't do for a new key. Otherwise, the client would only notice later
+/// that its key has another ID, or no labels.
+fn refuse_unsupported(request: &GenerateKeyRequest) -> Result<()> {
+    let reason = if request.key_id.is_some() {
+        "key_id can't be chosen: the server gives each new key its ID"
+    } else if !request.labels.is_empty() {
+        "labels are not supported"
+    } else {
+        return Ok(());
+    };
+    Err(ApiError::BadRequest(reason.to_string()))
 }
 
 /// Get key metadata
@@ -1042,6 +1056,12 @@ pub async fn sign_data(
         _ if !key.policy.can_sign => Err(ApiError::KeyUsage(
             "the key's usage policy does not allow signing".to_string(),
         )),
+        key_type if !signs_with(key_type, request.hash_algorithm.as_deref()) => {
+            Err(ApiError::BadRequest(
+                "hash_algorithm can't be chosen: each kind of key signs with its own hash"
+                    .to_string(),
+            ))
+        }
         KeyType::Ed25519 => ed25519::Ed25519Engine::sign(private_key, &data)
             .map(|sig| (sig, "ED25519"))
             .map_err(|e| ApiError::Internal(format!("Signing failed: {}", e))),
@@ -1100,6 +1120,20 @@ pub async fn sign_data(
         signature: BASE64.encode(&signature),
         algorithm: algorithm.to_string(),
     }))
+}
+
+/// Whether the signatures of these keys have the hash that the client asks for, if any.
+fn signs_with(key_type: KeyType, hash_algorithm: Option<&str>) -> bool {
+    let Some(wanted) = hash_algorithm else {
+        return true;
+    };
+    let own = match key_type {
+        KeyType::EcdsaP256 | KeyType::Rsa2048 | KeyType::Rsa3072 | KeyType::Rsa4096 => "SHA256",
+        KeyType::EcdsaP384 => "SHA384",
+        // Its hash is a part of Ed25519, and has no name here.
+        _ => return false,
+    };
+    wanted.replace(['-', '_'], "").eq_ignore_ascii_case(own)
 }
 
 /// Verify signature

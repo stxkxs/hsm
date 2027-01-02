@@ -1,32 +1,10 @@
-# FIPS 140-3 Compliance
+# FIPS 140-3
 
-HSM includes a FIPS 140-3 validation-ready cryptographic module for regulated environments.
+FIPS 140-3 is the U.S. government standard for cryptographic modules. The HSM is not validated, and `hsm-server` has no FIPS mode. It doesn't start if `HSM_FIPS_MODE` is on.
 
-## Overview
+The crate `hsm-crypto-engine` has a module `fips` with parts for such a mode: lists of the approved algorithms, self-tests, and a random number generator. A program can ask it whether an algorithm is approved. The other functions of the crate don't ask, so they accept every algorithm. This page describes the module.
 
-FIPS 140-3 is the U.S. government standard for cryptographic modules. When FIPS mode is enabled:
-
-- Only NIST-approved algorithms are available
-- Power-on self-tests (POST) run at startup
-- Continuous RNG health monitoring is active
-- All cryptographic operations are audit logged
-
-## Enabling FIPS Mode
-
-### Environment Variable
-
-```bash
-HSM_FIPS_MODE=true hsm-server
-```
-
-### Configuration File
-
-```toml
-[fips]
-enabled = true
-```
-
-### Programmatic
+## Starting the Module
 
 ```rust
 use hsm_crypto_engine::fips::FipsMode;
@@ -109,7 +87,7 @@ assert!(fips.self_test_passed());
 
 ## Non-Approved Algorithms
 
-These algorithms are **not available** in FIPS mode:
+For these algorithms, `require_approved` returns an error:
 
 - ChaCha20 / ChaCha20-Poly1305
 - BLAKE2 / BLAKE3
@@ -134,7 +112,7 @@ fips.require_for_operation(Algorithm::Sha1, false)?; // error!
 
 ### Power-On Self-Tests (POST)
 
-Run automatically at startup:
+`FipsMode::initialize()` runs them, and returns an error if one fails:
 
 | Test | Description |
 |------|-------------|
@@ -153,17 +131,14 @@ Triggered on-demand or after errors:
 fips.run_conditional_test()?;
 ```
 
-### Continuous RNG Testing
+### Random Number Generator
 
-The DRBG performs continuous health checks:
-
-- Consecutive outputs must differ
-- Automatic reseeding at 2^20 requests
-- Health check failure enters error state
+- When it starts, the DRBG checks that two outputs in a row differ. Otherwise, `FipsMode::initialize()` returns an error.
+- It takes fresh entropy after 2^20 requests.
 
 ## Module Integrity
 
-On startup, the module verifies its own integrity:
+`FipsMode::initialize()` also checks the integrity of the module. If this check fails, it only writes a warning to the log. A program can run the check itself:
 
 ```rust
 use hsm_crypto_engine::fips::IntegrityChecker;
@@ -182,14 +157,13 @@ let checker = IntegrityChecker::new()
 
 ## Audit Logging
 
-All cryptographic operations are logged in FIPS mode:
+A program can keep a log of what it does with the module. Nothing is logged by itself:
 
 ```rust
 use hsm_crypto_engine::fips::{FipsAuditLog, FipsAuditEventType};
 
 let log = FipsAuditLog::new();
 
-// events are logged automatically, or manually:
 log.log_success(FipsAuditEventType::KeyGeneration, Some("AES-256"));
 log.log_failure(FipsAuditEventType::AlgorithmNotApproved, "ChaCha20 rejected");
 
@@ -221,21 +195,15 @@ These events indicate potential security issues:
 
 ## Error Handling
 
-When FIPS mode detects a problem, it enters an error state:
+`FipsMode::initialize()` returns an error if a self-test fails. If one fails later, `run_conditional_test` returns an error, and the status changes to `Error`. The program has to stop its work then:
 
 ```rust
-// check status
-match fips.status() {
-    FipsStatus::Operational => { /* normal */ }
-    FipsStatus::SelfTestFailed => { /* POST failed */ }
-    FipsStatus::Error => {
-        let msg = fips.error_message();
-        // module is non-operational
-    }
+if fips.status() != FipsStatus::Operational {
+    return Err(fips.error_message().unwrap_or_default().into());
 }
 ```
 
-Recovery requires reinitialization:
+To start again, make a new `FipsMode`:
 
 ```rust
 let fips = FipsMode::initialize()?; // runs POST again
@@ -280,7 +248,7 @@ fips.generate_random(&mut random_bytes)?;
 
 ## Certification Status
 
-This module is designed to be **FIPS 140-3 validation-ready**. Formal CMVP certification requires:
+The module has no certificate. Formal CMVP certification requires:
 
 1. Submission to accredited testing laboratory
 2. Cryptographic algorithm validation (CAVP)
@@ -288,8 +256,6 @@ This module is designed to be **FIPS 140-3 validation-ready**. Formal CMVP certi
 4. CMVP review and certificate issuance
 
 Current status: **not yet submitted for validation**
-
-For environments requiring certified modules today, consider using HSM with a hardware backend that has existing FIPS certification.
 
 ## References
 
