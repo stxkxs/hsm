@@ -4,6 +4,7 @@
 
 use crate::console::Console;
 use crate::error::ApiError;
+use crate::measure::ClientNamespace;
 use crate::refusals::{log_all_numbers, log_failed_sign_in, FailedSignIns};
 use axum::{
     extract::{Request, State},
@@ -17,6 +18,7 @@ use hsm_auth::{
     RbacPolicy, Session, SessionId, SessionManager, SessionToken,
 };
 use hsm_key_manager::{DefaultKeyManager, KeyManager};
+use hsm_metrics::MetricsCollector;
 use hsm_time::Timestamp;
 use hsm_webhooks::WebhookRegistry;
 use std::sync::Arc;
@@ -52,6 +54,8 @@ pub struct AppState {
     /// before it is returned. `None` only in lightweight unit tests that do not
     /// exercise the audit path.
     pub audit: Option<Arc<AsyncAuditLogger>>,
+    /// Counts the operations. Whoever shows the metrics has to take them from here.
+    pub metrics: MetricsCollector,
     /// Each change holds this for reading until its result is logged.
     changes: Arc<RwLock<()>>,
     /// Start time for uptime calculation
@@ -73,6 +77,7 @@ impl AppState {
             webhooks: Arc::new(WebhookRegistry::new()),
             console: None,
             audit: None,
+            metrics: MetricsCollector::default(),
             changes: Arc::default(),
             start_time: std::time::Instant::now(),
         }
@@ -95,6 +100,7 @@ impl AppState {
             webhooks: Arc::new(WebhookRegistry::new()),
             console: None,
             audit: None,
+            metrics: MetricsCollector::default(),
             changes: Arc::default(),
             start_time: std::time::Instant::now(),
         }
@@ -189,16 +195,16 @@ pub async fn auth_middleware(
     };
 
     // Store identity and session in request extensions for handlers
+    let namespace = ClientNamespace(session.identity.namespace.clone());
     parts.extensions.insert(session.identity);
     parts.extensions.insert(CurrentSession {
         id: session.id,
         created_at: session.created_at,
     });
 
-    // Increment metrics
-    metrics::counter!("rest_api.requests.authenticated").increment(1);
-
-    Ok(next.run(Request::from_parts(parts, body)).await)
+    let mut response = next.run(Request::from_parts(parts, body)).await;
+    response.extensions_mut().insert(namespace);
+    Ok(response)
 }
 
 /// Why a request has no valid session
@@ -273,13 +279,6 @@ pub async fn request_tracking_middleware(request: Request, next: Next) -> Respon
             .parse()
             .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
     );
-
-    // Record metrics
-    metrics::histogram!("rest_api.request.duration_ms", "method" => method.to_string(), "path" => path.clone())
-        .record(duration.as_millis() as f64);
-
-    metrics::counter!("rest_api.requests.total", "method" => method.to_string(), "status" => response.status().as_u16().to_string())
-        .increment(1);
 
     tracing::info!(
         request_id = %request_id,

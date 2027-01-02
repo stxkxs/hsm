@@ -141,10 +141,9 @@ pub async fn log_refusals(
     let (mut parts, body) = request.into_parts();
     let route = parts.extract::<MatchedPath>().await.ok();
     let params = parts.extract::<RawPathParams>().await.ok();
-    let operation = operation(
-        &parts.method,
-        route.as_ref().map_or("", MatchedPath::as_str),
-    );
+    let route = route.as_ref().map_or("", MatchedPath::as_str);
+    let operation = operation(&parts.method, route)
+        .map_or_else(|| format!("{} {route}", parts.method), str::to_string);
     let origin = origin(&parts);
 
     let mut response = next.run(Request::from_parts(parts, body)).await;
@@ -195,9 +194,14 @@ fn certificate(request: &Parts) -> Option<String> {
     certificate.common_name.as_deref().map(beginning)
 }
 
-/// The name of an operation. If the server did not refuse it, its entry has the same.
-fn operation(method: &Method, route: &str) -> String {
-    let name = match (method.as_str(), route) {
+/// The name of an operation, in the audit log and in the metrics. `None` if it is none.
+///
+/// If the server did not refuse it, its entry in the audit log has the same name.
+pub(crate) fn operation(method: &Method, route: &str) -> Option<&'static str> {
+    Some(match (method.as_str(), route) {
+        ("POST", "/auth/login" | "/auth/dev-login") => "login",
+        ("POST", "/auth/logout") => "logout",
+        ("GET" | "HEAD", "/auth/me") => "me",
         ("GET" | "HEAD", "/keys") => "list_keys",
         ("GET" | "HEAD", "/keys/{key_id}") => "get_key",
         ("POST", "/keys") => "generate_key",
@@ -218,9 +222,8 @@ fn operation(method: &Method, route: &str) -> String {
         ("PUT", "/webhooks/{id}") => "update_webhook",
         ("DELETE", "/webhooks/{id}") => "delete_webhook",
         ("POST", "/webhooks/{id}/test") => "test_webhook",
-        _ => return format!("{method} {route}"),
-    };
-    name.to_string()
+        _ => return None,
+    })
 }
 
 /// The first [`TEXT_LIMIT`] characters

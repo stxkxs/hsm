@@ -3,6 +3,7 @@
 //! Handler functions for each REST endpoint.
 
 use crate::error::{ApiError, Result};
+use crate::measure::UsedKey;
 use crate::middleware::{check_client_rate, AppState, CurrentSession};
 use crate::refusals::{log_failed_sign_in, origin};
 use crate::types::{
@@ -390,10 +391,7 @@ pub async fn login(State(state): State<AppState>, parts: Parts) -> Result<Json<L
     };
     check_client_rate(&state, &identity)?;
 
-    let response = begin_session(&state, identity, certificate, &parts).await?;
-    metrics::counter!("rest_api.auth.login").increment(1);
-
-    Ok(response)
+    begin_session(&state, identity, certificate, &parts).await
 }
 
 /// Whether the page of another website makes this request. Browsers say that in headers, which
@@ -460,10 +458,7 @@ pub async fn dev_login(
         format!("dev-{}", uuid::Uuid::new_v4()),
     );
 
-    let response = begin_session(&state, identity, None, &parts).await?;
-    metrics::counter!("rest_api.auth.dev_login").increment(1);
-
-    Ok(response)
+    begin_session(&state, identity, None, &parts).await
 }
 
 /// Begin the session of a client that has proven who it is.
@@ -550,8 +545,6 @@ pub async fn logout(
     )
     .await?;
 
-    metrics::counter!("rest_api.auth.logout").increment(1);
-
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -612,7 +605,7 @@ pub async fn generate_key(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
     Json(request): Json<GenerateKeyRequest>,
-) -> Result<(StatusCode, Json<GenerateKeyResponse>)> {
+) -> Result<(StatusCode, Extension<UsedKey>, Json<GenerateKeyResponse>)> {
     // Authorization: RBAC (layer 2) + namespace isolation (layer 1).
     require_rbac(&state, &identity, Permission::GenerateKey)?;
     let namespace = resolve_namespace(&state, &identity, request.namespace.as_deref())?;
@@ -677,9 +670,11 @@ pub async fn generate_key(
         created_at: hsm_time::Timestamp::now().to_rfc3339(),
     };
 
-    metrics::counter!("rest_api.keys.generated").increment(1);
-
-    Ok((StatusCode::CREATED, Json(response)))
+    Ok((
+        StatusCode::CREATED,
+        Extension(UsedKey(key_type)),
+        Json(response),
+    ))
 }
 
 /// Refuse what the HSM can't do for a new key. Otherwise, the client would only notice later
@@ -803,8 +798,6 @@ pub async fn delete_key(
             _ => ApiError::Internal(format!("Key deletion failed: {}", e)),
         })?;
 
-    metrics::counter!("rest_api.keys.deleted").increment(1);
-
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -813,7 +806,7 @@ pub async fn rotate_key(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
     Path(key_id): Path<String>,
-) -> Result<Json<GenerateKeyResponse>> {
+) -> Result<(Extension<UsedKey>, Json<GenerateKeyResponse>)> {
     tracing::info!(
         client = %identity.common_name,
         key_id = %key_id,
@@ -878,9 +871,7 @@ pub async fn rotate_key(
         created_at: hsm_time::Timestamp::now().to_rfc3339(),
     };
 
-    metrics::counter!("rest_api.keys.rotated").increment(1);
-
-    Ok(Json(response))
+    Ok((Extension(UsedKey(new_key.key_type)), Json(response)))
 }
 
 /// Query parameters for listing keys
@@ -1012,7 +1003,7 @@ pub async fn sign_data(
     Extension(identity): Extension<ClientIdentity>,
     Path(key_id): Path<String>,
     Json(request): Json<SignRequest>,
-) -> Result<Json<SignResponse>> {
+) -> Result<(Extension<UsedKey>, Json<SignResponse>)> {
     tracing::info!(
         client = %identity.common_name,
         key_id = %key_id,
@@ -1114,12 +1105,11 @@ pub async fn sign_data(
     )
     .await?;
 
-    metrics::counter!("rest_api.crypto.sign").increment(1);
-
-    Ok(Json(SignResponse {
+    let response = SignResponse {
         signature: BASE64.encode(&signature),
         algorithm: algorithm.to_string(),
-    }))
+    };
+    Ok((Extension(UsedKey(key.key_type)), Json(response)))
 }
 
 /// Whether the signatures of these keys have the hash that the client asks for, if any.
@@ -1144,7 +1134,7 @@ pub async fn verify_signature(
     Extension(identity): Extension<ClientIdentity>,
     Path(key_id): Path<String>,
     Json(request): Json<VerifyRequest>,
-) -> Result<Json<VerifyResponse>> {
+) -> Result<(Extension<UsedKey>, Json<VerifyResponse>)> {
     tracing::info!(
         client = %identity.common_name,
         key_id = %key_id,
@@ -1223,9 +1213,10 @@ pub async fn verify_signature(
     )
     .await;
 
-    metrics::counter!("rest_api.crypto.verify").increment(1);
-
-    Ok(Json(VerifyResponse { valid }))
+    Ok((
+        Extension(UsedKey(key.key_type)),
+        Json(VerifyResponse { valid }),
+    ))
 }
 
 /// Record a verify outcome best-effort. Logs success when `valid`, otherwise a
@@ -2081,7 +2072,7 @@ mod tests {
         let state = test_state();
         let admin = admin_identity();
 
-        let (status, response) = generate_key(
+        let (status, _, response) = generate_key(
             State(state),
             Extension(admin),
             Json(GenerateKeyRequest {

@@ -133,9 +133,6 @@ impl IntoResponse for ApiError {
             }
         };
 
-        // Increment error metrics
-        metrics::counter!("rest_api.errors", "status" => status.as_u16().to_string(), "error" => error_code.to_string()).increment(1);
-
         let body = Json(ErrorResponse {
             error: error_code.to_string(),
             message,

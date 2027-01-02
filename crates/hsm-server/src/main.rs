@@ -6,7 +6,7 @@
 //! This binary provides:
 //! - REST API for key management and cryptographic operations
 //! - Web console for browsers, if `--console-dir` names its folder
-//! - Prometheus metrics endpoint (real metrics from the metrics crate)
+//! - Prometheus metrics: operations, errors, keys and sessions
 //! - Health and readiness probes with subsystem checks
 //! - Optional TLS for REST API
 //!
@@ -34,7 +34,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use clap::Parser;
-use hsm_metrics::MetricsCollector;
+use hsm_metrics::{Inventory, KeyCount, MetricsCollector};
 use prometheus::TextEncoder;
 use secrecy::SecretSlice;
 use std::ffi::OsString;
@@ -453,10 +453,6 @@ async fn main() -> Result<()> {
     let console = args.console_dir.as_deref().map(Console::load).transpose();
     let console = console.context("HSM_CONSOLE_DIR does not have the web console")?;
 
-    // Initialize metrics collector
-    let metrics_collector =
-        MetricsCollector::new().context("Failed to initialize metrics collector")?;
-
     // Initialize components
     let session_manager = Arc::new(SessionManager::new(args.session_timeout));
     tokio::spawn(remove_expired_sessions(session_manager.clone()));
@@ -489,13 +485,17 @@ async fn main() -> Result<()> {
     // Build REST API router
     let rest_app = hsm_rest_api::create_router(app_state.clone());
 
-    // Build metrics/health router with real metrics
-    let server_state = ServerState {
-        metrics: metrics_collector,
-        session_manager: session_manager.clone(),
-        key_manager: key_manager.clone(),
-    };
-    let metrics_app = create_metrics_router(server_state);
+    // Build metrics/health router. The REST API counts the operations.
+    let metrics = app_state.metrics.clone();
+    let (keys, sessions) = (key_manager.clone(), session_manager.clone());
+    metrics
+        .show_inventory(move || inventory(&keys, &sessions))
+        .context("Failed to initialize the metrics")?;
+    let metrics_app = create_metrics_router(ServerState {
+        metrics,
+        session_manager,
+        key_manager,
+    });
 
     // Start REST API server
     let rest_addr: SocketAddr = format!("0.0.0.0:{}", args.rest_port).parse()?;
@@ -845,7 +845,22 @@ fn init_logging(args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Create the metrics/health router with real Prometheus metrics
+/// Count the keys and the sessions.
+fn inventory(keys: &DefaultKeyManager, sessions: &SessionManager) -> Inventory {
+    let keys = keys.count_keys().into_iter();
+    let keys = keys.map(|((namespace, key_type, state), count)| KeyCount {
+        namespace,
+        key_type: key_type.name(),
+        state: state.name(),
+        count,
+    });
+    Inventory {
+        keys: keys.collect(),
+        sessions: sessions.active_session_count(),
+    }
+}
+
+/// Create the metrics/health router
 fn create_metrics_router(state: ServerState) -> axum::Router {
     use axum::{routing::get, Router};
 
@@ -872,7 +887,7 @@ async fn liveness_handler() -> Response {
         .into_response()
 }
 
-/// Metrics endpoint handler — exports real Prometheus metrics
+/// Metrics endpoint handler
 async fn metrics_handler(State(state): State<ServerState>) -> Response {
     let encoder = TextEncoder::new();
     let metric_families = state.metrics.gather();
