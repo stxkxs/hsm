@@ -108,7 +108,7 @@ export function OperationResult({
               </Badge>
             ) : typeof value === "string" && value.length > 50 ? (
               <div className="relative">
-                <pre className="rounded-lg bg-muted p-3 text-sm font-mono overflow-x-auto break-all whitespace-pre-wrap">
+                <pre className="rounded-lg bg-muted p-4 pr-14 text-sm font-mono overflow-x-auto break-all whitespace-pre-wrap">
                   {value}
                 </pre>
                 <Button
