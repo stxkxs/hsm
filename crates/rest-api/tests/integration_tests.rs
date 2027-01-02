@@ -1924,6 +1924,97 @@ async fn test_purpose_is_reported_as_created() {
     }
 }
 
+/// The server gives a new key its ID, and keys have no labels. A client that asks for one of
+/// them learns that, instead of getting a key without it.
+#[tokio::test]
+async fn test_a_chosen_id_and_labels_are_refused() {
+    let state = test_app_state();
+    let operator = create_test_session(&state, "operator", vec![Role::Operator]);
+    let create = async |name: &str, value: serde_json::Value| {
+        let mut body = serde_json::json!({ "algorithm": "ED25519", "purpose": "SIGN" });
+        body[name] = value;
+        call(&state, &operator, Method::POST, "/keys", body).await
+    };
+
+    for (name, value) in [
+        ("key_id", serde_json::json!("my-key")),
+        ("key_id", serde_json::json!("")),
+        ("labels", serde_json::json!({ "env": "prod" })),
+    ] {
+        let (status, answer) = create(name, value.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {value}");
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.contains(name), "{message}");
+    }
+    let (_, list) = call(
+        &state,
+        &operator,
+        Method::GET,
+        "/keys",
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(list["total"], 0);
+
+    // These ask for nothing. Some clients always send them.
+    for (name, value) in [
+        ("key_id", serde_json::Value::Null),
+        ("labels", serde_json::json!({})),
+    ] {
+        let (status, _) = create(name, value).await;
+        assert_eq!(status, StatusCode::CREATED, "{name}");
+    }
+}
+
+/// Each kind of key has its own hash. A client that asks for another one learns that, instead
+/// of getting a signature that it can't use.
+#[tokio::test]
+async fn test_another_hash_is_refused() {
+    let state = test_app_state();
+    let operator = create_test_session(&state, "operator", vec![Role::Operator]);
+    let post = async |uri: &str, body: serde_json::Value| {
+        call(&state, &operator, Method::POST, uri, body).await
+    };
+
+    for (algorithm, own, others) in [
+        ("ED25519", &[][..], &["SHA-256", "SHA-512", ""][..]),
+        (
+            "ECDSA_P256",
+            &["SHA-256", "sha256", "SHA_256"],
+            &["SHA-512", "SHA3-256", ""],
+        ),
+        ("ECDSA_P384", &["SHA-384"], &["SHA-256"]),
+        ("RSA2048", &["SHA-256"], &["SHA-512"]),
+    ] {
+        let request = serde_json::json!({ "algorithm": algorithm, "purpose": "SIGN" });
+        let (_, key) = post("/keys", request).await;
+        let uri = format!("/keys/{}", key["key_id"].as_str().unwrap());
+        let sign = async |hash: &str| {
+            let request = serde_json::json!({ "data": "SGVsbG8=", "hash_algorithm": hash });
+            post(&format!("{uri}/sign"), request).await
+        };
+
+        for hash in own {
+            let (status, answer) = sign(hash).await;
+            assert_eq!(status, StatusCode::OK, "{algorithm} with {hash}");
+            let request =
+                serde_json::json!({ "data": "SGVsbG8=", "signature": answer["signature"] });
+            let (_, answer) = post(&format!("{uri}/verify"), request).await;
+            assert_eq!(answer["valid"], true, "{algorithm} with {hash}");
+        }
+        for hash in others {
+            let (status, answer) = sign(hash).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{algorithm} with \"{hash}\""
+            );
+            let message = answer["message"].as_str().unwrap();
+            assert!(message.contains("hash_algorithm"), "{message}");
+        }
+    }
+}
+
 /// Who looks a key up gets its public key, which verifies its signatures without the server.
 #[tokio::test]
 async fn test_public_key_is_reported_as_created() {

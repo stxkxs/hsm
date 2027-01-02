@@ -40,6 +40,9 @@ const (
 )
 
 // GenerateKeyRequest represents a request to generate a new key.
+//
+// The server gives each new key its ID, and keys have no labels: it refuses a request with a KeyID
+// or Labels.
 type GenerateKeyRequest struct {
 	KeyID     string            `json:"key_id,omitempty"`
 	Algorithm KeyAlgorithm      `json:"algorithm"`
@@ -86,6 +89,9 @@ type ListKeysOptions struct {
 }
 
 // SignRequest represents a request to sign data.
+//
+// Each kind of key signs with its own hash: SHA-256 (P-256, RSA), SHA-384 (P-384) or the one in
+// Ed25519. The server refuses a request with another HashAlgorithm.
 type SignRequest struct {
 	Data          string `json:"data"`
 	HashAlgorithm string `json:"hash_algorithm,omitempty"`

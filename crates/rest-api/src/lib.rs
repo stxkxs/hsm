@@ -115,7 +115,10 @@
 //! ### Public keys
 //!
 //! Every answer about a key has its `public_key`, in base64. With it, everybody can check the
-//! key's signatures without the server. The formats are:
+//! key's signatures without the server.
+//!
+//! Each kind of key signs with its own hash. A request to sign needs no `hash_algorithm`, and the
+//! server answers 400 if it names another hash. The formats are:
 //!
 //! | Algorithm                       | Public key                         | Signature                  |
 //! |---------------------------------|------------------------------------|----------------------------|

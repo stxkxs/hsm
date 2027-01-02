@@ -47,13 +47,18 @@ class KeyState(str, Enum):
 class GenerateKeyRequest(BaseModel):
     """Request to generate a new key."""
 
-    key_id: str | None = Field(default=None, description="Unique key identifier")
+    key_id: str | None = Field(
+        default=None,
+        description="Not supported: the server gives each new key its ID, and refuses this field",
+    )
     algorithm: KeyAlgorithm = Field(..., description="Key algorithm")
     purpose: KeyPurpose = Field(default=KeyPurpose.GENERAL, description="Key purpose")
     namespace: str | None = Field(
         default=None, description="Namespace for the key (default: the client's own namespace)"
     )
-    labels: dict[str, str] = Field(default_factory=dict, description="Key labels")
+    labels: dict[str, str] = Field(
+        default_factory=dict, description="Not supported: the server refuses a request with labels"
+    )
 
 
 class GenerateKeyResponse(BaseModel):
@@ -106,7 +111,10 @@ class SignRequest(BaseModel):
     """Request to sign data."""
 
     data: str = Field(..., description="Data to sign (base64)")
-    hash_algorithm: str | None = Field(default=None, description="Hash algorithm")
+    hash_algorithm: str | None = Field(
+        default=None,
+        description="Not needed: each kind of key has its own hash, and the server refuses others",
+    )
 
 
 class SignResponse(BaseModel):

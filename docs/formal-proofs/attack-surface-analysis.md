@@ -63,7 +63,7 @@ This document lists every way into the HSM and what limits it. [threat-model.md]
 
 ## Settings
 
-The server takes its settings from command-line options and environment variables. It accepts `--config`, but does not read the file. The formats and checks in `crates/config` are not used by the server.
+The server takes its settings from command-line options and environment variables. The formats and checks in `crates/config` are not used by the server. It doesn't start if a variable asks for something that it can't do: a cluster, a FIPS mode or a setting of `crates/config`.
 
 `HSM_CLIENTS_FILE` names the list of clients, a TOML file that gives each one its namespace and roles. The server reads it once, when it starts, and does not start if the list has a mistake. [authentication.md](../authentication.md) describes it.
 

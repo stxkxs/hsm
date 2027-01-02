@@ -301,91 +301,27 @@ The HSM is built as a modular monolith with 24 independent crates organized into
 
 ## Configuration
 
-### Configuration File
+Every setting is an environment variable or the option of the same name: `HSM_REST_PORT` is
+`--rest-port`. There is no configuration file. `hsm-server --help` describes all settings. The server
+doesn't start if a variable asks for something that it can't do: a [cluster](docs/clustering.md), a
+[FIPS mode](docs/fips-compliance.md), or a setting of `crates/config` such as `HSM_SERVER__PORT`.
 
-Create `config.yaml`:
-
-```yaml
-server:
-  host: "0.0.0.0"
-  port: 50051
-  max_connections: 1000
-  timeout_seconds: 30
-  tls_enabled: true
-  tls_cert_path: "/etc/hsm/server-cert.pem"
-  tls_key_path: "/etc/hsm/server-key.pem"
-  tls_ca_cert_path: "/etc/hsm/ca-cert.pem"
-
-storage:
-  backend: "encrypted_file"
-  data_dir: "/var/lib/hsm"
-  cache_size_bytes: 104857600  # 100 MB
-  wal_enabled: true
-  sync_mode: "full"  # full | normal | none
-
-security:
-  key_derivation_iterations: 100000
-  encryption_at_rest: true
-  encryption_algorithm: "aes256gcm"
-  session_timeout_seconds: 3600
-  max_auth_attempts: 5
-  lockout_duration_seconds: 300
-  audit_log_enabled: true
-  audit_log_path: "/var/log/hsm/audit.log"
-  require_strong_passwords: true
-  min_password_length: 12
-
-logging:
-  level: "info"  # trace | debug | info | warn | error
-  format: "json"
-  output: "both"  # console | file | both
-  file_path: "/var/log/hsm/hsm.log"
-  max_file_size_bytes: 104857600
-  max_backup_files: 10
-
-metrics:
-  enabled: true
-  format: "prometheus"
-  listen_addr: "0.0.0.0"
-  listen_port: 9090
-  collection_interval_seconds: 60
-  enable_histograms: true
-  histogram_buckets: [0.001, 0.01, 0.1, 1.0, 10.0]
-
-namespaces:
-  default:
-    description: "Default namespace"
-    max_keys: 10000
-    access_control:
-      allowed_ips: []
-      denied_ips: []
-      max_concurrent_sessions: 100
-```
-
-### Environment Variables
-
-Override configuration via environment variables:
-
-```bash
-export HSM_SERVER__PORT=50051
-export HSM_STORAGE__DATA_DIR=/var/lib/hsm
-export HSM_SECURITY__SESSION_TIMEOUT_SECONDS=7200
-```
-
-### Presets
-
-Use configuration presets for common scenarios:
-
-```rust
-// Development (insecure, fast)
-HsmConfig::development()
-
-// Production (secure defaults)
-HsmConfig::production()
-
-// Testing (in-memory, minimal)
-HsmConfig::test()
-```
+| Environment variable | Meaning | Default |
+|---|---|---|
+| `HSM_TLS_CERT`, `HSM_TLS_KEY` | Certificate and private key of the server | None, required |
+| `HSM_TLS_CA` | Authority that signs the certificates of the clients | None, required |
+| `HSM_CLIENTS_FILE` | List of the clients that may sign in ([authentication.md](docs/authentication.md)) | None: nobody can sign in |
+| `HSM_DATA_DIR` | Directory of the encrypted keys | None: a restart loses all keys |
+| `HSM_MASTER_KEY_SHARES_DIR`, `HSM_MASTER_KEY_FILE` or `HSM_MASTER_KEY` | Source of the master key. `HSM_DATA_DIR` needs one of them | None |
+| `HSM_AUDIT_DIR` | Directory of the audit log | `/data/hsm/audit` |
+| `HSM_REST_PORT` | Port of the REST API | `8443` |
+| `HSM_METRICS_PORT` | Port of the metrics and health checks | `9090` |
+| `HSM_SESSION_TIMEOUT` | Lifetime of a session in seconds | `3600` |
+| `HSM_MAX_CONNECTIONS` | Most connections at the same time | `1000` |
+| `HSM_TLS_HANDSHAKE_TIMEOUT` | Most seconds that a TLS handshake can take | `10` |
+| `HSM_LOG_LEVEL` | `trace`, `debug`, `info`, `warn` or `error` | `info` |
+| `HSM_JSON_LOGS` | `true` writes the log as JSON | `false` |
+| `HSM_ALLOW_INSECURE_TRANSPORT` | `true` lets the server start without certificates, only for development | `false` |
 
 ## Documentation
 
@@ -479,81 +415,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Kubernetes
 
-```yaml
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: hsm
-spec:
-  serviceName: hsm
-  replicas: 3
-  selector:
-    matchLabels:
-      app: hsm
-  template:
-    metadata:
-      labels:
-        app: hsm
-    spec:
-      containers:
-      - name: hsm
-        image: stxkxs/hsm:latest
-        ports:
-        - containerPort: 50051
-          name: grpc
-        - containerPort: 9090
-          name: metrics
-        volumeMounts:
-        - name: data
-          mountPath: /var/lib/hsm
-        - name: config
-          mountPath: /etc/hsm
-        env:
-        - name: HSM_STORAGE__DATA_DIR
-          value: /var/lib/hsm
-        livenessProbe:
-          httpGet:
-            path: /health/live
-            port: 8080
-          initialDelaySeconds: 30
-          periodSeconds: 10
-        readinessProbe:
-          httpGet:
-            path: /health/ready
-            port: 8080
-          initialDelaySeconds: 10
-          periodSeconds: 5
-      volumes:
-      - name: config
-        configMap:
-          name: hsm-config
-  volumeClaimTemplates:
-  - metadata:
-      name: data
-    spec:
-      accessModes: ["ReadWriteOnce"]
-      resources:
-        requests:
-          storage: 10Gi
+[`deploy/kubernetes`](deploy/kubernetes) starts one server that keeps its keys on a volume.
+
+1. Build the image with the `Dockerfile`, and put its name into `statefulset.yaml`.
+2. Replace the certificates and the master key in `secret.yaml`.
+3. List your clients in `clients.toml` ([authentication.md](docs/authentication.md)).
+4. Start the server:
+
+```bash
+kubectl apply -k deploy/kubernetes
 ```
 
 ### Docker Compose
 
 ```yaml
-version: '3.8'
 services:
   hsm:
     build: .
     ports:
-      - "50051:50051"
+      - "8443:8443"
       - "9090:9090"
     volumes:
-      - ./data:/var/lib/hsm
-      - ./config.yaml:/etc/hsm/config.yaml:ro
+      - data:/data/hsm
       - ./certs:/etc/hsm/certs:ro
+      - ./clients.toml:/etc/hsm/clients.toml:ro
+      - ./master-key:/secrets/master-key:ro
     environment:
-      RUST_LOG: info
+      HSM_TLS_CERT: /etc/hsm/certs/server.crt
+      HSM_TLS_KEY: /etc/hsm/certs/server.key
+      HSM_TLS_CA: /etc/hsm/certs/client-ca.crt
+      HSM_CLIENTS_FILE: /etc/hsm/clients.toml
+      HSM_DATA_DIR: /data/hsm
+      HSM_MASTER_KEY_FILE: /secrets/master-key
+volumes:
+  data:
 ```
+
+The server runs as user 1000, which has to be able to read these files.
 
 ## Performance
 
@@ -579,8 +477,6 @@ cargo bench --workspace
 1. **Batch Operations**: Use batch APIs for multiple operations
 2. **Session Reuse**: Keep sessions alive to avoid re-authentication
 3. **Connection Pooling**: Maintain persistent gRPC connections
-4. **Disable Sync Writes**: Set `sync_mode: "normal"` for non-critical data (testing only)
-5. **Tune Cache Size**: Increase `cache_size_bytes` for key-heavy workloads
 
 ## Development
 
@@ -610,7 +506,7 @@ hsm/
 │   ├── pkcs11-bridge/      # PKCS#11 interface
 │   ├── secrets/            # Secret management
 │   ├── kmip-server/        # KMIP protocol support
-│   ├── cluster/            # Raft-based high availability
+│   ├── cluster/            # Parts of a cluster, not used by the server
 │   ├── bridge-monitor/     # Cross-chain bridge monitoring
 │   └── time/               # Timestamps and durations
 ├── docs/
@@ -743,14 +639,14 @@ This HSM implementation can help meet requirements for:
 
 **HSM fails to start:**
 ```bash
-# Check logs
-tail -f /var/log/hsm/hsm.log
+# The server writes its log to the standard output. Its last line has the reason
+docker compose logs hsm
 
-# Verify configuration
-cargo run --bin hsm-server -- --config config.yaml --validate
+# List the settings
+cargo run --bin hsm-server -- --help
 
-# Check permissions
-ls -la /var/lib/hsm
+# Check permissions: the server has to be able to write here
+ls -la "$HSM_DATA_DIR" "$HSM_AUDIT_DIR"
 ```
 
 **Authentication failures:**

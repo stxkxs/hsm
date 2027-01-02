@@ -1133,7 +1133,8 @@ cargo bench
 
 ### Run HSM
 ```bash
-./target/release/hsm --config /etc/hsm/config.yaml
+HSM_TLS_CERT=server.crt HSM_TLS_KEY=server.key HSM_TLS_CA=client-ca.crt \
+HSM_CLIENTS_FILE=clients.toml ./target/release/hsm-server
 ```
 
 ### Generate Certificates (for testing)

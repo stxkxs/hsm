@@ -448,7 +448,11 @@ class HsmClient:
         data: bytes | str,
         hash_algorithm: str | None = None,
     ) -> SignResponse:
-        """Sign data with a key."""
+        """Sign data with a key.
+
+        Each kind of key signs with its own hash, so ``hash_algorithm`` isn't needed. The server
+        refuses the request if it names another one.
+        """
         body = {
             "data": normalize_to_base64(data),
         }

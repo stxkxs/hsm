@@ -263,6 +263,9 @@ fn rand_f64() -> f64 {
 }
 
 /// Key manager for convenient key operations.
+///
+/// The server gives each new key its ID, and keys have no labels. The methods that generate keys
+/// fail unless `key_id` is `None` and there are no `labels`.
 pub struct KeyManager {
     client: Arc<HsmClient>,
 }
@@ -631,6 +634,9 @@ impl HsmClient {
     }
 
     /// Sign data with a key.
+    ///
+    /// Each kind of key signs with its own hash, so `hash_algorithm` can be `None`. The server
+    /// refuses the request if it names another one.
     pub async fn sign(
         &self,
         key_id: &str,

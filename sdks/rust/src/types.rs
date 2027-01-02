@@ -64,12 +64,14 @@ impl std::fmt::Display for KeyState {
 /// Request to generate a new key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerateKeyRequest {
+    /// Not supported: the server gives each new key its ID, and refuses a request that names one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
     pub algorithm: KeyAlgorithm,
     pub purpose: KeyPurpose,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// Not supported: the server refuses a request with labels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<HashMap<String, String>>,
 }
@@ -128,6 +130,7 @@ pub struct ListKeysOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignRequest {
     pub data: String,
+    /// Not needed: each kind of key signs with its own hash, and the server refuses another one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash_algorithm: Option<String>,
 }
