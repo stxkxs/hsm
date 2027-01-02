@@ -1,143 +1,43 @@
-//! Hardware-Backed Security Module
+//! Protection of keys by hardware and by AWS KMS
 //!
-//! This crate provides hardware-backed key management using Trusted Execution Environments (TEEs).
-//! It implements secure key sealing, attestation, and remote signing for:
+//! [`HardwareBackend`] is the interface between the storage and the key manager on one side, and
+//! a trusted execution environment (TEE) on the other side.
 //!
-//! - **AWS Nitro Enclaves**: Hardware-isolated compute environments with KMS integration
-//! - **Intel SGX**: Software Guard Extensions with encrypted memory regions
-//! - **AMD SEV**: Secure Encrypted Virtualization with memory encryption
+//! | Feature     | Backend                 | What it does                                   |
+//! |-------------|-------------------------|------------------------------------------------|
+//! | `aws-nitro` | `NitroEnclaveBackend`   | Seals and unseals keys with AWS KMS            |
+//! | `intel-sgx` | `SgxBackend`            | Nothing. It can't be created                   |
+//! | `amd-sev`   | `SevBackend`            | Nothing. It can't be created                   |
 //!
-//! # Architecture
+//! No backend attests, verifies a report or signs. Those functions return
+//! [`HardwareError::NotImplemented`]. A sealed key isn't bound to the code of an enclave: who can
+//! unseal it is up to the policy of the KMS key.
 //!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────┐
-//! │                 Application Layer                       │
-//! │        (Key Manager, Storage, Crypto Engine)            │
-//! └────────────────────┬────────────────────────────────────┘
-//!                      │
-//! ┌────────────────────▼────────────────────────────────────┐
-//! │             HardwareBackend Trait                       │
-//! │  (seal_key, unseal_key, attest, remote_sign)            │
-//! └──────┬──────────────────┬──────────────────┬────────────┘
-//!        │                  │                  │
-//!   ┌────▼─────┐      ┌─────▼──────┐     ┌────▼──────┐
-//!   │   Nitro  │      │    SGX     │     │    SEV    │
-//!   │ Backend  │      │  Backend   │     │  Backend  │
-//!   └────┬─────┘      └─────┬──────┘     └────┬──────┘
-//!        │                  │                  │
-//!   ┌────▼─────┐      ┌─────▼──────┐     ┌────▼──────┐
-//!   │ AWS KMS  │      │SGX Enclave │     │ SEV API   │
-//!   │Envelope  │      │  Sealing   │     │  Sealing  │
-//!   │  Crypto  │      │            │     │           │
-//!   └──────────┘      └────────────┘     └───────────┘
-//! ```
+//! `hsm-server` doesn't use this crate.
 //!
-//! # Features
-//!
-//! - **Cryptographic Binding**: Sealed keys are bound to TEE measurements
-//! - **Remote Attestation**: Prove code integrity to external verifiers
-//! - **High Performance**: < 5ms remote signing latency
-//! - **Portable**: Abstract interface works across all TEE platforms
-//!
-//! # Usage
-//!
-//! Enable the backend you need via cargo features:
-//!
-//! ```toml
-//! [dependencies]
-//! hsm-hardware-backend = { version = "0.1", features = ["aws-nitro"] }
-//! ```
-//!
-//! ## AWS Nitro Enclaves Example
+//! # Example
 //!
 //! ```rust,no_run
 //! # #[cfg(feature = "aws-nitro")]
-//! # {
-//! use hsm_hardware_backend::{NitroEnclaveBackend, HardwareBackend, PlaintextKey, NitroConfig};
-//!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! use hsm_hardware_backend::{HardwareBackend, NitroConfig, NitroEnclaveBackend, PlaintextKey};
+//!
 //! let config = NitroConfig {
 //!     region: "us-east-1".to_string(),
 //!     kms_key_arn: "arn:aws:kms:us-east-1:123456789012:key/...".to_string(),
-//!     enclave_cid: Some(16),
-//!     verify_attestation: true,
+//!     enclave_cid: None,
+//!     verify_attestation: false,
+//!     expected_pcrs: None,
 //! };
-//!
 //! let backend = NitroEnclaveBackend::new(config).await?;
 //!
-//! // Seal a key
 //! let key = PlaintextKey::new(vec![0u8; 32]);
 //! let sealed = backend.seal_key(&key).await?;
-//!
-//! // Sign a message inside the enclave
-//! let signature = backend.remote_sign("key-1", b"message").await?;
+//! let unsealed = backend.unseal_key(&sealed).await?;
+//! assert_eq!(unsealed.as_bytes(), key.as_bytes());
 //! # Ok(())
 //! # }
-//! # }
 //! ```
-//!
-//! ## Intel SGX Example
-//!
-//! ```rust,no_run
-//! # #[cfg(feature = "intel-sgx")]
-//! # {
-//! use hsm_hardware_backend::{SgxBackend, HardwareBackend, SgxConfig};
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let config = SgxConfig {
-//!     enclave_path: "/path/to/enclave.signed.so".to_string(),
-//!     expected_mrenclave: None,
-//!     expected_mrsigner: None,
-//!     enable_remote_attestation: true,
-//!     ias_api_key: Some("your-ias-api-key".to_string()),
-//! };
-//!
-//! let backend = SgxBackend::new(config).await?;
-//!
-//! // Generate attestation
-//! let attestation = backend.attest(Some(b"nonce-12345")).await?;
-//! # Ok(())
-//! # }
-//! # }
-//! ```
-//!
-//! # Security Considerations
-//!
-//! ## Key Sealing
-//!
-//! Keys are sealed using TEE-specific mechanisms:
-//!
-//! - **AWS Nitro**: Envelope encryption with AWS KMS, bound to enclave PCRs
-//! - **Intel SGX**: MRSIGNER or MRENCLAVE sealing policies
-//! - **AMD SEV**: Platform-specific key derivation with attestation binding
-//!
-//! ## Attestation
-//!
-//! All backends support remote attestation with configurable policies:
-//!
-//! - Verify code measurements (hash of enclave/VM code)
-//! - Verify configuration measurements
-//! - Check for debug mode (reject debug enclaves in production)
-//! - Validate attestation signatures
-//!
-//! ## Memory Safety
-//!
-//! - All plaintext keys are zeroized on drop
-//! - Sensitive data never appears in logs or error messages
-//! - Constant-time comparisons for cryptographic operations
-//!
-//! # Performance
-//!
-//! Benchmark results on c5.xlarge (AWS) and SGX-enabled hardware:
-//!
-//! | Operation | AWS Nitro | Intel SGX | AMD SEV |
-//! |-----------|-----------|-----------|---------|
-//! | seal_key  | ~8ms      | ~2ms      | ~3ms    |
-//! | unseal_key| ~7ms      | ~1ms      | ~2ms    |
-//! | attest    | ~45ms     | ~150ms*   | ~10ms   |
-//! | remote_sign| ~4ms     | ~0.5ms    | ~1ms    |
-//!
-//! *Intel SGX remote attestation includes IAS roundtrip
 
 pub mod backend;
 pub mod error;

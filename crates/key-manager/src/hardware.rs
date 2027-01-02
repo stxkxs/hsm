@@ -1,12 +1,11 @@
 //! Hardware-backed key manager implementation
 //!
-//! This module provides a KeyManager implementation that uses hardware backends
-//! (AWS Nitro, Intel SGX, AMD SEV) for secure key storage and remote signing.
+//! This module provides a KeyManager implementation that lets a hardware backend seal its keys.
+//! Only sealing with AWS KMS is implemented: see [`hsm_hardware_backend`].
 //!
 //! # Features
 //!
-//! - **TEE-sealed keys**: Keys are cryptographically bound to TEE measurements
-//! - **Remote signing**: Signing operations delegated to hardware backend
+//! - **Sealed keys**: The hardware backend encrypts each key before it is stored
 //! - **Persistent storage**: Keys persist across restarts via HardwareStorageBackend
 //! - **Namespace isolation**: Same security guarantees as DefaultKeyManager
 //!
@@ -27,22 +26,22 @@
 //! let hw_config = NitroConfig {
 //!     region: "us-east-1".to_string(),
 //!     kms_key_arn: "arn:aws:kms:...".to_string(),
-//!     enclave_cid: Some(16),
-//!     verify_attestation: true,
+//!     enclave_cid: None,
+//!     verify_attestation: false,
 //!     expected_pcrs: None,
 //! };
-//! let hw_backend = NitroEnclaveBackend::new(hw_config).await?;
 //!
 //! // Create hardware storage
 //! let storage = HardwareStorageBackend::new(
 //!     PathBuf::from("/secure/keys"),
-//!     Box::new(hw_backend.clone())
+//!     Box::new(NitroEnclaveBackend::new(hw_config.clone()).await?)
 //! ).await?;
 //!
 //! // Create hardware key manager
+//! let hw_backend = NitroEnclaveBackend::new(hw_config).await?;
 //! let manager = HardwareKeyManager::new(storage, Box::new(hw_backend)).await?;
 //!
-//! // Generate a key (sealed by TEE)
+//! // Generate a key in this process, and seal it
 //! let spec = KeySpec {
 //!     key_type: KeyType::Ed25519,
 //!     namespace: "production".to_string(),
@@ -50,9 +49,6 @@
 //!     labels: std::collections::HashMap::new(),
 //! };
 //! let key_id = manager.generate_key_async(spec).await?;
-//!
-//! // Sign using hardware backend (< 5ms latency)
-//! let signature = manager.remote_sign_async(&key_id, "production", b"message").await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -74,8 +70,7 @@ use tokio::sync::{Mutex, MutexGuard};
 
 /// Hardware-backed key manager
 ///
-/// Stores keys using HardwareStorageBackend (TEE-sealed) and supports
-/// remote signing operations delegated to the hardware backend.
+/// Stores keys using HardwareStorageBackend, sealed by the hardware backend.
 pub struct HardwareKeyManager {
     pub(crate) storage: HardwareStorageBackend,
     /// Held while a stored key is read, changed and written. Otherwise a change could undo
@@ -208,7 +203,7 @@ impl HardwareKeyManager {
         Ok(key.id)
     }
 
-    /// Store keys using the hardware backend (they will be TEE-sealed): all of them, or none
+    /// Store keys using the hardware backend (it will seal them): all of them, or none
     async fn store_keys(&self, keys: &[&Key], namespace: &str) -> Result<()> {
         // Serialize keys to bytes for storage, and create their storage IDs from the string
         // representation of KeyId
@@ -250,7 +245,7 @@ impl HardwareKeyManager {
         self.store_keys(&[&key], namespace).await
     }
 
-    /// Load a key from hardware storage (unsealed by TEE), whatever its state
+    /// Load a key from hardware storage (unsealed), whatever its state
     async fn load_key(&self, key_id: &KeyId, namespace: &str) -> Result<Key> {
         let storage_key_id = hsm_storage::KeyId::new(key_id.as_string());
 
@@ -316,8 +311,7 @@ impl HardwareKeyManager {
 
     /// Remote sign using hardware backend
     ///
-    /// Delegates signing to the hardware backend for sub-5ms latency.
-    /// The key material never leaves the TEE.
+    /// No hardware backend can sign, so they all return an error.
     pub async fn remote_sign_async(
         &self,
         key_id: &KeyId,

@@ -84,14 +84,15 @@ pub struct NitroConfig {
     /// KMS key ARN for envelope encryption
     pub kms_key_arn: String,
 
-    /// Enclave CID (Context ID)
+    /// Enclave CID (Context ID). It has no effect.
     pub enclave_cid: Option<u32>,
 
-    /// Verify attestation on operations
+    /// Verify attestation on operations. It has to be false, because attestation isn't
+    /// implemented.
     pub verify_attestation: bool,
 }
 
-/// Intel SGX configuration
+/// Intel SGX configuration. There is no such backend: [`create_storage_backend`] refuses it.
 #[cfg(feature = "intel-sgx")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SgxConfig {
@@ -111,7 +112,7 @@ pub struct SgxConfig {
     pub ias_api_key: Option<String>,
 }
 
-/// AMD SEV configuration
+/// AMD SEV configuration. There is no such backend: [`create_storage_backend`] refuses it.
 #[cfg(feature = "amd-sev")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SevConfig {
@@ -151,8 +152,8 @@ impl StorageConfig {
                 nitro: Some(NitroConfig {
                     region: "us-east-1".to_string(),
                     kms_key_arn: "arn:aws:kms:us-east-1:123456789012:key/abcd1234".to_string(),
-                    enclave_cid: Some(16),
-                    verify_attestation: true,
+                    enclave_cid: None,
+                    verify_attestation: false,
                 }),
                 #[cfg(feature = "intel-sgx")]
                 sgx: None,
@@ -163,7 +164,7 @@ impl StorageConfig {
         }
     }
 
-    /// Example Intel SGX configuration
+    /// Example Intel SGX configuration, which [`create_storage_backend`] refuses
     #[cfg(feature = "intel-sgx")]
     pub fn example_intel_sgx() -> Self {
         Self {
@@ -187,7 +188,7 @@ impl StorageConfig {
         }
     }
 
-    /// Example AMD SEV configuration
+    /// Example AMD SEV configuration, which [`create_storage_backend`] refuses
     #[cfg(feature = "amd-sev")]
     pub fn example_amd_sev() -> Self {
         Self {
@@ -211,6 +212,11 @@ impl StorageConfig {
 }
 
 /// Create a storage backend from configuration
+///
+/// # Errors
+///
+/// Returns an error if the configuration names a hardware backend that isn't implemented (Intel
+/// SGX, AMD SEV) or asks for attestation.
 #[cfg(feature = "hardware")]
 pub async fn create_storage_backend(
     config: StorageConfig,
@@ -366,6 +372,28 @@ mod tests {
         let config = StorageConfig::example_aws_nitro();
         assert_eq!(config.backend_type, StorageBackendType::Hardware);
         assert!(config.hardware_config.is_some());
+    }
+
+    #[cfg(any(feature = "aws-nitro", feature = "intel-sgx", feature = "amd-sev"))]
+    #[tokio::test]
+    async fn hardware_that_is_not_implemented_is_refused() {
+        let configs = [
+            #[cfg(feature = "aws-nitro")]
+            {
+                let mut config = StorageConfig::example_aws_nitro();
+                let hardware = config.hardware_config.as_mut().unwrap();
+                hardware.nitro.as_mut().unwrap().verify_attestation = true;
+                config
+            },
+            #[cfg(feature = "intel-sgx")]
+            StorageConfig::example_intel_sgx(),
+            #[cfg(feature = "amd-sev")]
+            StorageConfig::example_amd_sev(),
+        ];
+        for config in configs {
+            let error = create_storage_backend(config).await.err().unwrap();
+            assert!(error.to_string().contains("Not implemented"), "{error}");
+        }
     }
 
     #[test]

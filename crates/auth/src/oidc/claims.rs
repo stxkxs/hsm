@@ -105,13 +105,18 @@ impl OidcClaims {
 }
 
 /// Claims mapper for converting OIDC claims to HSM identity
+///
+/// A person gets the roles that [`with_role_mapping`](Self::with_role_mapping) names for the
+/// values of the roles claim. A value has to be exactly the same: `hsm-admins` doesn't make
+/// anyone in `hsm-admins-test` an admin. People without such a value have no role, so they may
+/// do nothing.
 pub struct ClaimsMapper {
     /// Provider configuration
     config: OidcProviderConfig,
     /// Role mappings (claim value -> HSM role)
     role_mappings: HashMap<String, Role>,
-    /// Default role if no mapping found
-    default_role: Role,
+    /// Role of people without a mapped value, if they get one
+    default_role: Option<Role>,
     /// Default namespace
     default_namespace: String,
 }
@@ -122,7 +127,7 @@ impl ClaimsMapper {
         Self {
             config,
             role_mappings: HashMap::new(),
-            default_role: Role::User,
+            default_role: None,
             default_namespace: "default".to_string(),
         }
     }
@@ -133,9 +138,9 @@ impl ClaimsMapper {
         self
     }
 
-    /// Set default role
+    /// Set the role of everyone who signs in without a mapped value
     pub fn with_default_role(mut self, role: Role) -> Self {
-        self.default_role = role;
+        self.default_role = Some(role);
         self
     }
 
@@ -172,32 +177,18 @@ impl ClaimsMapper {
 
     /// Map claim values to HSM roles
     fn map_roles(&self, claims: &OidcClaims) -> Vec<Role> {
-        let mut roles = Vec::new();
+        let values = match self.config.roles_claim.as_deref() {
+            None | Some("groups") => claims.groups.clone(),
+            Some(claim) => claims.get_string_array_claim(claim),
+        };
+        let values = values.unwrap_or_default();
+        let mut roles: Vec<Role> = values
+            .iter()
+            .filter_map(|value| self.role_mappings.get(value).copied())
+            .collect();
 
-        // Get roles from configured claim
-        let claim_roles = self
-            .config
-            .roles_claim
-            .as_ref()
-            .and_then(|claim| claims.get_string_array_claim(claim))
-            .or_else(|| claims.groups.clone())
-            .unwrap_or_default();
-
-        // Map each claim value to a role
-        for claim_value in claim_roles {
-            if let Some(role) = self.role_mappings.get(&claim_value) {
-                roles.push(*role);
-            } else {
-                // Try to parse role from claim value
-                if let Some(role) = self.parse_role(&claim_value) {
-                    roles.push(role);
-                }
-            }
-        }
-
-        // Add default role if no roles found
         if roles.is_empty() {
-            roles.push(self.default_role);
+            roles.extend(self.default_role);
         }
 
         // Deduplicate
@@ -205,22 +196,6 @@ impl ClaimsMapper {
         roles.dedup();
 
         roles
-    }
-
-    /// Try to parse a role from a claim value
-    fn parse_role(&self, value: &str) -> Option<Role> {
-        let lower = value.to_lowercase();
-        if lower.contains("admin") {
-            Some(Role::Admin)
-        } else if lower.contains("operator") {
-            Some(Role::Operator)
-        } else if lower.contains("auditor") {
-            Some(Role::Auditor)
-        } else if lower.contains("user") {
-            Some(Role::User)
-        } else {
-            None
-        }
     }
 
     /// Validate required claims
@@ -259,6 +234,7 @@ impl ClaimsMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rbac::{Permission, RbacPolicy};
 
     fn create_test_claims() -> OidcClaims {
         OidcClaims {
@@ -305,6 +281,68 @@ mod tests {
 
         assert_eq!(identity.common_name, "John Doe");
         assert!(identity.roles.contains(&Role::Admin));
+    }
+
+    /// The roles of a person in these groups, if `hsm-admins` are admins
+    fn roles_of(mapper: ClaimsMapper, groups: &[&str]) -> Vec<Role> {
+        let mut claims = create_test_claims();
+        claims.groups = Some(groups.iter().map(ToString::to_string).collect());
+        let mapper = mapper.with_role_mapping("hsm-admins", Role::Admin);
+        mapper.map_to_identity(&claims).roles
+    }
+
+    fn mapper() -> ClaimsMapper {
+        ClaimsMapper::new(OidcProviderConfig::generic(
+            "https://example.com",
+            "client-id",
+        ))
+    }
+
+    #[test]
+    fn only_a_mapped_group_gives_a_role() {
+        assert_eq!(roles_of(mapper(), &["staff", "hsm-admins"]), [Role::Admin]);
+        for group in [
+            "admin",
+            "HSM-Admins",
+            "hsm-admins-eu",
+            " hsm-admins",
+            "not-an-administrator",
+            "operator",
+            "auditor",
+            "users",
+        ] {
+            assert_eq!(roles_of(mapper(), &[group]), [], "{group}");
+        }
+        assert_eq!(roles_of(mapper(), &[]), []);
+    }
+
+    #[test]
+    fn only_the_configured_claim_gives_roles() {
+        let config = OidcProviderConfig::generic("https://example.com", "client-id");
+        let config = config.with_roles_claim("hsm_roles");
+        let mapper = ClaimsMapper::new(config).with_role_mapping("hsm-admins", Role::Admin);
+        let mut claims = create_test_claims();
+        claims.groups = Some(vec!["hsm-admins".to_string()]);
+        assert_eq!(mapper.map_to_identity(&claims).roles, []);
+
+        let roles = serde_json::json!(["hsm-admins"]);
+        claims.custom.insert("hsm_roles".to_string(), roles);
+        assert_eq!(mapper.map_to_identity(&claims).roles, [Role::Admin]);
+    }
+
+    #[test]
+    fn people_without_a_role_may_do_nothing() {
+        let mut claims = create_test_claims();
+        claims.groups = None;
+        let identity = mapper().map_to_identity(&claims);
+        assert!(identity.validate().is_err());
+        for permission in Permission::all() {
+            let policy = RbacPolicy::new();
+            assert!(policy.require_any(&identity.roles, &permission).is_err());
+        }
+
+        let mapper = mapper().with_default_role(Role::Auditor);
+        assert_eq!(mapper.map_to_identity(&claims).roles, [Role::Auditor]);
     }
 
     #[test]

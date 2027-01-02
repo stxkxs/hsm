@@ -117,4 +117,4 @@ These crates have interfaces of their own. They matter only to a program that us
 | `crates/grpc-api` | gRPC | TLS is optional. Clients are identified by the `session-id` header. Without an authentication service, a release build refuses every request and a debug build allows everything. `src/validation.rs` limits the size of the fields |
 | `crates/kmip-server` | KMIP | The protocol only. A program has to supply the connection to an HSM |
 | `crates/pkcs11-bridge` | PKCS#11 | Has its own keys, in memory. It does not reach the keys of the server |
-| `crates/hardware-backend` | AWS Nitro, Intel SGX, AMD SEV | Each one is built only with its feature |
+| `crates/hardware-backend` | AWS KMS | Built only with the feature `aws-nitro`. Everyone whom AWS KMS allows to decrypt can unseal the keys: they are not bound to an enclave. There is no protection by Intel SGX or AMD SEV: those backends cannot be created |

@@ -23,11 +23,9 @@ updates:
     groups:
       rust-patch-and-minor:
         update-types: ["minor", "patch"]
-    # These 28 crates are every direct dependency `cargo upgrade --incompatible
-    # --dry-run` reports as held back, except sgx_types — whose only available bump is
-    # patch-level, so the resolver simply declines it and Dependabot produces nothing.
-    # Keep this in sync with that command: a crate listed there but not here means
-    # Dependabot opens a PR that cannot be merged.
+    # These crates are every direct dependency `cargo upgrade --incompatible --dry-run`
+    # reports as held back. Keep this in sync with that command: a crate listed there but
+    # not here means Dependabot opens a PR that cannot be merged.
     #
     # These crates are all pre-1.0, where a MINOR bump is the breaking one, so both
     # semver-minor and semver-major are blocked while patch releases (which carry the
@@ -121,8 +119,6 @@ updates:
       - dependency-name: "ed25519-dalek"
         update-types: ["version-update:semver-major"]
       - dependency-name: "x25519-dalek"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "sev"         # 8.x pulls rdrand 0.8, x86-only intrinsics
         update-types: ["version-update:semver-major"]
 
   # Standalone Rust client SDK. Deliberately outside the workspace (see `exclude` in

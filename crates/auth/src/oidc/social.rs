@@ -889,7 +889,10 @@ impl SocialLoginManager {
     }
 
     /// Parse Apple ID token to extract user info
-    pub fn parse_apple_id_token(&self, id_token: &str) -> Result<SocialUserInfo> {
+    ///
+    /// This doesn't check the signature. [`Self::complete_auth`] has the token from Apple itself,
+    /// over TLS.
+    fn parse_apple_id_token(&self, id_token: &str) -> Result<SocialUserInfo> {
         // Split JWT
         let parts: Vec<&str> = id_token.split('.').collect();
         if parts.len() != 3 {

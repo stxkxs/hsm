@@ -1,7 +1,7 @@
 //! Hardware-backed storage implementation
 //!
-//! This module provides storage backend integration with TEE-based hardware backends
-//! for cryptographically binding keys to trusted execution environments.
+//! This module stores keys that a hardware backend has sealed. Who can unseal them is up to that
+//! backend. Only sealing with AWS KMS is implemented: see [`hsm_hardware_backend`].
 //!
 //! # Architecture
 //!
@@ -16,7 +16,7 @@
 //! │                      ▼                             │
 //! │  ┌───────────────────────────────────────────────┐ │
 //! │  │  1. Call hw_backend.seal_key()                │ │
-//! │  │     - Encrypts with TEE-bound key             │ │
+//! │  │     - Encrypts the key                        │ │
 //! │  │     - Returns SealedKey                       │ │
 //! │  └───────────────────┬───────────────────────────┘ │
 //! │                      │                             │
@@ -37,48 +37,44 @@
 //!
 //! # Security Properties
 //!
-//! - **TEE Binding**: Keys can only be unsealed in the same TEE with matching measurements
 //! - **Confidentiality**: Key material never in plaintext on disk
-//! - **Integrity**: Checksums detect tampering
 //! - **Atomicity**: A new key file replaces the old one by a rename. There is no journal
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "hardware")]
-//! # {
-//! use hsm_storage::{HardwareStorageBackend, StorageBackend, KeyId};
+//! # #[cfg(feature = "aws-nitro")]
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! use hsm_storage::{HardwareStorageBackend, KeyId};
 //! use hsm_hardware_backend::{NitroEnclaveBackend, NitroConfig};
 //! use std::path::PathBuf;
 //!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! // Create hardware backend
 //! let hw_config = NitroConfig {
 //!     region: "us-east-1".to_string(),
 //!     kms_key_arn: "arn:aws:kms:...".to_string(),
-//!     enclave_cid: Some(16),
-//!     verify_attestation: true,
+//!     enclave_cid: None,
+//!     verify_attestation: false,
 //!     expected_pcrs: None,
 //! };
 //! let hw_backend = NitroEnclaveBackend::new(hw_config).await?;
 //!
 //! // Create storage with hardware backend
-//! let mut storage = HardwareStorageBackend::new(
+//! let storage = HardwareStorageBackend::new(
 //!     PathBuf::from("/secure/storage"),
 //!     Box::new(hw_backend)
 //! ).await?;
 //!
 //! // Create namespace
-//! storage.create_namespace("production")?;
+//! storage.create_namespace_async("production").await?;
 //!
-//! // Store key (automatically sealed by TEE)
+//! // Store key (automatically sealed)
 //! let key_id = KeyId::new("signing-key-001");
-//! storage.store_key(&key_id, b"secret key material", "production").await?;
+//! storage.store_key_async(&key_id, b"secret key material", "production").await?;
 //!
-//! // Load key (automatically unsealed by TEE)
-//! let key_data = storage.load_key(&key_id, "production").await?;
+//! // Load key (automatically unsealed)
+//! let key_data = storage.load_key_async(&key_id, "production").await?;
 //! # Ok(())
-//! # }
 //! # }
 //! ```
 
@@ -97,8 +93,7 @@ use hsm_hardware_backend::{HardwareBackend, PlaintextKey, SealedKey};
 
 /// Hardware-backed storage backend
 ///
-/// This backend integrates with TEE hardware backends (AWS Nitro, Intel SGX, AMD SEV)
-/// to provide cryptographically bound key storage.
+/// It lets a [`HardwareBackend`] seal each key, and stores what it returns.
 ///
 /// # Storage Format
 ///
@@ -702,12 +697,12 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let hw_backend = Box::new(MockHardwareBackend);
 
-        let mut storage = HardwareStorageBackend::new(temp_dir.path().to_path_buf(), hw_backend)
+        let storage = HardwareStorageBackend::new(temp_dir.path().to_path_buf(), hw_backend)
             .await
             .unwrap();
 
         // Create namespace
-        storage.create_namespace("test").unwrap();
+        storage.create_namespace_async("test").await.unwrap();
 
         // Store key
         let key_id = KeyId::new("test-key");
@@ -727,11 +722,11 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let hw_backend = Box::new(MockHardwareBackend);
 
-        let mut storage = HardwareStorageBackend::new(temp_dir.path().to_path_buf(), hw_backend)
+        let storage = HardwareStorageBackend::new(temp_dir.path().to_path_buf(), hw_backend)
             .await
             .unwrap();
 
-        storage.create_namespace("test").unwrap();
+        storage.create_namespace_async("test").await.unwrap();
 
         // Store multiple keys
         for i in 0..5 {
@@ -752,11 +747,11 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let hw_backend = Box::new(MockHardwareBackend);
 
-        let mut storage = HardwareStorageBackend::new(temp_dir.path().to_path_buf(), hw_backend)
+        let storage = HardwareStorageBackend::new(temp_dir.path().to_path_buf(), hw_backend)
             .await
             .unwrap();
 
-        storage.create_namespace("test").unwrap();
+        storage.create_namespace_async("test").await.unwrap();
 
         let key_id = KeyId::new("test-key");
         storage
