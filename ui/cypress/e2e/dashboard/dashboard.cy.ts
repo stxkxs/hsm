@@ -52,6 +52,15 @@ describe('Dashboard', () => {
     it('stat cards are clickable links', () => {
       cy.contains('Total Keys').closest('a').should('have.attr', 'href', '/keys')
     })
+
+    it('Active Keys leads to as many keys as it counts', () => {
+      cy.mockKeys(30)
+      cy.visit('/')
+
+      cy.contains('a', 'Active Keys').should('contain', '27').click()
+
+      cy.contains('27 of 27 keys').should('be.visible')
+    })
   })
 
   describe('Quick Actions', () => {

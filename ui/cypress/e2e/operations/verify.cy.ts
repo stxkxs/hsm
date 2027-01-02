@@ -78,6 +78,19 @@ describe('Verify Operation', () => {
     })
   })
 
+  describe('Keys after a Rotation', () => {
+    it('offers the old keys too, and says that they are inactive', () => {
+      cy.mockKeys(10)
+      cy.visit('/operations/verify')
+      cy.get('button[role="combobox"]').click()
+
+      cy.get('[role="option"]').should('have.length', 10)
+      cy.contains('[role="option"]', 'key-0010').should('contain', 'Inactive').click()
+
+      cy.get('button[role="combobox"]').should('contain', 'key-0010')
+    })
+  })
+
   describe('Input Fields', () => {
     it('accepts data input', () => {
       cy.get('textarea#data')

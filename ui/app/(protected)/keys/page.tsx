@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Plus, RefreshCw } from "lucide-react";
 import { Header } from "@/components/layout/header";
 import { PageContainer } from "@/components/layout/page-container";
@@ -8,6 +9,13 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { KeyList } from "@/components/keys/key-list";
 import { CreateKeyDialog } from "@/components/keys/create-key-dialog";
 import { DeleteKeyDialog } from "@/components/keys/delete-key-dialog";
@@ -19,15 +27,37 @@ import { searchKeys } from "@/lib/utils";
 const PAGE_SIZE = 100;
 
 export default function KeysPage() {
+  return (
+    <Suspense>
+      <Keys />
+    </Suspense>
+  );
+}
+
+/** Shows the keys that its address asks for: `/keys?status=active`, `/keys?namespace=production` */
+function Keys() {
+  const router = useRouter();
+  const params = useSearchParams();
+  const namespace = params.get("namespace") ?? undefined;
+  const status = ["active", "inactive"].find((name) => name === params.get("status")) ?? "all";
   const [search, setSearch] = useState("");
   const [rows, setRows] = useState(PAGE_SIZE);
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteKeyId, setDeleteKeyId] = useState<string | null>(null);
-  const { keys, isLoading, error: loadError, refetch } = useKeys();
+  const { keys, isLoading, error: loadError, refetch } = useKeys(namespace);
   const { success, error } = useToast();
 
-  const found = searchKeys(keys, search);
+  const found = searchKeys(keys, search).filter(
+    (key) => status === "all" || key.active === (status === "active")
+  );
   const shown = found.slice(0, rows);
+
+  const handleStatus = (value: string) => {
+    const next = new URLSearchParams(params);
+    next.set("status", value);
+    router.replace(`/keys?${next}`);
+    setRows(PAGE_SIZE);
+  };
 
   const handleRotate = async (keyId: string) => {
     try {
@@ -47,7 +77,9 @@ export default function KeysPage() {
     <>
       <Header
         title="Keys"
-        description="Manage cryptographic keys"
+        description={
+          namespace ? `Keys in the namespace ${namespace}` : "Manage cryptographic keys"
+        }
         action={
           <Button
             variant="primary"
@@ -60,7 +92,7 @@ export default function KeysPage() {
       />
       <PageContainer>
         <Card>
-          <div className="flex items-center justify-between gap-4 p-4 border-b">
+          <div className="flex items-center gap-4 p-4 border-b">
             <Input
               placeholder="Search keys..."
               value={search}
@@ -70,9 +102,20 @@ export default function KeysPage() {
               }}
               className="max-w-sm"
             />
+            <Select value={status} onValueChange={handleStatus}>
+              <SelectTrigger className="w-40" aria-label="Status">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All statuses</SelectItem>
+                <SelectItem value="active">Active</SelectItem>
+                <SelectItem value="inactive">Inactive</SelectItem>
+              </SelectContent>
+            </Select>
             <Button
               variant="ghost"
               size="icon"
+              className="ml-auto"
               onClick={refetch}
               disabled={isLoading}
             >

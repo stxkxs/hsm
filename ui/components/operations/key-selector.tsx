@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -18,6 +19,8 @@ interface KeySelectorProps {
   value: string;
   onChange: (value: string) => void;
   filterType?: "signing" | "encryption" | "all";
+  /** Also offer the keys that can't sign any more, such as the old one after a rotation */
+  includeInactive?: boolean;
   label?: string;
 }
 
@@ -31,6 +34,7 @@ const describeKey = (key: Key) => (
   <div className="flex items-center gap-2">
     <span className="font-mono text-xs">{truncateMiddle(key.key_id, 20)}</span>
     <span className="text-xs text-muted-foreground">({algorithmDisplayName(key.algorithm)})</span>
+    {!key.active && <Badge variant="secondary">Inactive</Badge>}
   </div>
 );
 
@@ -38,13 +42,14 @@ export function KeySelector({
   value,
   onChange,
   filterType = "all",
+  includeInactive = false,
   label = "Select Key",
 }: KeySelectorProps) {
   const [search, setSearch] = useState("");
   const { keys: allKeys, isLoading, error } = useKeys();
   const keys = allKeys.filter(
     (key) =>
-      key.active &&
+      (key.active || includeInactive) &&
       (filterType !== "signing" || signingAlgorithms.includes(key.algorithm)) &&
       (filterType !== "encryption" || encryptionAlgorithms.includes(key.algorithm))
   );
