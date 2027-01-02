@@ -122,11 +122,11 @@ The code compares secrets in constant time, and tests look for differences. [con
 
 - `Cargo.lock` pins the version and the checksum of every crate.
 - CI runs `cargo audit` and fails on known vulnerabilities and unsound crates. `.cargo/audit.toml` lists the exceptions with their reasons.
+- `ui/package-lock.json` pins the version and the checksum of every package of the web console. CI runs `npm audit` and fails on known vulnerabilities that are high or critical.
 
 **Limits**
 
-- `cargo audit` finds only what has been reported.
-- CI doesn't look for known vulnerabilities in the packages of the web console. `ui/package-lock.json` pins their versions and checksums.
+- `cargo audit` and `npm audit` find only what has been reported.
 
 ### Someone with a quantum computer
 

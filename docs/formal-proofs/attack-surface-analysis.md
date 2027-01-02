@@ -106,7 +106,7 @@ The HSM is written in Rust. All crates except `crypto-engine`, `pkcs11-bridge` a
 
 `Cargo.lock` pins every crate. CI runs `cargo audit`, and Dependabot proposes updates. The versions in use are in `Cargo.lock`, and the exceptions with their reasons in `.cargo/audit.toml`.
 
-`ui/package-lock.json` pins the packages of the web console. Dependabot proposes updates for them too, but CI doesn't look for known vulnerabilities.
+`ui/package-lock.json` pins the packages of the web console. CI runs `npm audit`, and Dependabot proposes updates for them too.
 
 ## Libraries that the server does not start
 

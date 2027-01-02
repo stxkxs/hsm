@@ -123,6 +123,10 @@ jobs:
       run: npm run type-check
     - name: Build
       run: npm run build
+    - name: Security audit
+      # These packages build the console of the container image. Like the audit of the Rust
+      # crates, this fails on known vulnerabilities, but only on high and critical ones.
+      run: npm audit --audit-level=high
 
   sdk-typescript:
     runs-on: ubuntu-latest
@@ -219,7 +223,8 @@ jobs:
 
   container:
     runs-on: ubuntu-latest
-    needs: [test, security]
+    # The image has the server and the web console in it.
+    needs: [test, security, ui]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
