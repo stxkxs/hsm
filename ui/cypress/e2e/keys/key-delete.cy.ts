@@ -27,7 +27,7 @@ describe('Delete Key', () => {
   describe('Delete Confirmation Dialog', () => {
     beforeEach(() => {
       // Navigate to key detail page for delete
-      cy.visit(`/keys/${testKeyId}`)
+      cy.visit(`/keys/detail?id=${testKeyId}`)
       // Wait for key detail API to complete
       cy.wait('@getKey')
       cy.contains('Key Details', { timeout: 10000 }).should('be.visible')
@@ -74,7 +74,7 @@ describe('Delete Key', () => {
 
   describe('Successful Deletion', () => {
     it('deletes key when confirmed', () => {
-      cy.visit(`/keys/${testKeyId}`)
+      cy.visit(`/keys/detail?id=${testKeyId}`)
       cy.wait('@getKey')
       cy.contains('Key Details', { timeout: 10000 }).should('be.visible')
       cy.contains('button', /delete/i).click()
@@ -93,7 +93,7 @@ describe('Delete Key', () => {
     })
 
     it('shows success message after deletion', () => {
-      cy.visit(`/keys/${testKeyId}`)
+      cy.visit(`/keys/detail?id=${testKeyId}`)
       cy.wait('@getKey')
       cy.contains('Key Details', { timeout: 10000 }).should('be.visible')
       cy.contains('button', /delete/i).click()
@@ -112,7 +112,7 @@ describe('Delete Key', () => {
 
   describe('Cancel Deletion', () => {
     beforeEach(() => {
-      cy.visit(`/keys/${testKeyId}`)
+      cy.visit(`/keys/detail?id=${testKeyId}`)
       cy.wait('@getKey')
       cy.contains('Key Details', { timeout: 10000 }).should('be.visible')
       cy.contains('button', /delete/i).click()

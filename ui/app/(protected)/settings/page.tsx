@@ -10,7 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { useAuth } from "@/context/auth-context";
-import { hsmApi } from "@/lib/api";
+import { API_BASE, hsmApi } from "@/lib/api";
 
 export default function SettingsPage() {
   const { user } = useAuth();
@@ -130,7 +130,9 @@ export default function SettingsPage() {
 
               <div className="space-y-1">
                 <p className="text-xs text-muted-foreground uppercase tracking-wider">API Endpoint</p>
-                <code className="text-sm font-mono text-muted-foreground">/api/hsm</code>
+                <code className="text-sm font-mono text-muted-foreground">
+                  {mounted && new URL(API_BASE, window.location.origin).href}
+                </code>
               </div>
             </CardContent>
           </Card>

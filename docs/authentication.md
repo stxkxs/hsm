@@ -43,6 +43,7 @@ roles = ["auditor"]
 | `--tls-key` | `HSM_TLS_KEY` | Its private key |
 | `--tls-ca` | `HSM_TLS_CA` | Certificate of the authority that issues the certificates of the clients |
 | `--clients-file` | `HSM_CLIENTS_FILE` | The list of clients |
+| `--console-dir` | `HSM_CONSOLE_DIR` | The folder with the [web console](#the-web-console). Without it, the server has none |
 
 The server reads the list when it starts. To add, change or lock out a client, change the file and restart the server. This ends all sessions, and the clients sign in again. If the list has a mistake, the server says so and doesn't start.
 
@@ -81,12 +82,42 @@ A client can have 1,000 sessions at a time, for example one for each of its proc
 
 If the server refuses a sign-in, the client only learns that it failed. The [audit log](audit-log.md#sign-ins-and-refused-requests) has the reason.
 
+### The web console
+
+People can use the HSM in a browser, at the address `/console` of the server. They sign in with a client certificate too. So each person has their own entry in the list of clients, with their own role, and the audit log shows who did what.
+
+The container image has the console in `/usr/share/hsm/console`, and the settings in `deploy/kubernetes` turn it on. Without the image, build it and give the server its folder:
+
+```bash
+(cd ui && npm ci && npm run build)
+export HSM_CONSOLE_DIR=ui/out
+```
+
+Each person needs their certificate in the browser:
+
+1. Issue a certificate for them, as for any other client, and add its name to the list. Use an ECDSA or RSA key, because browsers may refuse an Ed25519 key.
+2. Put the certificate and its private key into one file. This command asks for a new password, which protects the file:
+
+   ```bash
+   openssl pkcs12 -export -in alice.crt -inkey alice.key -name "HSM (alice)" -out alice.p12
+   ```
+
+   OpenSSL 3 needs the option `-legacy` if the file is for macOS 14 or older.
+
+3. Import the file into the browser, or into the system's store for certificates. Then delete it.
+4. Open `https://hsm.example.com:8443/console` and choose the certificate. Then click on "Sign in with certificate".
+
+If the browser shows an error instead of the sign-in page, it has no certificate from the authority in `--tls-ca`, or you took more than ten seconds to choose one. In this case, load the page again. If the browser warns about the connection, it doesn't trust the certificate of the server, or this certificate has another host name.
+
+In Kubernetes, the service can only be reached from inside the cluster. To use the console from your computer, run `kubectl port-forward -n hsm-system service/hsm-server 8443` and open `https://localhost:8443/console`. The certificate of the server needs the name `localhost` for this.
+
 ### What to look out for
 
 - Whoever gets a certificate with a name in the list is this client. So use an authority that issues certificates only for clients of the HSM.
 - The server doesn't know which certificates are revoked. If a private key is stolen, remove the client from the list and restart the server. Then give the client a certificate with a new name, and add this name to the list.
 - A proxy in front of the server has to pass TLS connections through. If it ends them, the server sees the certificate of the proxy, and everyone behind it is the same client.
-- The web console can't send a certificate yet. It only works with the development login, which release builds don't have.
+- A browser uses the chosen certificate until it is closed. To sign in to the console with another one, close the browser first. If it still doesn't ask, it has stored the choice. Then remove this choice in the browser's settings for certificates, or for Safari in the Keychain Access app.
+- Signing out of the console ends the session, but the certificate stays in the browser. Whoever can use the browser can sign in again.
 
 ## Social Login
 

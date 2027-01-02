@@ -18,7 +18,10 @@ interface AuthContextType {
   isAuthenticated: boolean;
   /** The server has ended the session, not the user */
   sessionEnded: boolean;
-  login: (credentials: LoginRequest) => Promise<{ success: boolean; error?: string }>;
+  /** Sign in with the client certificate of the browser, or with a name in development */
+  login: (
+    credentials?: LoginRequest
+  ) => Promise<{ success: boolean; code?: string; error?: string }>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
 }
@@ -53,7 +56,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     initAuth();
   }, []);
 
-  const login = async (credentials: LoginRequest) => {
+  const login = async (credentials?: LoginRequest) => {
     setIsLoading(true);
     try {
       const response = await hsmApi.login(credentials);
@@ -66,6 +69,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } else {
         return {
           success: false,
+          code: response.error?.code,
           error: response.error?.message || "Login failed",
         };
       }

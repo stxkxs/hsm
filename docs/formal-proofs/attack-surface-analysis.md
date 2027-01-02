@@ -7,12 +7,13 @@ This document lists every way into the HSM and what limits it. [threat-model.md]
 | Way in | Address or place | Who can reach it |
 |---|---|---|
 | REST API | Port 8443, all interfaces | Clients with a certificate from the configured authority |
+| Web console | `/console` on the same port | The same clients, with a browser |
 | Metrics and health | Port 9090, all interfaces | Anyone who can reach the port |
 | Key storage | `HSM_DATA_DIR` | Whoever can read or write the volume |
 | Audit log | `HSM_AUDIT_DIR` | Whoever can read or write the volume |
 | Settings | Command line, environment and list of clients | Whoever starts the server or can write the list |
 | Outgoing requests | Addresses of webhooks | `admin` clients |
-| Dependencies | `Cargo.lock` | Authors of the crates |
+| Dependencies | `Cargo.lock`, `ui/package-lock.json` | Authors of the crates and packages |
 
 ## REST API
 
@@ -21,6 +22,7 @@ This document lists every way into the HSM and what limits it. [threat-model.md]
 | Endpoints | Permission |
 |---|---|
 | `GET /health`, `GET /ready` | None |
+| `GET /`, `GET /console` and everything below it, if `HSM_CONSOLE_DIR` is set | None |
 | `POST /auth/login` | A certificate whose name is in the list of clients |
 | `POST /auth/dev-login`, in debug builds only | None |
 | `GET /auth/me`, `POST /auth/logout` | A session |
@@ -41,6 +43,20 @@ This document lists every way into the HSM and what limits it. [threat-model.md]
 
 - No check for revoked certificates.
 - The rate limits are the same for all operations. Creating an RSA key costs far more than reading metadata.
+
+## Web console
+
+`crates/rest-api/src/console.rs` delivers the files of the web console. The server reads them once, when it starts. So a request can't reach another file, and a change of the files has no effect until the next start. The server does not start if the folder has symbolic links.
+
+A browser sends the client certificate with every request to the server, also if the page of another website makes it. These rules keep such a page from using it:
+
+- `POST /auth/login` refuses a request if the browser says that it comes from another website. Browsers do that with the header `Sec-Fetch-Site`, and older ones with `Origin`.
+- Every other request needs the session token in a header. Another website doesn't know the token, and browsers don't let it send this header, because the server has no CORS headers.
+- No other website can show the console as a part of its own page.
+
+A page of the console only runs the scripts that were in its files when the server started, and only connects to this server. Browsers don't store the answers of the API.
+
+**Gap:** the browser stores the session token until the person signs out, or until the console learns that the session has ended. The token is useless without the private key of the certificate.
 
 ## Metrics and health
 
@@ -67,6 +83,8 @@ The server takes its settings from command-line options and environment variable
 
 `HSM_CLIENTS_FILE` names the list of clients, a TOML file that gives each one its namespace and roles. The server reads it once, when it starts, and does not start if the list has a mistake. [authentication.md](../authentication.md) describes it.
 
+`HSM_CONSOLE_DIR` names the folder with the web console. Whoever can write to it decides what the console does after the next start. In the container image, the server itself can't change the files.
+
 `HSM_ALLOW_INSECURE_TRANSPORT=true` turns off the requirement for TLS and client certificates. The server logs a warning when it is set.
 
 ## Outgoing requests
@@ -87,6 +105,8 @@ The HSM is written in Rust. All crates except `crypto-engine`, `pkcs11-bridge` a
 ## Dependencies
 
 `Cargo.lock` pins every crate. CI runs `cargo audit`, and Dependabot proposes updates. The versions in use are in `Cargo.lock`, and the exceptions with their reasons in `.cargo/audit.toml`.
+
+`ui/package-lock.json` pins the packages of the web console. Dependabot proposes updates for them too, but CI doesn't look for known vulnerabilities.
 
 ## Libraries that the server does not start
 

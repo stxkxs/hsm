@@ -233,7 +233,7 @@ describe('Key List Page', () => {
       // Click View Details in the dropdown
       cy.get('[role="menuitem"]').contains('View Details').click()
 
-      cy.url().should('include', `/keys/${testKeyId}`)
+      cy.url().should('include', `/keys/detail?id=${testKeyId}`)
     })
   })
 

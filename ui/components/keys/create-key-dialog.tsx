@@ -22,6 +22,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useAuth } from "@/context/auth-context";
 import { useToast } from "@/context/toast-context";
 import { hsmApi } from "@/lib/api";
 import { algorithms } from "@/config/site";
@@ -46,6 +47,7 @@ export function CreateKeyDialog({
   onSuccess,
 }: CreateKeyDialogProps) {
   const [isLoading, setIsLoading] = useState(false);
+  const { user } = useAuth();
   const { success, error } = useToast();
 
   const {
@@ -59,7 +61,7 @@ export function CreateKeyDialog({
     defaultValues: {
       algorithm: "",
       purpose: "SIGN",
-      namespace: "default",
+      namespace: "",
     },
   });
 
@@ -69,7 +71,7 @@ export function CreateKeyDialog({
       const response = await hsmApi.createKey({
         algorithm: data.algorithm,
         purpose: data.purpose,
-        namespace: data.namespace || "default",
+        namespace: data.namespace || undefined,
       });
 
       if (response.data) {
@@ -152,11 +154,11 @@ export function CreateKeyDialog({
             <Label htmlFor="namespace">Namespace</Label>
             <Input
               id="namespace"
-              placeholder="default"
+              placeholder={user?.namespace}
               {...register("namespace")}
             />
             <p className="text-xs text-muted-foreground">
-              Optional. Defaults to &quot;default&quot; namespace.
+              Optional. Defaults to your own namespace.
             </p>
           </div>
 

@@ -127,6 +127,16 @@ describe('Create Key', () => {
       })
     })
 
+    it("creates the key in the user's own namespace unless told otherwise", () => {
+      cy.intercept('POST', '**/api/hsm/keys').as('createKey')
+      cy.contains('button', /create key/i).click()
+      cy.selectAlgorithm('Ed25519')
+      cy.get('[role="dialog"]').within(() => {
+        cy.contains('button', /create key/i).click()
+      })
+      cy.wait('@createKey').its('request.body').should('not.have.property', 'namespace')
+    })
+
     it('creates Ed25519 key successfully', () => {
       // Open dialog
       cy.contains('button', /create key/i).click()

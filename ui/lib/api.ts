@@ -32,10 +32,13 @@ import type {
   HealthResponse,
   ReadyResponse,
   ApiResponse,
-  ApiError,
 } from "./types";
 
-const API_BASE = "/api/hsm";
+/** Whether this is `next dev`. Only its HSM server has the development login. */
+export const isDevelopment = process.env.NODE_ENV === "development";
+
+/** `next dev` passes these requests on. Otherwise, the HSM server itself delivers the console. */
+export const API_BASE = isDevelopment ? "/api/hsm" : "";
 
 class ApiClient {
   /** Called when the server no longer accepts the session */
@@ -65,9 +68,15 @@ class ApiClient {
           clearAuthToken();
           this.onSessionEnded?.();
         }
-        const message = response.statusText || `HTTP ${response.status}`;
-        const body: Partial<ApiError> | null = await response.json().catch(() => null);
-        return { error: { code: "UNKNOWN", message, ...body } };
+        const body: { error?: string; message?: string } | null = await response
+          .json()
+          .catch(() => null);
+        return {
+          error: {
+            code: body?.error ?? "UNKNOWN",
+            message: body?.message ?? (response.statusText || `HTTP ${response.status}`),
+          },
+        };
       }
 
       // Handle 204 No Content responses
@@ -97,10 +106,11 @@ class ApiClient {
   }
 
   // Auth
-  async login(credentials: LoginRequest): Promise<ApiResponse<LoginResponse>> {
-    // Use dev-login endpoint for development
-    const options = { method: "POST", body: JSON.stringify(credentials) };
-    return this.fetch(`${API_BASE}/auth/dev-login`, options, false);
+  /** Sign in with the client certificate of the browser, or with a name in development */
+  async login(credentials?: LoginRequest): Promise<ApiResponse<LoginResponse>> {
+    const path = credentials ? "/auth/dev-login" : "/auth/login";
+    const options = { method: "POST", body: credentials && JSON.stringify(credentials) };
+    return this.fetch(`${API_BASE}${path}`, options, false);
   }
 
   async logout(): Promise<ApiResponse<void>> {

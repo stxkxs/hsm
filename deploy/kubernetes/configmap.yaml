@@ -16,3 +16,6 @@ data:
   # Requires HSM_MASTER_KEY (wired from the hsm-master-key Secret).
   HSM_DATA_DIR: "/data/hsm/keys"
   HSM_AUDIT_DIR: "/data/hsm/audit"
+  # The web console, which is a part of the image. People open it at /console and sign in with
+  # the client certificate of their browser. Without this line, the server has no console.
+  HSM_CONSOLE_DIR: "/usr/share/hsm/console"

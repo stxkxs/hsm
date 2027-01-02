@@ -39,7 +39,7 @@ describe('Session', () => {
 
     const pages = {
       '/keys': 'the keys',
-      '/keys/key-1': 'the key',
+      '/keys/detail?id=key-1': 'the key',
       '/audit': 'the audit log',
       '/webhooks': 'the webhooks',
       '/namespaces': 'the namespaces',
